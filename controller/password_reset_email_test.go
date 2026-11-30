@@ -184,3 +184,55 @@ func TestPasswordResetLimiterFailureAndInvalidInputCannotSend(t *testing.T) {
 		})
 	}
 }
+
+func TestEmailVerificationStoreFailureDoesNotSend(t *testing.T) {
+	setupSecurityEnrollmentTest(t)
+	configurePasswordResetTest(t, true)
+	mailbox := newSecurityMailbox(t)
+	previousVerification := common.EmailVerificationEnabled
+	common.EmailVerificationEnabled = true
+	t.Cleanup(func() { common.EmailVerificationEnabled = previousVerification })
+	require.NoError(t, common.RDB.Close())
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/verification?email=store-failure@example.invalid", nil)
+	SendEmailVerification(ctx)
+	assert.Contains(t, recorder.Body.String(), "\"success\":false")
+	assert.Contains(t, recorder.Body.String(), common.ErrVerificationStoreUnavailable.Error())
+	mailbox.mutex.Lock()
+	defer mailbox.mutex.Unlock()
+	assert.Empty(t, mailbox.mail)
+}
+
+func TestPasswordResetSharedCodeCannotBeReplayed(t *testing.T) {
+	user, _ := setupSecurityEnrollmentTest(t)
+	configurePasswordResetTest(t, true)
+	const email = "shared-reset@example.invalid"
+	require.NoError(t, model.DB.Model(user).Update("email", email).Error)
+	issuer := common.RDB
+	verifier := redis.NewClient(issuer.Options())
+	t.Cleanup(func() { _ = verifier.Close() })
+	require.NoError(t, common.RegisterVerificationCodeWithKey(email, "single-reset", common.PasswordResetPurpose))
+	common.RDB = verifier
+	router := gin.New()
+	router.POST("/api/user/reset", ResetPassword)
+	body, err := common.Marshal(PasswordResetRequest{Email: email, Token: "single-reset"})
+	require.NoError(t, err)
+	first := httptest.NewRecorder()
+	router.ServeHTTP(first, httptest.NewRequest(http.MethodPost, "/api/user/reset", strings.NewReader(string(body))))
+	require.Contains(t, first.Body.String(), "\"success\":true")
+	var result map[string]any
+	require.NoError(t, common.Unmarshal(first.Body.Bytes(), &result))
+	password, ok := result["data"].(string)
+	require.True(t, ok)
+	stored, err := model.GetUserById(user.Id, true)
+	require.NoError(t, err)
+	require.True(t, common.ValidatePasswordAndHash(password, stored.Password))
+	common.RDB = issuer
+	second := httptest.NewRecorder()
+	router.ServeHTTP(second, httptest.NewRequest(http.MethodPost, "/api/user/reset", strings.NewReader(string(body))))
+	assert.Contains(t, second.Body.String(), "\"success\":false")
+	afterReplay, err := model.GetUserById(user.Id, true)
+	require.NoError(t, err)
+	assert.Equal(t, stored.Password, afterReplay.Password)
+}

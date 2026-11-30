@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -87,6 +88,83 @@ func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAPIKeyInfo(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	user := model.User{Username: "key-info-user", AffCode: "keyinfo", Status: common.UserStatusEnabled, Group: "default", Quota: 100}
+	require.NoError(t, model.DB.Create(&user).Error)
+	blockedUser := model.User{Username: "key-info-blocked", AffCode: "keyblocked", Status: common.UserStatusDisabled, Group: "default"}
+	require.NoError(t, model.DB.Create(&blockedUser).Error)
+	allowedIPs := "192.0.2.1"
+	tokens := []model.Token{
+		{UserId: user.Id, Key: "keyinfovalid", Name: "abulin-test 中文", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100},
+		{UserId: user.Id, Key: "keyinfodisabled", Name: "hidden", Status: common.TokenStatusDisabled, ExpiredTime: -1, UnlimitedQuota: true},
+		{UserId: user.Id, Key: "keyinfoexpired", Name: "hidden", Status: common.TokenStatusEnabled, ExpiredTime: time.Now().Unix() - 60, UnlimitedQuota: true},
+		{UserId: user.Id, Key: "keyinfoexhausted", Name: "hidden", Status: common.TokenStatusEnabled, ExpiredTime: -1},
+		{UserId: blockedUser.Id, Key: "keyinfoblocked", Name: "hidden", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true},
+		{UserId: user.Id, Key: "keyinfoip", Name: "hidden", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true, AllowIps: &allowedIPs},
+	}
+	require.NoError(t, model.DB.Create(&tokens).Error)
+	engine := gin.New()
+	require.NoError(t, engine.SetTrustedProxies(nil))
+	SetRelayRouter(engine)
+
+	for _, test := range []struct {
+		name, key, query string
+		status           int
+	}{
+		{name: "own metadata only", key: "sk-keyinfovalid", query: "?id=999&user_id=999", status: http.StatusOK},
+		{name: "missing", status: http.StatusUnauthorized},
+		{name: "invalid", key: "sk-keyinfoinvalid", status: http.StatusUnauthorized},
+		{name: "query cannot authenticate", query: "?key=keyinfovalid", status: http.StatusUnauthorized},
+		{name: "disabled", key: "sk-keyinfodisabled", status: http.StatusUnauthorized},
+		{name: "expired", key: "sk-keyinfoexpired", status: http.StatusUnauthorized},
+		{name: "exhausted", key: "sk-keyinfoexhausted", status: http.StatusUnauthorized},
+		{name: "disabled owner", key: "sk-keyinfoblocked", status: http.StatusForbidden},
+		{name: "IP denied", key: "sk-keyinfoip", status: http.StatusForbidden},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, "/v1/api-key/info"+test.query, nil)
+			request.RemoteAddr = "198.51.100.1:1234"
+			if test.key != "" {
+				request.Header.Set("Authorization", "Bearer "+test.key)
+			}
+			engine.ServeHTTP(recorder, request)
+			require.Equal(t, test.status, recorder.Code, recorder.Body.String())
+			assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store")
+			var payload map[string]any
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
+			if test.status == http.StatusOK {
+				assert.Equal(t, map[string]any{"success": true, "data": map[string]any{"id": float64(tokens[0].Id), "name": tokens[0].Name}}, payload)
+			} else {
+				assert.NotContains(t, payload, "data")
+				assert.NotContains(t, recorder.Body.String(), "hidden")
+			}
+			for _, token := range tokens {
+				assert.NotContains(t, recorder.Body.String(), token.Key)
+			}
+		})
+	}
+
+	// Renaming the same credential is reflected without consuming quota.
+	tokens[0].Name = "renamed credential"
+	require.NoError(t, tokens[0].Update())
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodGet, "/v1/api-key/info", nil)
+	request.Header.Set("Authorization", "Bearer sk-keyinfovalid")
+	engine.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	assert.Contains(t, recorder.Body.String(), "renamed credential")
+	var persisted model.Token
+	require.NoError(t, model.DB.First(&persisted, tokens[0].Id).Error)
+	assert.Equal(t, 100, persisted.RemainQuota)
+	assert.Zero(t, persisted.UsedQuota)
+	var persistedUser model.User
+	require.NoError(t, model.DB.First(&persistedUser, user.Id).Error)
+	assert.Equal(t, 100, persistedUser.Quota)
+	assert.Zero(t, persistedUser.UsedQuota)
 }
 
 func setupRelayRouterTestDB(t *testing.T) {

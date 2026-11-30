@@ -44,6 +44,8 @@ func SetRelayRouter(router *gin.Engine) {
 		})
 	}
 
+	SetAPIKeyInfoRouter(router)
+
 	marketplaceRouter := router.Group("/v1/model-marketplace")
 	marketplaceRouter.Use(middleware.RouteTag("relay"), middleware.TokenAuth())
 	marketplaceRouter.GET("", controller.ModelMarketplace)

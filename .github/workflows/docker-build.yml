@@ -43,31 +43,49 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Set up Go for authentication regression tests
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.6'
+          cache-dependency-path: go.sum
+      - name: Test shared verification and registration flows
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y redis-server
+          mkdir -p web/dist
+          touch web/dist/index.html
+          go test ./common ./controller -count=1 -timeout=240s
+          go test ./common -race -count=1 -timeout=180s
+          rm web/dist/index.html
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c
-      - name: Build Gateway image without publishing
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
-        with:
-          context: .
-          file: Dockerfile
-          platforms: linux/amd64
-          outputs: type=docker,dest=/tmp/gateway-image.tar
-          tags: new-api-seedance:ops-export-${{ inputs.source_sha }}
-          labels: org.opencontainers.image.revision=${{ inputs.source_sha }}
-          build-args: |
-            BUILD_VERSION=agency.${{ inputs.source_sha }}
-            BUN_REGISTRY=https://registry.npmmirror.com
-            GO_PROXY=https://goproxy.cn,direct
-          cache-from: type=gha,scope=agency-gateway
-          cache-to: type=gha,mode=max,scope=agency-gateway
-      - name: Checksum artifact
-        run: sha256sum /tmp/gateway-image.tar > /tmp/SHA256SUMS
+      - name: Build image and export its exact frontend in one build graph
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          cp Dockerfile Gateway.release.Dockerfile
+          printf '\nFROM scratch AS gateway-assets\nCOPY --from=builder /build/web/dist /web/dist\n' >> Gateway.release.Dockerfile
+          python3 - <<'PY'
+          import json,os
+          sha=os.environ['SOURCE_SHA']
+          common={'context':'.','dockerfile':'Gateway.release.Dockerfile','platforms':['linux/amd64'],'args':{'BUILD_VERSION':'verification.'+sha[:9],'BUN_REGISTRY':'https://registry.npmjs.org','GO_PROXY':'https://proxy.golang.org,direct'},'cache-from':['type=gha,scope=agency-gateway'],'cache-to':['type=gha,mode=max,scope=verification-gateway']}
+          targets={'runtime':dict(common,target='agency-hub',tags=['new-api-seedance:verification-'+sha[:9]],labels={'org.opencontainers.image.revision':sha},output=['type=docker,dest=/tmp/gateway-image.tar']),'assets':dict(common,target='gateway-assets',output=['type=local,dest=/tmp/gateway-assets'])}
+          open('/tmp/gateway-bake.json','w').write(json.dumps({'group':{'default':{'targets':list(targets)}},'target':targets}))
+          PY
+          docker buildx bake -f /tmp/gateway-bake.json
+          python3 scripts/gateway-static-assets.py pack --dist /tmp/gateway-assets/web/dist --output /tmp/gateway-assets.tar.gz --release "$SOURCE_SHA"
+          docker load -i /tmp/gateway-image.tar
+          test "$(docker run --rm --network none new-api-seedance:verification-${SOURCE_SHA:0:9} --version)" = "verification.${SOURCE_SHA:0:9}"
+          sha256sum /tmp/gateway-image.tar /tmp/gateway-assets.tar.gz > /tmp/SHA256SUMS
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: gateway-${{ inputs.source_sha }}-linux-amd64
           path: |
             /tmp/gateway-image.tar
+            /tmp/gateway-assets.tar.gz
             /tmp/SHA256SUMS
           if-no-files-found: error
           retention-days: 3

@@ -4,7 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
-import { Search, Settings2, Zap, RotateCcw } from 'lucide-react'
+import { Search, Settings2, Zap, RotateCcw, ClipboardCheck } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -39,10 +39,12 @@ import {
   type Overview,
   type Plan,
   type Row,
+  type Run,
   type Selection,
 } from './api'
 import { HealthCharts } from './health-charts'
 import { HealthModelName } from './model-name'
+import { DetectionRunSummary, ReconcileDialog } from './reconcile-dialog'
 import { EvidenceButton } from './records'
 import { Status } from './status'
 
@@ -530,7 +532,9 @@ export function HealthOverview(props: {
       </Sheet>
       {probe && (
         <ProbeDialog
+          key={`${probe.row.id}/${probe.endpoint}`}
           row={probe.row}
+          access={props.access}
           endpoint={probe.endpoint}
           onEndpoint={(endpoint) => setProbe({ ...probe, endpoint })}
           onClose={() => setProbe(undefined)}
@@ -542,12 +546,14 @@ export function HealthOverview(props: {
 
 function ProbeDialog(props: {
   row: Row
+  access: Access
   endpoint: string
   onEndpoint: (value: string) => void
   onClose: () => void
 }) {
   const { t } = useTranslation()
   const client = useQueryClient()
+  const [reconcile, setReconcile] = useState<Run>()
   const selection = {
     channel_id: props.row.channel_id,
     model: props.row.model,
@@ -557,6 +563,7 @@ function ProbeDialog(props: {
     queryKey: ['model-health', 'plan', selection],
     queryFn: ({ signal }) => loadHealth<Plan>('/plan', selection, signal),
     retry: false,
+    staleTime: 0,
   })
   const mutation = useMutation({
     mutationFn: (p: Plan) =>
@@ -574,6 +581,15 @@ function ProbeDialog(props: {
       props.onClose()
     },
   })
+  if (reconcile) {
+    return (
+      <ReconcileDialog
+        run={reconcile}
+        onClose={() => setReconcile(undefined)}
+      />
+    )
+  }
+  const blockingRun = plan.data?.blocking_run
   return (
     <ConfirmDialog
       open
@@ -585,6 +601,7 @@ function ProbeDialog(props: {
       confirmText={t('Run detection')}
       disabled={!plan.data?.ready || plan.isError}
       isLoading={mutation.isPending}
+      className='max-h-[90dvh] overflow-y-auto'
       handleConfirm={() => {
         if (plan.data) mutation.mutate(plan.data)
       }}
@@ -610,9 +627,37 @@ function ProbeDialog(props: {
           <p className='font-medium'>{t('Detection not ready')}</p>
           <ul className='mt-1 list-disc space-y-1 ps-5'>
             {plan.data.blocked.map((reason) => (
-              <li key={reason}>{t(reason)}</li>
+              <li key={reason}>
+                <div className='flex flex-wrap items-center gap-x-2 gap-y-1'>
+                  <span>{t(reason)}</span>
+                  {reason ===
+                    'A detection is already running or requires reconciliation' &&
+                    props.access.rules &&
+                    blockingRun?.state === 'uncertain' &&
+                    blockingRun.actual_micro === null && (
+                      <Button
+                        size='sm'
+                        variant='outline'
+                        onClick={() => setReconcile(blockingRun)}
+                      >
+                        <ClipboardCheck aria-hidden='true' />
+                        {t('Verify detection cost')}
+                      </Button>
+                    )}
+                </div>
+              </li>
             ))}
           </ul>
+          {blockingRun && (
+            <div className='mt-3 border-t pt-3'>
+              <DetectionRunSummary run={blockingRun} />
+              {props.access.export && (
+                <div className='mt-2'>
+                  <EvidenceButton id={blockingRun.id} />
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
       {plan.data?.ready && (

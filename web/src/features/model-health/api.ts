@@ -88,6 +88,7 @@ export type Plan = {
   revision: string
   ready: boolean
   blocked: string[]
+  blocking_run?: Run
   rule: Record<string, unknown>
   scope: string
   kind: string

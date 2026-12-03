@@ -245,6 +245,42 @@ func TestMediaSchedulePreflightAndNotificationPages(t *testing.T) {
 	require.Equal(t, "target-00", d.Items[0].ID)
 }
 
+func TestPlanIdentifiesBlockingRunAcrossEndpoints(t *testing.T) {
+	db := healthDB(t)
+	migrateHealth(t, db)
+	ctx := context.Background()
+	sel, _ := seedHealth(t, db, "text")
+	target, err := findTarget(db, sel.Channel, sel.Model, sel.Endpoint)
+	require.NoError(t, err)
+	blocked := model.ModelHealthRun{Target: target.ID, ChannelID: sel.Channel, ModelName: sel.Model, Endpoint: "claude", State: "uncertain", Stage: "submission", Reason: "upstream_http_error", StatusCode: 503, CreatedAt: time.Now().Unix() - 86400, Evidence: "private evidence", Template: "private template"}
+	require.NoError(t, db.Create(&blocked).Error)
+	require.NoError(t, db.Create(&model.ModelHealthRun{Target: target.ID, Endpoint: sel.Endpoint, State: "succeeded"}).Error)
+	plan, err := GetPlan(ctx, sel)
+	require.NoError(t, err)
+	data, err := common.Marshal(plan)
+	require.NoError(t, err)
+	var response struct {
+		BlockingRun *model.ModelHealthRun `json:"blocking_run"`
+	}
+	require.NoError(t, common.Unmarshal(data, &response))
+	require.NotNil(t, response.BlockingRun)
+	assert.Equal(t, blocked.ID, response.BlockingRun.ID)
+	assert.Equal(t, "claude", response.BlockingRun.Endpoint)
+	assert.Equal(t, "uncertain", response.BlockingRun.State)
+	assert.Equal(t, 503, response.BlockingRun.StatusCode)
+	assert.NotContains(t, string(data), "private evidence")
+	assert.NotContains(t, string(data), "private template")
+	require.NoError(t, Reconcile(ctx, blocked.ID, 0))
+	plan, err = GetPlan(ctx, sel)
+	require.NoError(t, err)
+	assert.NotContains(t, plan.Blocked, "A detection is already running or requires reconciliation")
+	data, err = common.Marshal(plan)
+	require.NoError(t, err)
+	response.BlockingRun = nil
+	require.NoError(t, common.Unmarshal(data, &response))
+	assert.Nil(t, response.BlockingRun)
+}
+
 func TestDetectionRuleCadence(t *testing.T) {
 	db := healthDB(t)
 	migrateHealth(t, db)

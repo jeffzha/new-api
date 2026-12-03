@@ -1,20 +1,12 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { Download } from 'lucide-react'
-import { useId, useState } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StaticDataTable } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
-import {
-  Field,
-  FieldError,
-  FieldGroup,
-  FieldLabel,
-} from '@/components/ui/field'
-import { Input } from '@/components/ui/input'
 import { NativeSelect } from '@/components/ui/native-select'
 import { TableScrollArea } from '@/components/ui/table-scroll-area'
 
@@ -22,13 +14,13 @@ import {
   downloadEvidence,
   loadHealth,
   money,
-  saveHealth,
   when,
   type Access,
   type OpsCosts,
   type Run,
 } from './api'
 import { HealthModelName } from './model-name'
+import { ReconcileDialog } from './reconcile-dialog'
 import { Pages, Status } from './status'
 
 export function EvidenceButton(props: { id: number; user?: boolean }) {
@@ -56,16 +48,6 @@ export function HealthRecords(props: { access: Access }) {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [reconcile, setReconcile] = useState<Run>()
-  const [cost, setCost] = useState('')
-  const costId = useId()
-  const [whole, fraction = ''] = cost.split('.')
-  const actualMicro =
-    Number(whole) * 1_000_000 + Number(fraction.padEnd(6, '0'))
-  const validCost =
-    /^\d+(?:\.\d{1,6})?$/.test(cost) &&
-    Number.isSafeInteger(actualMicro) &&
-    actualMicro <= 1e12
-  const client = useQueryClient()
   const history = useQuery({
     queryKey: ['model-health', 'runs', source, page, pageSize],
     queryFn: ({ signal }) =>
@@ -94,14 +76,6 @@ export function HealthRecords(props: { access: Access }) {
   } else if (totals?.state === 'unconfigured') {
     pendingCost = t('OPS costs not connected')
   }
-  const settle = useMutation({
-    mutationFn: (r: Run) =>
-      saveHealth('/reconcile', { id: r.id, actual_micro: actualMicro }, 'post'),
-    onSuccess: () => {
-      setReconcile(undefined)
-      void client.invalidateQueries({ queryKey: ['model-health'] })
-    },
-  })
   return (
     <div className='flex h-full min-h-0 flex-col gap-3 pt-3'>
       <dl className='bg-card grid shrink-0 grid-cols-2 divide-x rounded-xl border'>
@@ -205,7 +179,6 @@ export function HealthRecords(props: { access: Access }) {
                               size='sm'
                               variant='outline'
                               onClick={() => {
-                                setCost('')
                                 setReconcile(r)
                               }}
                             >
@@ -246,48 +219,12 @@ export function HealthRecords(props: { access: Access }) {
           </div>
         </>
       )}
-      <ConfirmDialog
-        open={Boolean(reconcile)}
-        onOpenChange={(open) => {
-          if (!open && !settle.isPending) setReconcile(undefined)
-        }}
-        title={t('Verify detection cost')}
-        desc={t(
-          'Confirm the original request has finished and verify its final charge before releasing the detection budget. This only reconciles the internal detection budget; it does not change wallet balances or OPS fees.'
-        )}
-        confirmText={t('Reconcile')}
-        disabled={!validCost}
-        isLoading={settle.isPending}
-        handleConfirm={() => {
-          if (reconcile && validCost) settle.mutate(reconcile)
-        }}
-      >
-        <FieldGroup>
-          <Field data-invalid={cost !== '' && !validCost}>
-            <FieldLabel htmlFor={costId}>{t('Verified cost (CNY)')}</FieldLabel>
-            <Input
-              id={costId}
-              type='number'
-              min='0'
-              max='1000000'
-              step='0.000001'
-              value={cost}
-              aria-invalid={cost !== '' && !validCost}
-              aria-describedby={
-                cost !== '' && !validCost ? `${costId}-error` : undefined
-              }
-              onChange={(event) => setCost(event.target.value)}
-            />
-            {cost !== '' && !validCost && (
-              <FieldError id={`${costId}-error`}>
-                {t(
-                  'Enter an amount from 0 to 1000000 CNY with at most six decimal places'
-                )}
-              </FieldError>
-            )}
-          </Field>
-        </FieldGroup>
-      </ConfirmDialog>
+      {reconcile && (
+        <ReconcileDialog
+          run={reconcile}
+          onClose={() => setReconcile(undefined)}
+        />
+      )}
     </div>
   )
 }

@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/http-client'
 
-import type { Overview } from '../api'
+import type { Access, Overview, Run } from '../api'
 import { HealthOverview } from '../overview'
 
 const originalAdapter = api.defaults.adapter
@@ -222,3 +222,218 @@ it('keeps all matching outcome totals unchanged across pages and page sizes', as
   expect(screen.getByText('No completed samples')).toBeVisible()
   expect(screen.queryByText('Text fixture')).not.toBeInTheDocument()
 })
+
+function blockingDetectionFixture(state: string, rules = true) {
+  const run: Run = {
+    id: 290,
+    channel_id: 7,
+    model: 'kimi-k3',
+    upstream: 'upstream-kimi',
+    endpoint: 'claude',
+    source: 'scheduled',
+    state,
+    stage: 'submission',
+    reason: 'upstream_http_error',
+    status_code: 503,
+    actual_micro: null,
+    created_at: 1796208529,
+    request_id: 'fixture-request-290',
+    upstream_task_id: '',
+  }
+  const data: Overview = {
+    total: 1,
+    counts: { abnormal: 1 },
+    rows: [
+      {
+        id: 'kimi-7',
+        channel_id: 7,
+        channel: 'uzoom-Kimi',
+        model: 'kimi-k3',
+        upstream: 'upstream-kimi',
+        type: 'llm',
+        groups: ['default'],
+        state: 'abnormal',
+        paused: false,
+        details: [
+          {
+            name: 'openai',
+            state: 'abnormal',
+            stale: false,
+            configured: true,
+            next_at: 0,
+            last_user: 0,
+            last_probe: 0,
+            last_probe_source: '',
+            user_count: 0,
+            user_ok: 0,
+            probe_count: 0,
+            probe_ok: 0,
+            excluded: 0,
+            recent: [],
+          },
+        ],
+      },
+    ],
+  }
+  const access: Access = {
+    probe: true,
+    rules,
+    notify: false,
+    export: true,
+    worker: true,
+  }
+  return { run, data, access }
+}
+
+it('verifies the exact blocking record beside the warning and refreshes readiness without rerunning detection', async () => {
+  const { run, data, access } = blockingDetectionFixture('uncertain')
+  const posted: { url: string; data: unknown }[] = []
+  let reconciled = false
+  let fail = true
+  api.defaults.adapter = async (config) => {
+    if (config.method === 'post') {
+      posted.push({
+        url: config.url ?? '',
+        data: JSON.parse(config.data as string),
+      })
+      if (fail) throw new Error('Reconciliation failed')
+      reconciled = true
+    }
+    return {
+      config,
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      data: {
+        success: true,
+        data: config.url?.endsWith('/plan')
+          ? {
+              ready: reconciled,
+              blocked: reconciled
+                ? []
+                : ['A detection is already running or requires reconciliation'],
+              blocking_run: reconciled ? undefined : run,
+              template: { max_micro: 100, body: {} },
+            }
+          : data,
+      },
+    }
+  }
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
+  clients.push(client)
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={client}>
+      <HealthOverview access={access} onRules={vi.fn()} />
+    </QueryClientProvider>
+  )
+  await user.click(await screen.findByRole('button', { name: 'Run detection' }))
+  const probe = await screen.findByRole('alertdialog')
+  expect(await within(probe).findByText('fixture-request-290')).toBeVisible()
+  expect(within(probe).getByText('#290')).toBeVisible()
+  expect(
+    within(probe).getByRole('button', { name: 'Run detection' })
+  ).toBeDisabled()
+  await user.click(
+    within(probe).getByRole('button', { name: 'Verify detection cost' })
+  )
+  const verify = screen.getByRole('alertdialog', {
+    name: 'Verify detection cost',
+  })
+  expect(within(verify).getByText('#290')).toBeVisible()
+  expect(within(verify).getByText('claude')).toBeVisible()
+  expect(within(verify).getByText('fixture-request-290')).toBeVisible()
+  expect(
+    within(verify).getByText(
+      'The last detection has no confirmed final result. Verify that the original request has ended and check its charge before allowing another paid detection. Verification does not send a new request, charge again, or change wallet balances or OPS fees.'
+    )
+  ).toBeVisible()
+  const amount = within(verify).getByLabelText('Verified cost (CNY)')
+  expect(amount).toHaveAccessibleDescription(
+    'Enter the final charge confirmed in the original detection billing record. Enter 0 only after confirming there was no charge. If the result or charge is unknown, cancel and keep it pending.'
+  )
+  expect(amount).toHaveValue(null)
+  expect(
+    within(verify).getByRole('button', { name: 'Reconcile' })
+  ).toBeDisabled()
+  await user.type(amount, '0')
+  await user.click(within(verify).getByRole('button', { name: 'Reconcile' }))
+  await waitFor(() => expect(posted).toHaveLength(1))
+  expect(
+    screen.getByRole('alertdialog', { name: 'Verify detection cost' })
+  ).toBeVisible()
+  expect(within(verify).getByLabelText('Verified cost (CNY)')).toHaveValue(0)
+  fail = false
+  await user.click(within(verify).getByRole('button', { name: 'Reconcile' }))
+  await waitFor(() =>
+    expect(
+      screen.queryByRole('alertdialog', { name: 'Verify detection cost' })
+    ).not.toBeInTheDocument()
+  )
+  expect(
+    await screen.findByRole('button', { name: 'Run detection', hidden: false })
+  ).toBeVisible()
+  const refreshed = screen.getByRole('alertdialog', { name: 'Run detection' })
+  await waitFor(() =>
+    expect(
+      within(refreshed).getByRole('button', { name: 'Run detection' })
+    ).toBeEnabled()
+  )
+  expect(posted).toEqual([
+    { url: '/api/model-health/reconcile', data: { id: 290, actual_micro: 0 } },
+    { url: '/api/model-health/reconcile', data: { id: 290, actual_micro: 0 } },
+  ])
+})
+
+it.each([
+  ['submitting', true],
+  ['uncertain', false],
+] as const)(
+  'shows the %s blocker but prevents verification when rules permission is %s',
+  async (state, rules) => {
+    const { run, data, access } = blockingDetectionFixture(state, rules)
+    api.defaults.adapter = async (config) => ({
+      config,
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      data: {
+        success: true,
+        data: config.url?.endsWith('/plan')
+          ? {
+              ready: false,
+              template: {},
+              blocked: [
+                'A detection is already running or requires reconciliation',
+              ],
+              blocking_run: run,
+            }
+          : data,
+      },
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    clients.push(client)
+    const user = userEvent.setup()
+    render(
+      <QueryClientProvider client={client}>
+        <HealthOverview access={access} onRules={vi.fn()} />
+      </QueryClientProvider>
+    )
+    await user.click(
+      await screen.findByRole('button', { name: 'Run detection' })
+    )
+    const dialog = await screen.findByRole('alertdialog')
+    expect(await within(dialog).findByText('#290')).toBeVisible()
+    expect(within(dialog).getByText(state)).toBeVisible()
+    expect(
+      within(dialog).queryByRole('button', { name: 'Verify detection cost' })
+    ).not.toBeInTheDocument()
+    expect(
+      within(dialog).getByRole('button', { name: 'Run detection' })
+    ).toBeDisabled()
+  }
+)

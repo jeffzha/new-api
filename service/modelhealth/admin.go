@@ -12,13 +12,14 @@ import (
 )
 
 type Plan struct {
-	Template Template `json:"template"`
-	Revision string   `json:"revision"`
-	Rule     Rule     `json:"rule"`
-	Scope    string   `json:"scope"`
-	Kind     string   `json:"kind"`
-	Ready    bool     `json:"ready"`
-	Blocked  []string `json:"blocked"`
+	Template    Template              `json:"template"`
+	Revision    string                `json:"revision"`
+	Rule        Rule                  `json:"rule"`
+	Scope       string                `json:"scope"`
+	Kind        string                `json:"kind"`
+	Ready       bool                  `json:"ready"`
+	Blocked     []string              `json:"blocked"`
+	BlockingRun *model.ModelHealthRun `json:"blocking_run,omitempty"`
 }
 
 func GetPlan(ctx context.Context, s Selection) (Plan, error) {
@@ -73,7 +74,17 @@ func GetPlan(ctx context.Context, s Selection) (Plan, error) {
 		blocked = append(blocked, limits...)
 	}
 	p.Selection = s
-	return Plan{Template: p, Revision: templateRevision(p), Rule: r, Scope: scope, Kind: t.Type, Ready: len(blocked) == 0, Blocked: blocked}, nil
+	var blockingRun model.ModelHealthRun
+	q := db.Select("id", "channel_id", "model_name", "endpoint", "source", "state", "stage", "reason", "status_code", "created_at", "actual_micro", "request_id", "upstream_task_id").
+		Where("target = ? AND state IN ?", t.ID, activeStates).Order("id").Limit(1).Find(&blockingRun)
+	if q.Error != nil {
+		return Plan{}, q.Error
+	}
+	plan := Plan{Template: p, Revision: templateRevision(p), Rule: r, Scope: scope, Kind: t.Type, Ready: len(blocked) == 0, Blocked: blocked}
+	if q.RowsAffected > 0 {
+		plan.BlockingRun = &blockingRun
+	}
+	return plan, nil
 }
 
 func GetBudget(ctx context.Context) (Budget, error) {

@@ -7154,6 +7154,8 @@
     "Verify detection cost": "Verify detection cost",
     "Verified cost (CNY)": "Verified cost (CNY)",
     "Confirm the original request has finished and verify its final charge before releasing the detection budget. This only reconciles the internal detection budget; it does not change wallet balances or OPS fees.": "Confirm the original request has finished and verify its final charge before releasing the detection budget. This only reconciles the internal detection budget; it does not change wallet balances or OPS fees.",
-    "Enter an amount from 0 to 1000000 CNY with at most six decimal places": "Enter an amount from 0 to 1000000 CNY with at most six decimal places"
+    "Enter an amount from 0 to 1000000 CNY with at most six decimal places": "Enter an amount from 0 to 1000000 CNY with at most six decimal places",
+    "The last detection has no confirmed final result. Verify that the original request has ended and check its charge before allowing another paid detection. Verification does not send a new request, charge again, or change wallet balances or OPS fees.": "前回の検査の最終結果は未確認です。次の有料検査を行う前に、元のリクエストが終了したことと請求額を確認してください。この確認で新規リクエストや追加請求は発生せず、残高や OPS 料金も変更されません。",
+    "Enter the final charge confirmed in the original detection billing record. Enter 0 only after confirming there was no charge. If the result or charge is unknown, cancel and keep it pending.": "元の検査の請求明細で確認した最終請求額を入力してください。請求がないと確認できた場合のみ 0 を入力します。結果や料金が不明な場合はキャンセルし、確認待ちのままにしてください。"
   }
 }

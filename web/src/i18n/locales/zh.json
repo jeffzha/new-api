@@ -7506,6 +7506,8 @@
     "Verify detection cost": "核实检测费用",
     "Verified cost (CNY)": "已核实费用（元）",
     "Confirm the original request has finished and verify its final charge before releasing the detection budget. This only reconciles the internal detection budget; it does not change wallet balances or OPS fees.": "请先确认原请求已经结束，并核实最终费用，再释放检测预算。此操作仅核销内部检测预算，不会修改钱包余额或 OPS 费用。",
-    "Enter an amount from 0 to 1000000 CNY with at most six decimal places": "请输入 0 至 1000000 元的金额，最多保留六位小数"
+    "Enter an amount from 0 to 1000000 CNY with at most six decimal places": "请输入 0 至 1000000 元的金额，最多保留六位小数",
+    "The last detection has no confirmed final result. Verify that the original request has ended and check its charge before allowing another paid detection. Verification does not send a new request, charge again, or change wallet balances or OPS fees.": "上一次检测尚无明确的最终结果。请先确认原请求已结束，并核对是否扣费，再允许下一次付费检测。核实不会发起新请求、再次扣费，也不会修改钱包余额或 OPS 费用。",
+    "Enter the final charge confirmed in the original detection billing record. Enter 0 only after confirming there was no charge. If the result or charge is unknown, cancel and keep it pending.": "请填写原检测账单中已确认的最终扣费金额。仅在确认未扣费后填写 0；结果或费用仍不清楚时，请取消并保留待核实状态。"
   }
 }

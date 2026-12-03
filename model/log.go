@@ -724,9 +724,10 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 }
 
 type Stat struct {
-	Quota int `json:"quota"`
-	Rpm   int `json:"rpm"`
-	Tpm   int `json:"tpm"`
+	OpsFee *OpsFeeSummary `json:"ops_fee,omitempty" gorm:"-"`
+	Quota  int            `json:"quota"`
+	Rpm    int            `json:"rpm"`
+	Tpm    int            `json:"tpm"`
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
@@ -787,6 +788,14 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	}
 	stat.Rpm = rateStat.Rpm
 	stat.Tpm = rateStat.Tpm
+
+	if OpsFeesEnabled() {
+		result, feeErr := aggregateOpsFeeLogs(tx)
+		if feeErr != nil {
+			return stat, feeErr
+		}
+		stat.OpsFee = &result.summary
+	}
 
 	return stat, nil
 }

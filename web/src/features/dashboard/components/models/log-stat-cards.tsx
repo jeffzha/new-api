@@ -59,11 +59,14 @@ function formatStatNumber(value: number, locale: Intl.LocalesArgument) {
 }
 
 export function LogStatCards(props: LogStatCardsProps) {
-  const { i18n } = useTranslation()
+  const { i18n, t } = useTranslation()
   const statCardsConfig = useModelStatCardsConfig()
   const user = useAuthStore((state) => state.auth.user)
   const isAdmin = !!(user?.role && user.role >= 10)
   const [stats, setStats] = useState<{
+    opsFee: number
+    opsPending: number
+    hasOpsFee: boolean
     totalQuota: number
     totalCount: number
     totalTokens: number
@@ -127,8 +130,12 @@ export function LogStatCards(props: LogStatCardsProps) {
     const formatted =
       config.key === 'quota'
         ? {
-            displayValue: formatQuota(rawValue),
-            fullValue: formatQuota(rawValue),
+            displayValue: stats?.hasOpsFee
+              ? '¥' + stats.opsFee.toFixed(6)
+              : formatQuota(rawValue),
+            fullValue: stats?.hasOpsFee
+              ? '¥' + stats.opsFee.toFixed(6)
+              : formatQuota(rawValue),
           }
         : formatStatNumber(rawValue, locale)
 
@@ -136,7 +143,10 @@ export function LogStatCards(props: LogStatCardsProps) {
       title: config.title,
       value: formatted.displayValue,
       fullValue: formatted.fullValue,
-      desc: config.description,
+      desc:
+        config.key === 'quota' && stats?.opsPending
+          ? t('Awaiting operations fee') + ': ' + stats.opsPending
+          : config.description,
       icon: config.icon,
       iconTone: config.iconTone,
     }

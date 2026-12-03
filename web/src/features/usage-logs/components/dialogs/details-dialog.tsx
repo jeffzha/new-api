@@ -35,9 +35,9 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
-import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
+import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { Label } from '@/components/ui/label'
 import {
   Table,
@@ -85,6 +85,7 @@ import {
   isTimingLogType,
 } from '../../lib/utils'
 import { USAGE_BILLING_PATH, type LogOtherData } from '../../types'
+import { OpsFeeCell } from '../ops-fee-cell'
 import { PluginAuthorLink } from '../plugin-author-link'
 
 // Maps a channel-update changed-field token (as recorded by the backend audit)
@@ -418,10 +419,16 @@ function BillingBreakdown(props: {
       />
       <DetailRow
         label={t('Total Cost')}
-        value={fmtPrice(log.quota / calculation.quotaPerUnit)}
+        value={
+          log.ops_fee ? (
+            <OpsFeeCell fee={log.ops_fee} />
+          ) : (
+            fmtPrice(log.quota / calculation.quotaPerUnit)
+          )
+        }
         mono
       />
-      {!isTieredExpr && calculation.components.length > 0 && (
+      {!log.ops_fee && !isTieredExpr && calculation.components.length > 0 && (
         <p className='text-muted-foreground pt-0.5 text-[11px] leading-relaxed'>
           {t(
             'Component subtotals are calculated before integer quota rounding; Total Cost is the amount actually deducted.'
@@ -1221,12 +1228,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
           Object.keys(other.usage_facts).length > 0 && (
             <DetailSection label={t('Usage parameters')}>
               {Object.entries(other.usage_facts).map(([key, value]) => (
-                <DetailRow
-                  key={key}
-                  label={key}
-                  value={String(value)}
-                  mono
-                />
+                <DetailRow key={key} label={key} value={String(value)} mono />
               ))}
             </DetailSection>
           )}

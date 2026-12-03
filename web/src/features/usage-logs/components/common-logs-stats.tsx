@@ -93,13 +93,20 @@ export function CommonLogsStats() {
     )
   }
 
+  let cost = stats?.ops_fee
+    ? '¥' + stats.ops_fee.amount
+    : formatLogQuota(stats?.quota || 0)
+  if (!sensitiveVisible) cost = '••••'
   return (
     <div className='flex flex-wrap items-center gap-2'>
-      <StatBadge
-        label={t('Usage')}
-        value={sensitiveVisible ? formatLogQuota(stats?.quota || 0) : '••••'}
-        accent='bg-sky-500/70'
-      />
+      <StatBadge label={t('Usage')} value={cost} accent='bg-sky-500/70' />
+      {!!stats?.ops_fee?.pending && (
+        <StatBadge
+          label={t('Awaiting operations fee')}
+          value={stats.ops_fee.pending}
+          accent='bg-amber-500/70'
+        />
+      )}
       <StatBadge
         label={t('RPM')}
         value={stats?.rpm || 0}

@@ -17,6 +17,7 @@ export function ConsoleModelBreakdown(props: {
   loading: boolean
 }) {
   const { t } = useTranslation()
+  const hasOpsFee = props.data.some((row) => !!row.ops_fee)
   const rows = useMemo(() => {
     const models = new Map<
       string,
@@ -32,11 +33,13 @@ export function ConsoleModelBreakdown(props: {
       }
       model.requests += row.count ?? 0
       model.tokens += row.token_used ?? 0
-      model.quota += row.quota ?? 0
+      model.quota += hasOpsFee
+        ? Number(row.ops_fee?.amount) || 0
+        : (row.quota ?? 0)
       models.set(name, model)
     }
     return [...models.values()].sort((a, b) => b.quota - a.quota)
-  }, [props.data])
+  }, [props.data, hasOpsFee])
   const total = rows.reduce((value, row) => value + row.quota, 0)
   return (
     <section
@@ -95,7 +98,8 @@ export function ConsoleModelBreakdown(props: {
               header: t('Usage'),
               className: 'text-right',
               cellClassName: 'text-right tabular-nums',
-              cell: (row) => formatQuota(row.quota),
+              cell: (row) =>
+                hasOpsFee ? '¥' + row.quota.toFixed(6) : formatQuota(row.quota),
             },
             {
               id: 'share',

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
+	"github.com/go-redis/redis/v8"
 )
 
 var hotBuckets sync.Map
@@ -140,6 +143,7 @@ func QuerySummaryAll(hours int, groups []string) (SummaryAllResult, error) {
 
 	totals := map[string]counters{}
 	modelBuckets := map[string]map[int64]counters{}
+	shared := sharedActiveSummary(allowedGroups)
 	for _, row := range rows {
 		value := counters{
 			requestCount:   row.RequestCount,
@@ -163,6 +167,9 @@ func QuerySummaryAll(hours int, groups []string) (SummaryAllResult, error) {
 			}
 		}
 		snap := value.(*atomicBucket).snapshot()
+		if _, exists := shared[k]; exists {
+			return true
+		}
 		if snap.requestCount == 0 {
 			return true
 		}
@@ -170,6 +177,10 @@ func QuerySummaryAll(hours int, groups []string) (SummaryAllResult, error) {
 		mergeModelBucket(modelBuckets, k.model, k.bucketTs, snap)
 		return true
 	})
+	for key, value := range shared {
+		mergeModelTotals(totals, key.model, value)
+		mergeModelBucket(modelBuckets, key.model, key.bucketTs, value)
+	}
 
 	models := make([]ModelSummary, 0, len(totals))
 	for name, total := range totals {
@@ -416,7 +427,58 @@ func recordRedis(key bucketKey, sample Sample) {
 		pipe.HIncrBy(ctx, redisKey, "gen_ms", sample.GenerationMs)
 	}
 	pipe.Expire(ctx, redisKey, time.Hour)
+	indexKey := fmt.Sprintf("perf:active:%d", key.bucketTs)
+	pipe.SAdd(ctx, indexKey, redisKey)
+	pipe.Expire(ctx, indexKey, time.Hour)
 	_, _ = pipe.Exec(ctx)
+}
+
+// The dashboard can be served by a different blue/green process than the relay.
+// Use the shared active bucket once, rather than adding it to the local copy.
+func sharedActiveSummary(allowed map[string]struct{}) map[bucketKey]counters {
+	result := map[bucketKey]counters{}
+	if !common.RedisEnabled || common.RDB == nil {
+		return result
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	at := bucketStart(time.Now().Unix())
+	keys, err := common.RDB.SMembers(ctx, fmt.Sprintf("perf:active:%d", at)).Result()
+	if err != nil || len(keys) > 512 {
+		return result
+	}
+	pipe := common.RDB.Pipeline()
+	commands := map[bucketKey]*redis.StringStringMapCmd{}
+	for _, raw := range keys {
+		if !strings.HasPrefix(raw, "perf:") {
+			continue
+		}
+		parts := strings.Split(raw, ":")
+		if len(parts) < 4 {
+			continue
+		}
+		ts, err := strconv.ParseInt(parts[len(parts)-1], 10, 64)
+		if err != nil || ts != at {
+			continue
+		}
+		group := parts[len(parts)-2]
+		if allowed != nil {
+			if _, ok := allowed[group]; !ok {
+				continue
+			}
+		}
+		key := bucketKey{model: strings.Join(parts[1:len(parts)-2], ":"), group: group, bucketTs: ts}
+		commands[key] = pipe.HGetAll(ctx, raw)
+	}
+	_, _ = pipe.Exec(ctx)
+	for key, command := range commands {
+		values, err := command.Result()
+		if err != nil || len(values) == 0 {
+			continue
+		}
+		result[key] = redisCounters(values)
+	}
+	return result
 }
 
 func mergeRedisActiveBuckets(merged map[bucketKey]counters, params QueryParams, startTs int64, endTs int64) {

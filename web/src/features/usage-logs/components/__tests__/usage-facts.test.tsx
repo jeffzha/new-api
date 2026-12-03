@@ -64,7 +64,11 @@ function makeLog(other: LogOtherData): UsageLog {
   }
 }
 
-function renderDetails(other: LogOtherData, promptTokens = 0): QueryClient {
+function renderDetails(
+  other: LogOtherData,
+  promptTokens = 0,
+  opsFee?: UsageLog['ops_fee']
+): QueryClient {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -79,7 +83,11 @@ function renderDetails(other: LogOtherData, promptTokens = 0): QueryClient {
   render(
     <QueryClientProvider client={queryClient}>
       <DetailsDialog
-        log={{ ...makeLog(other), prompt_tokens: promptTokens }}
+        log={{
+          ...makeLog(other),
+          prompt_tokens: promptTokens,
+          ops_fee: opsFee,
+        }}
         isAdmin={false}
         isRoot={false}
         open
@@ -95,6 +103,22 @@ function rowValue(label: string): string | null {
 }
 
 describe('usage facts billing details', () => {
+  test('total cost uses the confirmed OPS amount instead of local quota conversion', () => {
+    queryClients.push(
+      renderDetails({}, 0, {
+        status: 'available',
+        amount: '0.000040',
+        currency: 'CNY',
+      })
+    )
+    expect(rowValue('Total Cost')).toBe('¥0.000040')
+  })
+  test('pending OPS total cost never falls back to a local charge', () => {
+    queryClients.push(
+      renderDetails({}, 0, { status: 'waiting', amount: null, currency: 'CNY' })
+    )
+    expect(rowValue('Total Cost')).toBe('Awaiting operations fee')
+  })
   test('shows the settled image count and a per-image price', () => {
     const queryClient = renderDetails({
       billing_mode: 'tiered_expr',

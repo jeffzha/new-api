@@ -26,15 +26,29 @@ var channel2advancedCustomConfig map[int]*kitdto.AdvancedCustomConfig
 var channelSyncLock sync.RWMutex
 
 func InitChannelCache() {
+	channelReloadLock.Lock()
+	defer channelReloadLock.Unlock()
+	// Publish before reading the snapshot: a concurrent later edit must not
+	// label our earlier snapshot with its final revision.
+	publishChannelRevision()
+	if !reloadChannelCache() {
+		channelRevision = ""
+	}
+}
+
+func reloadChannelCache() bool {
 	if !common.MemoryCacheEnabled {
 		InvalidatePricingCache()
 		rebuildTaskAliasView()
-		return
+		return true
 	}
 	newChannelId2channel := make(map[int]*Channel)
 	newChannel2advancedCustomConfig := make(map[int]*kitdto.AdvancedCustomConfig)
 	var channels []*Channel
-	DB.Find(&channels)
+	if err := DB.Find(&channels).Error; err != nil {
+		common.SysError("channel cache refresh failed")
+		return false
+	}
 	for _, channel := range channels {
 		newChannelId2channel[channel.Id] = channel
 		if channel.Type == constant.ChannelTypeAdvancedCustom {
@@ -44,7 +58,10 @@ func InitChannelCache() {
 		}
 	}
 	var abilities []*Ability
-	DB.Find(&abilities)
+	if err := DB.Find(&abilities).Error; err != nil {
+		common.SysError("ability cache refresh failed")
+		return false
+	}
 	groups := make(map[string]bool)
 	for _, ability := range abilities {
 		groups[ability.Group] = true
@@ -59,6 +76,9 @@ func InitChannelCache() {
 		}
 		groups := strings.SplitSeq(channel.Group, ",")
 		for group := range groups {
+			if newGroup2model2channels[group] == nil {
+				newGroup2model2channels[group] = make(map[string][]int)
+			}
 			models := channel.GetModels()
 			for _, model := range models {
 				if _, ok := newGroup2model2channels[group][model]; !ok {
@@ -105,13 +125,16 @@ func InitChannelCache() {
 	InvalidatePricingCache()
 	rebuildTaskAliasView()
 	common.SysLog("channels synced from database")
+	return true
 }
 
 func SyncChannelCache(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
 		common.SysLog("syncing channels from database")
-		InitChannelCache()
+		channelReloadLock.Lock()
+		reloadChannelCache()
+		channelReloadLock.Unlock()
 	}
 }
 
@@ -121,6 +144,7 @@ func GetRandomSatisfiedChannel(
 	retry int,
 	filters []dto.ChannelFilter,
 ) (*Channel, error) {
+	ensureChannelRevision()
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
 		return GetChannel(group, model, retry, filters)
@@ -218,6 +242,7 @@ func GetRandomSatisfiedChannel(
 }
 
 func CacheGetChannel(id int) (*Channel, error) {
+	ensureChannelRevision()
 	if !common.MemoryCacheEnabled {
 		return GetChannelById(id, true)
 	}
@@ -232,6 +257,7 @@ func CacheGetChannel(id int) (*Channel, error) {
 }
 
 func CacheGetChannelInfo(id int) (*ChannelInfo, error) {
+	ensureChannelRevision()
 	if !common.MemoryCacheEnabled {
 		channel, err := GetChannelById(id, true)
 		if err != nil {

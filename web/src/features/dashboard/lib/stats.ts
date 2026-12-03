@@ -41,7 +41,17 @@ export function calculateDashboardStats(data: QuotaDataItem[]) {
       totalQuota: acc.totalQuota + (Number(item.quota) || 0),
       totalCount: acc.totalCount + (Number(item.count) || 0),
       totalTokens: acc.totalTokens + (Number(item.token_used) || 0),
+      opsFee: acc.opsFee + (Number(item.ops_fee?.amount) || 0),
+      opsPending: acc.opsPending + (item.ops_fee?.pending || 0),
+      hasOpsFee: acc.hasOpsFee || !!item.ops_fee,
     }),
-    { totalQuota: 0, totalCount: 0, totalTokens: 0 }
+    {
+      totalQuota: 0,
+      totalCount: 0,
+      totalTokens: 0,
+      opsFee: 0,
+      opsPending: 0,
+      hasOpsFee: false,
+    }
   )
 }

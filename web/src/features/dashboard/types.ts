@@ -23,6 +23,12 @@ import type { TimeGranularity } from '@/lib/time'
 // ============================================================================
 
 export interface QuotaDataItem {
+  ops_fee?: {
+    amount: string
+    currency: string
+    confirmed: number
+    pending: number
+  }
   id?: number
   user_id?: number
   username?: string

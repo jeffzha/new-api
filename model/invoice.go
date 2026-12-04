@@ -212,7 +212,8 @@ func invoiceProratedCents(paidCents, consumedQuota, paidQuota int64) (int64, boo
 }
 
 // invoiceEligibleCentsByTopUp returns the paid amount that has actually been
-// consumed. Durable wallets use exact funding-lot consumption; legacy wallets
+// consumed. Durable wallets include paid model-debt repayments only after funding
+// actually settles the debt; outstanding debt is never invoiceable. Legacy wallets
 // reconstruct the paid remainder from verified top-ups and the current wallet,
 // following the platform's non-paid-before-paid consumption order.
 func invoiceEligibleCentsByTopUp(db *gorm.DB, userID int, topUps []TopUp, lockUser bool) (map[int]int64, error) {
@@ -262,24 +263,39 @@ func invoiceEligibleCentsByTopUp(db *gorm.DB, userID int, topUps []TopUp, lockUs
 		for _, capacity := range capacities {
 			sourceIDs = append(sourceIDs, topUpByID[capacity.TopUpID].TradeNo)
 		}
+		// Aggregate repayments per lot before joining, so several repayments
+		// cannot multiply the lot's initial funding or direct consumption.
+		modelRepayments := db.Model(&AgencyDebtRepayment{}).
+			Select("funding_lot_id, SUM(quota - reversed_quota) AS model_debt_repaid").
+			Where("source_kind IS NULL OR source_kind IN ?", []string{"", "paid"}).
+			Where("debt_id IN (?)", db.Model(&AgencyFundingDebt{}).Select("id").
+				Where("user_id = ? AND debt_kind = ?", userID, AgencyDebtKindModelCharge)).
+			Group("funding_lot_id")
 		var totals []struct {
-			SourceID     string
-			PaidInitial  int64
-			PaidConsumed int64
+			SourceID        string
+			PaidInitial     int64
+			PaidConsumed    int64
+			PaidDebtRepaid  int64
+			ModelDebtRepaid int64
 		}
-		if err := db.Model(&AgencyFundingLot{}).
-			Select("source_id, COALESCE(SUM(paid_initial), 0) AS paid_initial, COALESCE(SUM(paid_consumed), 0) AS paid_consumed").
-			Where("user_id = ? AND source_id IN ? AND source_kind IN ?", userID, sourceIDs, []string{"payment_self", "payment_assisted"}).
-			Group("source_id").
+		if err := db.Model(&AgencyFundingLot{}).Table(AgencyTablePrefix+"funding_lots AS lots").
+			Select("lots.source_id, COALESCE(SUM(lots.paid_initial), 0) AS paid_initial, COALESCE(SUM(lots.paid_consumed), 0) AS paid_consumed, COALESCE(SUM(lots.paid_debt_repaid), 0) AS paid_debt_repaid, COALESCE(SUM(repaid.model_debt_repaid), 0) AS model_debt_repaid").
+			Joins("LEFT JOIN (?) AS repaid ON repaid.funding_lot_id = lots.id", modelRepayments).
+			Where("lots.user_id = ? AND lots.source_id IN ? AND lots.source_kind IN ?", userID, sourceIDs, []string{"payment_self", "payment_assisted"}).
+			Group("lots.source_id").
 			Scan(&totals).Error; err != nil {
 			return nil, err
 		}
 		bySource := make(map[string]struct{ initial, consumed int64 }, len(totals))
 		for _, total := range totals {
-			if total.PaidInitial <= 0 || total.PaidConsumed < 0 || total.PaidConsumed > total.PaidInitial {
+			if total.PaidInitial <= 0 || total.PaidConsumed < 0 || total.PaidConsumed > total.PaidInitial ||
+				total.PaidDebtRepaid < 0 || total.PaidDebtRepaid > total.PaidInitial-total.PaidConsumed ||
+				total.ModelDebtRepaid < 0 || total.ModelDebtRepaid > total.PaidDebtRepaid {
 				return nil, ErrInvoiceSourceUnavailable
 			}
-			bySource[total.SourceID] = struct{ initial, consumed int64 }{total.PaidInitial, total.PaidConsumed}
+			// These are disjoint net buckets: refunds/reversals remove repayments
+			// from paid_debt_repaid before returned funds can be consumed again.
+			bySource[total.SourceID] = struct{ initial, consumed int64 }{total.PaidInitial, total.PaidConsumed + total.ModelDebtRepaid}
 		}
 		for _, capacity := range capacities {
 			total, ok := bySource[topUpByID[capacity.TopUpID].TradeNo]

@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func setupInvoiceTest(t *testing.T, actualMoney string) (*User, *TopUp) {
@@ -59,6 +60,269 @@ func validInvoiceInput(topUpID int, cents int64) InvoiceApplicationInput {
 		TaxNumber:     "91310000TEST000001",
 		ReceiverEmail: "billing@example.com",
 		Lines:         []InvoiceApplicationLineInput{{TopUpID: topUpID, AllocatedCents: cents}},
+	}
+}
+
+func recordInvoiceTestPayment(t *testing.T, userID int, source, actualMoney string, quota int64) *TopUp {
+	t.Helper()
+	topUp := createLegacyInvoiceTestTopUp(t, userID, source, source+"-receipt", actualMoney, fmt.Sprint(quota))
+	var payment TopupPaymentSnapshot
+	var conversion TopupQuotaConversion
+	require.NoError(t, common.UnmarshalJsonStr(topUp.PaymentSnapshot, &payment))
+	require.NoError(t, common.UnmarshalJsonStr(topUp.QuotaConversionSnapshot, &conversion))
+	for _, replay := range []bool{false, true} {
+		require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+			if err := RecordAgencyTopup(tx, int64(userID), "payment_self", source, "payment_callback", quota, 0,
+				&TopupFundingSnapshot{Payment: &payment, Conversion: &conversion}); err != nil {
+				return err
+			}
+			if replay {
+				return nil
+			}
+			return tx.Model(&User{}).Where("id = ?", userID).Update("quota", gorm.Expr("quota + ?", quota)).Error
+		}))
+	}
+	return topUp
+}
+
+func TestInvoicePaidDebtRepaymentsAcrossDialects(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := agencyDialectDB(t, dialect)
+			if db == nil {
+				t.Skip("isolated external test database is not configured")
+			}
+			versionQuery := "SELECT VERSION()"
+			if dialect == "sqlite" {
+				versionQuery = "SELECT sqlite_version()"
+			}
+			var version string
+			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+			pool, err := db.DB()
+			require.NoError(t, err)
+			pool.SetMaxOpenConns(1)
+			t.Cleanup(func() { require.NoError(t, pool.Close()) })
+			require.NoError(t, db.Migrator().DropTable(append(AgencyModels(), &InvoiceApplicationLine{}, &InvoiceApplicationEvent{}, &InvoiceApplicationDocument{}, &InvoiceApplication{}, &TopUp{}, &User{})...))
+			require.NoError(t, db.AutoMigrate(&User{}, &TopUp{}, &InvoiceApplication{}, &InvoiceApplicationLine{}, &InvoiceApplicationEvent{}, &InvoiceApplicationDocument{}))
+			require.NoError(t, MigrateAgency(db))
+			previousDB, previousRedis, previousBatch := DB, common.RedisEnabled, common.BatchUpdateEnabled
+			DB, common.RedisEnabled, common.BatchUpdateEnabled = db, false, false
+			t.Cleanup(func() { DB, common.RedisEnabled, common.BatchUpdateEnabled = previousDB, previousRedis, previousBatch })
+			user := User{Username: "invoice-debt-user", AffCode: "invoice-debt-user-aff", BillingMode: AgencyDurableBillingMode, FundingVersion: 1}
+			require.NoError(t, db.Create(&user).Error)
+
+			// Two actual credit allocations have no invoiceable payment yet.
+			for _, charge := range []struct {
+				id     string
+				amount int64
+			}{{"invoice-debt-A", 100}, {"invoice-debt-B", 50}} {
+				require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+					_, err := ReserveAgencyFundingTx(tx, int64(user.Id), charge.id, charge.amount)
+					return err
+				}))
+			}
+			require.NoError(t, db.Model(&User{}).Where("id = ?", user.Id).Update("quota", -150).Error)
+			summary, err := GetInvoiceSummary(user.Id)
+			require.NoError(t, err)
+			assert.Zero(t, summary.AvailableCents)
+
+			first := recordInvoiceTestPayment(t, user.Id, "invoice-repayment-first", "40.00", 40)
+			summary, err = GetInvoiceSummary(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, int64(4000), summary.AvailableCents)
+			application, err := CreateInvoiceApplication(user.Id, validInvoiceInput(first.Id, 4000))
+			require.NoError(t, err)
+			_, err = CreateInvoiceApplication(user.Id, validInvoiceInput(first.Id, 1))
+			require.ErrorIs(t, err, ErrInvoiceSourceExhausted)
+			require.NoError(t, ReviewInvoiceApplication(44, common.RoleAdminUser, application.ID, true, ""))
+			require.NoError(t, IssueInvoiceApplication(44, common.RoleAdminUser, application.ID, InvoiceIssueInput{
+				InvoiceNumber: "INVOICE-DEBT-PAID-001", InvoiceDate: common.GetTimestamp(), AmountCents: 4000,
+				FileName: "invoice.pdf", Data: []byte("%PDF-1.7 test"),
+			}))
+
+			// One later payment settles two debts. Joining ungrouped repayment
+			// rows would duplicate this payment's direct-consumption denominator.
+			second := recordInvoiceTestPayment(t, user.Id, "invoice-repayment-second", "120.00", 120)
+			_, err = ReserveAgencyFunding(int64(user.Id), "invoice-direct-consumption", 5)
+			require.NoError(t, err)
+			summary, err = GetInvoiceSummary(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, &InvoiceSummary{AvailableCents: 11500, IssuedCents: 4000}, summary)
+			_, err = CreateInvoiceApplication(user.Id, validInvoiceInput(first.Id, 1))
+			require.ErrorIs(t, err, ErrInvoiceSourceExhausted)
+			secondApplication, err := CreateInvoiceApplication(user.Id, validInvoiceInput(second.Id, 11500))
+			require.NoError(t, err)
+			require.NoError(t, WithdrawInvoiceApplication(user.Id, secondApplication.ID))
+
+			// Refunding debt B restores only its own 50 paid units. The old
+			// issued invoice stays unchanged and still occupies its first payment.
+			_, err = ReleaseAgencyFunding("invoice-debt-B", 50)
+			require.NoError(t, err)
+			summary, err = GetInvoiceSummary(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, &InvoiceSummary{AvailableCents: 6500, IssuedCents: 4000}, summary)
+			_, err = ReserveAgencyFunding(int64(user.Id), "invoice-reuse-returned-payment", 50)
+			require.NoError(t, err)
+			summary, err = GetInvoiceSummary(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, &InvoiceSummary{AvailableCents: 11500, IssuedCents: 4000}, summary)
+			_, err = CreateInvoiceApplication(user.Id, validInvoiceInput(second.Id, 11501))
+			require.ErrorIs(t, err, ErrInvoiceSourceExhausted)
+			secondApplication, err = CreateInvoiceApplication(user.Id, validInvoiceInput(second.Id, 11500))
+			require.NoError(t, err)
+			_, err = CreateInvoiceApplication(user.Id, validInvoiceInput(second.Id, 1))
+			require.ErrorIs(t, err, ErrInvoiceSourceExhausted)
+			require.NoError(t, WithdrawInvoiceApplication(user.Id, secondApplication.ID))
+
+			// A payment reversal reopens repaid debt. A replacement payment
+			// earns eligibility only for its own repayment, never the old one.
+			for i := range 2 {
+				require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+					_, created, err := ReverseAgencyTopupTx(tx, AgencyFundingReversalInput{
+						UserID: int64(user.Id), RefundID: "invoice-repayment-reversed",
+						SourceOperationID: second.TradeNo, Quota: 20, Reason: "payment_refund",
+					})
+					if err == nil {
+						assert.Equal(t, i == 0, created)
+					}
+					return err
+				}))
+			}
+			summary, err = GetInvoiceSummary(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, &InvoiceSummary{AvailableCents: 10000, IssuedCents: 4000}, summary)
+			recordInvoiceTestPayment(t, user.Id, "invoice-repayment-replacement", "15.00", 15)
+			summary, err = GetInvoiceSummary(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, &InvoiceSummary{AvailableCents: 11500, IssuedCents: 4000}, summary)
+			saved, err := GetInvoiceApplication(application.ID, user.Id, false)
+			require.NoError(t, err)
+			assert.Equal(t, int64(4000), saved.TotalCents)
+			assert.Equal(t, InvoiceStatusIssued, saved.Status)
+
+			if dialect != "sqlite" {
+				pool.SetMaxOpenConns(4)
+			}
+			var wg sync.WaitGroup
+			errs := make([]error, 2)
+			for i := range errs {
+				wg.Go(func() {
+					_, errs[i] = CreateInvoiceApplication(user.Id, validInvoiceInput(second.Id, 10000))
+				})
+			}
+			wg.Wait()
+			successes := 0
+			for _, err := range errs {
+				if err == nil {
+					successes++
+				} else {
+					require.ErrorIs(t, err, ErrInvoiceSourceExhausted)
+				}
+			}
+			assert.Equal(t, 1, successes)
+			summary, err = GetInvoiceSummary(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, &InvoiceSummary{AvailableCents: 1500, ReservedCents: 10000, IssuedCents: 4000}, summary)
+		})
+	}
+}
+
+func TestInvoiceRepaymentEligibilityAndHistoricalIssuedAmount(t *testing.T) {
+	user := setupPaymentSnapshotDB(t, AgencyDurableBillingMode)
+	require.NoError(t, DB.AutoMigrate(&InvoiceApplication{}, &InvoiceApplicationLine{}, &InvoiceApplicationEvent{}, &InvoiceApplicationDocument{}))
+	topUp := createInvoiceTestTopUp(t, user.Id, "invoice-historical-payment", "invoice-historical-receipt", "146.00", 10000000, 9987275)
+	var lot AgencyFundingLot
+	require.NoError(t, DB.Where("source_id = ?", topUp.TradeNo).First(&lot).Error)
+	require.NoError(t, DB.Model(&lot).Updates(map[string]any{"paid_available": 8772, "paid_debt_repaid": 3953}).Error)
+	debt := AgencyFundingDebt{UserID: int64(user.Id), OriginOperationID: "historical-model-debt", DebtKind: AgencyDebtKindModelCharge, OriginalQuota: 3953}
+	require.NoError(t, DB.Create(&debt).Error)
+	repayment := AgencyDebtRepayment{DebtID: debt.ID, RepaymentID: "historical-repaid", FundingLotID: &lot.ID, SourceKind: "", Quota: 3953}
+	require.NoError(t, DB.Create(&repayment).Error)
+	// Preserve an issued amount from before this fix, allowing only the six
+	// previously omitted cents rather than reserving the full amount again.
+	require.NoError(t, DB.Model(topUp).Update("invoice_issued_cents", 14581).Error)
+	summary, err := GetInvoiceSummary(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, &InvoiceSummary{AvailableCents: 6, IssuedCents: 14581}, summary)
+	// Adding the source-kind column to older databases left NULL values.
+	require.NoError(t, DB.Model(&repayment).Update("source_kind", nil).Error)
+	summary, err = GetInvoiceSummary(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, &InvoiceSummary{AvailableCents: 6, IssuedCents: 14581}, summary)
+	_, err = CreateInvoiceApplication(user.Id, validInvoiceInput(topUp.Id, 7))
+	require.ErrorIs(t, err, ErrInvoiceSourceExhausted)
+	_, err = CreateInvoiceApplication(user.Id, validInvoiceInput(topUp.Id, 6))
+	require.NoError(t, err)
+	_, err = CreateInvoiceApplication(user.Id, validInvoiceInput(topUp.Id, 1))
+	require.ErrorIs(t, err, ErrInvoiceSourceExhausted)
+}
+
+func TestInvoiceRepaymentsExcludeNonPaymentAndNonModelSources(t *testing.T) {
+	for _, source := range []struct {
+		name     string
+		kind     string
+		debtKind string
+		owner    int64
+	}{
+		{name: "bonus", kind: "nonpaid", debtKind: AgencyDebtKindModelCharge},
+		{name: "external", kind: "external", debtKind: AgencyDebtKindModelCharge},
+		{name: "chargeback", kind: "paid", debtKind: "payment_chargeback"},
+		{name: "another-user", kind: "paid", debtKind: AgencyDebtKindModelCharge, owner: 999999},
+	} {
+		t.Run(source.name, func(t *testing.T) {
+			user := setupPaymentSnapshotDB(t, AgencyDurableBillingMode)
+			require.NoError(t, DB.AutoMigrate(&InvoiceApplication{}, &InvoiceApplicationLine{}, &InvoiceApplicationEvent{}, &InvoiceApplicationDocument{}))
+			topUp := createInvoiceTestTopUp(t, user.Id, "excluded-repayment", "excluded-receipt", "100.00", 100, 10)
+			var lot AgencyFundingLot
+			require.NoError(t, DB.Where("source_id = ?", topUp.TradeNo).First(&lot).Error)
+			require.NoError(t, DB.Model(&lot).Updates(map[string]any{"paid_available": 70, "paid_debt_repaid": 20}).Error)
+			owner := int64(user.Id)
+			if source.owner != 0 {
+				owner = source.owner
+			}
+			debt := AgencyFundingDebt{UserID: owner, OriginOperationID: "excluded-debt", DebtKind: source.debtKind, OriginalQuota: 20}
+			require.NoError(t, DB.Create(&debt).Error)
+			require.NoError(t, DB.Create(&AgencyDebtRepayment{DebtID: debt.ID, RepaymentID: "excluded-repaid", FundingLotID: &lot.ID, SourceKind: source.kind, Quota: 20}).Error)
+			summary, err := GetInvoiceSummary(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1000), summary.AvailableCents)
+			_, err = CreateInvoiceApplication(user.Id, validInvoiceInput(topUp.Id, 1001))
+			require.ErrorIs(t, err, ErrInvoiceSourceExhausted)
+		})
+	}
+}
+
+func TestInvoiceRepaymentInvalidTotalsCannotIncreaseEligibility(t *testing.T) {
+	for _, amounts := range []struct {
+		name     string
+		initial  int64
+		consumed int64
+		repaid   int64
+		recorded int64
+	}{
+		{name: "negative-repaid", initial: 100, consumed: 10, repaid: -1},
+		{name: "exceeds-paid-funding", initial: 100, consumed: 60, repaid: 50},
+		{name: "missing-funding-evidence", initial: 100, consumed: 10, repaid: 20, recorded: 21},
+		{name: "addition-overflow", initial: math.MaxInt64, consumed: math.MaxInt64 - 1, repaid: 2},
+	} {
+		t.Run(amounts.name, func(t *testing.T) {
+			user := setupPaymentSnapshotDB(t, AgencyDurableBillingMode)
+			require.NoError(t, DB.AutoMigrate(&InvoiceApplication{}, &InvoiceApplicationLine{}, &InvoiceApplicationEvent{}, &InvoiceApplicationDocument{}))
+			topUp := createInvoiceTestTopUp(t, user.Id, "invalid-repayment", "invalid-repayment-receipt", "100.00", amounts.initial, amounts.consumed)
+			var lot AgencyFundingLot
+			require.NoError(t, DB.Where("source_id = ?", topUp.TradeNo).First(&lot).Error)
+			require.NoError(t, DB.Model(&lot).Update("paid_debt_repaid", amounts.repaid).Error)
+			if amounts.recorded > 0 {
+				debt := AgencyFundingDebt{UserID: int64(user.Id), OriginOperationID: "invalid-repayment-debt", DebtKind: AgencyDebtKindModelCharge, OriginalQuota: amounts.recorded}
+				require.NoError(t, DB.Create(&debt).Error)
+				require.NoError(t, DB.Create(&AgencyDebtRepayment{DebtID: debt.ID, RepaymentID: "invalid-repaid", FundingLotID: &lot.ID, SourceKind: "paid", Quota: amounts.recorded}).Error)
+			}
+			_, err := GetInvoiceSummary(user.Id)
+			require.ErrorIs(t, err, ErrInvoiceSourceUnavailable)
+			_, err = CreateInvoiceApplication(user.Id, validInvoiceInput(topUp.Id, 1))
+			require.ErrorIs(t, err, ErrInvoiceSourceUnavailable)
+		})
 	}
 }
 
@@ -168,9 +432,9 @@ func TestInvoiceConsumptionAcrossDialects(t *testing.T) {
 			previousDB := DB
 			DB = db
 			t.Cleanup(func() { DB = previousDB })
-			models := []any{&InvoiceApplicationLine{}, &InvoiceApplicationEvent{}, &InvoiceApplicationDocument{}, &InvoiceApplication{}, &AgencyFundingLot{}, &TopUp{}, &User{}, &AgencyOpsEvent{}, &AgencyOpsObjectRevision{}}
+			models := []any{&InvoiceApplicationLine{}, &InvoiceApplicationEvent{}, &InvoiceApplicationDocument{}, &InvoiceApplication{}, &AgencyDebtRepayment{}, &AgencyFundingDebt{}, &AgencyFundingLot{}, &TopUp{}, &User{}, &AgencyOpsEvent{}, &AgencyOpsObjectRevision{}}
 			require.NoError(t, db.Migrator().DropTable(models...))
-			require.NoError(t, db.AutoMigrate(&User{}, &TopUp{}, &AgencyFundingLot{}, &InvoiceApplication{}, &InvoiceApplicationLine{}, &InvoiceApplicationEvent{}, &InvoiceApplicationDocument{}, &AgencyOpsEvent{}, &AgencyOpsObjectRevision{}))
+			require.NoError(t, db.AutoMigrate(&User{}, &TopUp{}, &AgencyFundingLot{}, &AgencyFundingDebt{}, &AgencyDebtRepayment{}, &InvoiceApplication{}, &InvoiceApplicationLine{}, &InvoiceApplicationEvent{}, &InvoiceApplicationDocument{}, &AgencyOpsEvent{}, &AgencyOpsObjectRevision{}))
 			for i, mode := range []string{"legacy", AgencyDurableBillingMode} {
 				user := User{Username: fmt.Sprintf("invoice-%d", i), AffCode: fmt.Sprintf("invoice-aff-%d", i), BillingMode: mode, Quota: 500000}
 				require.NoError(t, db.Create(&user).Error)

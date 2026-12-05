@@ -1,3 +1,5 @@
+import type { TopupTrace } from '@/features/wallet/components/recharge-trace'
+
 export type InvoiceStatus =
   | 'pending_review'
   | 'rejected'
@@ -34,6 +36,7 @@ export interface InvoiceSource {
 }
 
 export interface InvoiceLine {
+  recharge?: TopupTrace
   id: number
   topup_id: number
   source_trade_no: string

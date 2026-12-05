@@ -51,6 +51,7 @@ import { DynamicPricingBreakdown } from '@/features/pricing/components/dynamic-p
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import { BILLING_PRICING_VARS } from '@/features/pricing/lib/billing-expr'
 import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
+import { LogRechargeTrace } from '@/features/wallet/components/recharge-trace'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import {
   formatBillingCurrencyFromUSD,
@@ -721,7 +722,9 @@ export function DetailsDialog(props: DetailsDialogProps) {
       contentClassName={cn(
         'min-w-0 overflow-hidden',
         'max-sm:max-h-[calc(100dvh-1.5rem)] max-sm:w-[calc(100vw-1.5rem)] max-sm:max-w-[calc(100vw-1.5rem)] max-sm:p-4',
-        isConsume && !isViolation ? 'sm:max-w-4xl lg:max-w-5xl' : 'sm:max-w-lg'
+        (isConsume && !isViolation) || (isTopup && other?.trade_no)
+          ? 'sm:max-w-4xl lg:max-w-5xl'
+          : 'sm:max-w-lg'
       )}
       headerClassName='max-sm:gap-1'
       titleClassName='flex items-center gap-2 text-base'
@@ -730,6 +733,9 @@ export function DetailsDialog(props: DetailsDialogProps) {
       bodyClassName='pr-2 sm:pr-4'
     >
       <div className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 sm:space-y-3'>
+        {isTopup && other?.trade_no && (
+          <LogRechargeTrace tradeNo={other.trade_no} enabled={props.open} />
+        )}
         {/* Overview section - key identifiers */}
         <div className='min-w-0 space-y-1'>
           {props.log.request_id && (

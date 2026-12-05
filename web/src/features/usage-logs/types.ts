@@ -114,6 +114,7 @@ export interface ToolSurchargeItem {
 }
 
 export interface LogOtherData {
+  trade_no?: string
   admin_info?: {
     is_multi_key?: boolean
     multi_key_index?: number

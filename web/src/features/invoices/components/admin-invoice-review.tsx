@@ -25,6 +25,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import {
   getAdminInvoiceApplications,
+  getInvoiceApplication,
   issueInvoiceApplication,
   reviewInvoiceApplication,
   reviewInvoiceVoid,
@@ -35,6 +36,7 @@ import {
   type AdminReviewAction,
 } from './application-history'
 import { InvoiceDetailsDialog } from './invoice-details-dialog'
+import { InvoiceRechargeSources } from './invoice-recharge-sources'
 
 function money(cents: number) {
   return `¥${(cents / 100).toFixed(2)}`
@@ -60,6 +62,40 @@ export function AdminInvoiceReview() {
   const [issueCode, setIssueCode] = useState('')
   const [issueDate, setIssueDate] = useState('')
   const [issueFile, setIssueFile] = useState<File | null>(null)
+  const sourceID =
+    approveItem?.id ?? reviewDialog?.item.id ?? issueItem?.id ?? null
+  const sources = useQuery({
+    queryKey: ['invoice', 'admin-detail', sourceID],
+    enabled: sourceID != null,
+    queryFn: async () => {
+      if (sourceID == null) return null
+      return (
+        requireServerSuccess(await getInvoiceApplication(sourceID, true))
+          .data ?? null
+      )
+    },
+  })
+  let sourceContent = null
+  if (sourceID != null) {
+    if (sources.isPending) {
+      sourceContent = <p role='status'>{t('Loading...')}</p>
+    } else if (sources.isError || !sources.data) {
+      sourceContent = (
+        <div role='alert' className='space-y-2'>
+          <p>{t('Failed to load invoice details')}</p>
+          <Button
+            variant='outline'
+            size='sm'
+            onClick={() => void sources.refetch()}
+          >
+            {t('Retry')}
+          </Button>
+        </div>
+      )
+    } else {
+      sourceContent = <InvoiceRechargeSources lines={sources.data.lines} />
+    }
+  }
   const applications = useQuery({
     queryKey: ['invoices', 'admin', status, page, pageSize],
     queryFn: async () =>
@@ -282,15 +318,26 @@ export function AdminInvoiceReview() {
         title={t('Approve invoice application')}
         desc={approveItem?.application_no ?? ''}
         confirmText={t('Approve')}
+        className='max-h-[90dvh] grid-rows-[auto_minmax(0,1fr)_auto] data-[size=default]:max-w-[calc(100vw-2rem)] data-[size=default]:sm:max-w-5xl'
+        disabled={!sources.data || sources.isFetching || sources.isError}
         isLoading={review.isPending}
         handleConfirm={() => {
           if (approveItem) {
             review.mutate({ item: approveItem, action: 'approve', reason: '' })
           }
         }}
-      />
+      >
+        <div
+          role='group'
+          aria-label={t('Invoice sources')}
+          className='min-h-0 overflow-y-auto'
+        >
+          {sourceContent}
+        </div>
+      </ConfirmDialog>
       <Dialog
         open={reviewDialog != null}
+        contentClassName='sm:max-w-5xl'
         onOpenChange={(open) => {
           if (!open) {
             setReviewDialog(null)
@@ -328,6 +375,7 @@ export function AdminInvoiceReview() {
           </>
         }
       >
+        {sourceContent}
         <div className='space-y-1.5'>
           <Label htmlFor='invoice-review-reason' required>
             {t('Reason')}
@@ -342,6 +390,7 @@ export function AdminInvoiceReview() {
       </Dialog>
       <Dialog
         open={issueItem != null}
+        contentClassName='sm:max-w-5xl'
         onOpenChange={(open) => !open && !issue.isPending && closeIssueDialog()}
         title={t('Issue invoice')}
         description={t(
@@ -371,6 +420,7 @@ export function AdminInvoiceReview() {
         }
       >
         <div className='space-y-4'>
+          {sourceContent}
           {issueItem && (
             <div className='bg-muted/50 rounded-md p-3 text-sm'>
               <div className='flex items-center justify-between'>

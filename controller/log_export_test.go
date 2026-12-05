@@ -27,6 +27,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -35,6 +36,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/agencycontract"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -44,6 +46,209 @@ import (
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func TestComprehensiveLogMoneyRejectsInvalidEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, other      string
+		quota, typ       int
+		want             string
+		include, invalid bool
+	}{
+		{"frozen numeric units", `{"quota_per_unit":100,"exchange_rate":2}`, 25, model.LogTypeConsume, "0.5", true, false},
+		{"frozen string units and refund", `{"quota_per_unit":"100","exchange_rate":"2","task_id":"task"}`, 25, model.LogTypeRefund, "-0.5", true, false},
+		{"cash refund excluded", `{"quota_source":"payment_refund"}`, 25, model.LogTypeRefund, "0", false, false},
+		{"invalid unit", `{"quota_per_unit":0}`, 25, model.LogTypeConsume, "0", false, true},
+		{"unknown currency", `{"quota_per_unit":100,"settlement_currency":"EUR"}`, 25, model.LogTypeConsume, "0", false, true},
+		{"invalid receipt", `{"quota_per_unit":"bad"}`, 25, model.LogTypeConsume, "0", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			amount, include, err := comprehensiveLogMoney(&model.Log{Quota: tc.quota, Type: tc.typ, Other: tc.other}, model.LogExportAgencyPricing{}, false)
+			if tc.invalid {
+				require.ErrorIs(t, err, errComprehensiveSettlement)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, amount.String())
+			assert.Equal(t, tc.include, include)
+		})
+	}
+}
+
+func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
+	previousRate := operation_setting.USDExchangeRate
+	operation_setting.USDExchangeRate = 7.3
+	t.Cleanup(func() { operation_setting.USDExchangeRate = previousRate })
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var db *gorm.DB
+			var err error
+			switch dialect {
+			case "mysql":
+				if os.Getenv("TEST_MYSQL_DSN") == "" {
+					t.Skip("isolated MySQL is not configured")
+				}
+				db, err = gorm.Open(mysql.Open(os.Getenv("TEST_MYSQL_DSN")), &gorm.Config{})
+			case "postgres":
+				if os.Getenv("TEST_POSTGRES_DSN") == "" {
+					t.Skip("isolated PostgreSQL is not configured")
+				}
+				db, err = gorm.Open(postgres.Open(os.Getenv("TEST_POSTGRES_DSN")), &gorm.Config{})
+			default:
+				db, err = gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+			}
+			require.NoError(t, err)
+			pool, err := db.DB()
+			require.NoError(t, err)
+			pool.SetMaxOpenConns(1)
+			t.Cleanup(func() { require.NoError(t, pool.Close()) })
+			tables := []any{&model.User{}, &model.TopUp{}, &model.Log{}, &model.InvoiceApplication{}, &model.AgencyFundingAllocation{}, &model.AgencyBillingOperation{}}
+			require.NoError(t, db.Migrator().DropTable(tables...))
+			t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(tables...)) })
+			require.NoError(t, db.AutoMigrate(tables...))
+			oldDB, oldLogDB := model.DB, model.LOG_DB
+			oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+			model.DB, model.LOG_DB = db, db
+			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
+			t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLogDB; common.SetDatabaseTypes(oldMain, oldLog) })
+			oldAddress, oldKey, oldPID := operation_setting.PayAddress, operation_setting.EpayKey, operation_setting.EpayId
+			operation_setting.PayAddress = ""
+			t.Cleanup(func() {
+				operation_setting.PayAddress, operation_setting.EpayKey, operation_setting.EpayId = oldAddress, oldKey, oldPID
+				epayTraceCache.Clear()
+			})
+			owner := model.User{Username: "trace-owner", AffCode: "trace-owner-aff", Quota: 60, UsedQuota: 40}
+			other := model.User{Username: "another-owner", AffCode: "another-owner-aff"}
+			require.NoError(t, db.Create(&owner).Error)
+			require.NoError(t, db.Create(&other).Error)
+			topup := model.TopUp{UserId: owner.Id, TradeNo: "business-order", PaymentProvider: model.PaymentProviderEpay, PaymentMethod: "wxpay", Status: common.TopUpStatusSuccess, CompleteTime: 100,
+				PaymentParams: "private-payment-secret", PaymentSnapshot: `{"actual_money":"100.00","currency_code":"CNY","payment_reference":"202612041234567890123456789"}`,
+				QuotaConversionSnapshot: `{"schema_version":1,"calculation":"test","credited_quota":"100"}`, InvoiceIssuedCents: 1000, InvoiceReservedCents: 500}
+			require.NoError(t, db.Create(&topup).Error)
+			require.NoError(t, db.Create(&model.TopUp{UserId: other.Id, TradeNo: "other-order", Status: common.TopUpStatusSuccess, CompleteTime: 100}).Error)
+			require.NoError(t, db.Create(&model.Log{UserId: owner.Id, Username: owner.Username, CreatedAt: 110, Type: model.LogTypeConsume, Quota: 10, Other: `{"quota_per_unit":100}`}).Error)
+			for _, log := range []model.Log{
+				{Type: model.LogTypeConsume, Quota: 60, RequestId: "segmented", Other: `{"quota_per_unit":"100","exchange_rate":"1","task_id":"task-1"}`},
+				{Type: model.LogTypeConsume, Quota: 20, RequestId: "segmented", Other: `{"quota_per_unit":"100","exchange_rate":"1","task_id":"task-1"}`},
+				{Type: model.LogTypeRefund, Quota: 30, Other: `{"quota_per_unit":"100","exchange_rate":"1","task_id":"task-1"}`},
+				{Type: model.LogTypeRefund, Quota: 999, Other: `{"quota_source":"payment_refund"}`},
+				{Type: model.LogTypeRefund, Quota: 999, CreatedAt: 200, Other: `{"quota_per_unit":100,"task_id":"outside-period"}`},
+			} {
+				log.UserId, log.Username = owner.Id, owner.Username
+				if log.CreatedAt == 0 {
+					log.CreatedAt = 111
+				}
+				require.NoError(t, db.Create(&log).Error)
+			}
+			event, err := common.Marshal(agencycontract.BillingEvent{UserID: int64(owner.Id), FinancialChargeID: "segmented", StandardQuota: 80, ChargedTotalQuota: 80, SalesBPS: 10000, QuotaPerUnit: "100", ExchangeRate: "1"})
+			require.NoError(t, err)
+			require.NoError(t, db.Create(&model.AgencyBillingOperation{ChargeID: "segmented", Operation: "finalize", OperationID: "segmented-finalize", CommittedResult: string(event)}).Error)
+			require.NoError(t, db.Create(&model.InvoiceApplication{UserID: owner.Id, ApplicationNo: "issued-in-period", Status: model.InvoiceStatusIssued, TotalCents: 1000, IssuedAt: 120}).Error)
+			params := model.LogExportParams{UserID: owner.Id, StartTimestamp: 90, EndTimestamp: 130}
+			var summaries, details [][]string
+			require.NoError(t, walkComprehensiveBill(context.Background(), params, func(v []string) error { summaries = append(summaries, v); return nil }, func(v []string) error { details = append(details, v); return nil }))
+			require.Len(t, summaries, 1)
+			require.Len(t, details, 1)
+			assert.Equal(t, []string{"trace-owner", fmt.Sprint(owner.Id), "100.00"}, summaries[0][:3])
+			assert.Equal(t, "10.00", summaries[0][4])
+			assert.Equal(t, "1.23000000", summaries[0][3])
+			assert.Equal(t, "30.00", summaries[0][5])
+			assert.Equal(t, "40.00", details[0][10])
+			assert.Equal(t, "60.00", details[0][11])
+			assert.Equal(t, "25.00", details[0][15])
+			assert.NotContains(t, fmt.Sprint(details), "private-payment-secret")
+			// Summary is retained even when there is no recharge in the period.
+			params.StartTimestamp = 101
+			summaries, details = nil, nil
+			require.NoError(t, walkComprehensiveBill(context.Background(), params, func(v []string) error { summaries = append(summaries, v); return nil }, func(v []string) error { details = append(details, v); return nil }))
+			assert.Len(t, details, 0)
+			assert.Equal(t, "0.00", summaries[0][2])
+			params.StartTimestamp = 90
+			var output bytes.Buffer
+			require.NoError(t, streamComprehensiveXLSX(context.Background(), params, &output, t.TempDir()))
+			book, err := excelize.OpenReader(bytes.NewReader(output.Bytes()))
+			require.NoError(t, err)
+			assert.Equal(t, []string{"用户汇总", "充值明细"}, book.GetSheetList())
+			assert.Equal(t, "202612041234567890123456789", mustCellValue(t, book, "充值明细", "F5"))
+			require.NoError(t, book.Close())
+			output.Reset()
+			require.NoError(t, streamComprehensiveCSV(context.Background(), params, &output))
+			reader := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(output.Bytes(), []byte{0xef, 0xbb, 0xbf})))
+			_, err = reader.ReadAll()
+			require.NoError(t, err) // all CSV rows have the same schema width
+			for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser} {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest("GET", "/api/log/export?type=100&format=csv&username=another-owner&user_id=999", nil)
+				c.Set("id", owner.Id)
+				c.Set("role", role)
+				writeLogExport(c, logExportQuery(c, role == common.RoleAdminUser))
+				require.Equal(t, 200, recorder.Code, recorder.Body.String())
+				assert.NotContains(t, recorder.Body.String(), "another-owner")
+			}
+			for _, username := range []string{"", owner.Username, other.Username} {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest("GET", "/api/log/export?type=100&format=csv&username="+username, nil)
+				c.Set("id", owner.Id)
+				c.Set("role", common.RoleRootUser)
+				GetAllLogsExport(c)
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				reader := csv.NewReader(strings.NewReader(strings.TrimPrefix(recorder.Body.String(), "\xEF\xBB\xBF")))
+				rows, err := reader.ReadAll()
+				require.NoError(t, err)
+				var names []string
+				for _, row := range rows {
+					if row[0] == "用户汇总" {
+						names = append(names, row[1])
+					}
+				}
+				if username == "" {
+					assert.Equal(t, []string{owner.Username, other.Username}, names)
+				} else {
+					assert.Equal(t, []string{username}, names)
+				}
+			}
+			// Unauthorized order lookup must not query Epay or reveal another user.
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "business-order", r.URL.Query().Get("out_trade_no"))
+				_, _ = io.WriteString(w, `{"code":1,"trade_no":"202612041234567890123456789","out_trade_no":"business-order","api_trade_no":"450000012345678901234567890","money":"100.00","type":"wxpay","status":1}`)
+			}))
+			defer server.Close()
+			operation_setting.PayAddress, operation_setting.EpayKey, operation_setting.EpayId = server.URL, "test-only-secret", "1"
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest("GET", "/api/log/topup-trace?trade_no=other-order", nil)
+			c.Set("id", owner.Id)
+			c.Set("role", common.RoleCommonUser)
+			GetLogTopupTrace(c)
+			assert.Contains(t, recorder.Body.String(), `"success":false`)
+			trace, err := model.GetTopupTrace(context.Background(), owner.Id, topup.TradeNo)
+			require.NoError(t, err)
+			enrichEpayTrace(context.Background(), trace)
+			assert.Equal(t, "450000012345678901234567890", trace.WechatTransactionID)
+			assert.Equal(t, "partial", trace.EvidenceStatus)
+			assert.Empty(t, trace.WechatMerchantID)
+			application := model.InvoiceApplication{UserID: owner.Id}
+			response := invoiceApplicationResponse{Lines: []invoiceLineResponse{{TopUpID: topup.Id, SourceTradeNo: topup.TradeNo}}}
+			require.NoError(t, attachInvoiceTraces(c, &application, &response))
+			require.NotNil(t, response.Lines[0].Recharge)
+			assert.Equal(t, trace.WechatTransactionID, response.Lines[0].Recharge.WechatTransactionID)
+			assert.Equal(t, trace.RemainingCents, response.Lines[0].Recharge.RemainingCents)
+			trace.PaymentReference = "wrong-receipt"
+			trace.WechatTransactionID = ""
+			enrichEpayTrace(context.Background(), trace)
+			assert.Equal(t, "mismatch", trace.EvidenceStatus)
+			assert.Empty(t, trace.WechatTransactionID)
+			// Missing receipts must never turn a partial subtotal into a full total.
+			require.NoError(t, db.Create(&model.TopUp{UserId: owner.Id, TradeNo: "missing-receipt", Status: common.TopUpStatusSuccess, CompleteTime: 101}).Error)
+			summaries = nil
+			require.NoError(t, walkComprehensiveBill(context.Background(), params, func(v []string) error { summaries = append(summaries, v); return nil }, func([]string) error { return nil }))
+			require.Len(t, summaries, 1)
+			assert.Equal(t, "凭据不全，无法完整核算", summaries[0][2])
+			assert.Equal(t, "1", summaries[0][8])
+		})
+	}
+}
 
 func TestLogExportQueryRestrictsUsernameToRoot(t *testing.T) {
 	tests := []struct {

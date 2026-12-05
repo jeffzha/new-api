@@ -39,14 +39,15 @@ type invoiceSourceResponse struct {
 }
 
 type invoiceLineResponse struct {
-	ID             int    `json:"id"`
-	TopUpID        int    `json:"topup_id"`
-	SourceTradeNo  string `json:"source_trade_no"`
-	PaidCents      int64  `json:"paid_cents"`
-	AllocatedCents int64  `json:"allocated_cents"`
-	Paid           string `json:"paid"`
-	Allocated      string `json:"allocated"`
-	CurrencyCode   string `json:"currency_code"`
+	Recharge       *model.TopupTrace `json:"recharge,omitempty"`
+	ID             int               `json:"id"`
+	TopUpID        int               `json:"topup_id"`
+	SourceTradeNo  string            `json:"source_trade_no"`
+	PaidCents      int64             `json:"paid_cents"`
+	AllocatedCents int64             `json:"allocated_cents"`
+	Paid           string            `json:"paid"`
+	Allocated      string            `json:"allocated"`
+	CurrencyCode   string            `json:"currency_code"`
 }
 
 type invoiceApplicationResponse struct {
@@ -233,6 +234,10 @@ func GetInvoiceApplication(c *gin.Context) {
 		return
 	}
 	response := invoiceApplicationDTO(application, false)
+	if err := attachInvoiceTraces(c, application, &response); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	response.Events, err = model.GetInvoiceApplicationEvents(applicationID, c.GetInt("id"), false)
 	if err != nil {
 		common.ApiError(c, err)
@@ -253,6 +258,10 @@ func GetAdminInvoiceApplication(c *gin.Context) {
 		return
 	}
 	response := invoiceApplicationDTO(application, true)
+	if err := attachInvoiceTraces(c, application, &response); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	response.Events, err = model.GetInvoiceApplicationEvents(applicationID, c.GetInt("id"), true)
 	if err != nil {
 		common.ApiError(c, err)

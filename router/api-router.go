@@ -388,6 +388,7 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute.GET("/search", middleware.AdminAuth(), controller.SearchAllLogs)
 		logRoute.GET("/self", middleware.UserAuth(), controller.GetUserLogs)
 		logRoute.GET("/self/export", middleware.UserAuth(), middleware.SearchRateLimit(), controller.GetUserLogsExport)
+		logRoute.GET("/topup-trace", middleware.UserAuth(), middleware.SearchRateLimit(), controller.GetLogTopupTrace)
 		logRoute.GET("/self/search", middleware.UserAuth(), middleware.SearchRateLimit(), controller.SearchUserLogs)
 
 		systemTaskRoute := apiRouter.Group("/system-task")

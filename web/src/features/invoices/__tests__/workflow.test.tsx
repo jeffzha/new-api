@@ -175,9 +175,14 @@ it('marks invalid source amounts accessibly and disables unselected amount input
 })
 
 it('requires administrator confirmation before approving an application', async () => {
-  vi.spyOn(api, 'get').mockResolvedValue({
-    data: { success: true, data: { items: [application], total: 1 } },
-  })
+  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data: url.endsWith('/7')
+        ? application
+        : { items: [application], total: 1 },
+    },
+  }))
   const post = vi
     .spyOn(api, 'post')
     .mockResolvedValue({ data: { success: true } })
@@ -187,6 +192,18 @@ it('requires administrator confirmation before approving an application', async 
   const dialog = await screen.findByRole('alertdialog', {
     name: 'Approve invoice application',
   })
+  expect(dialog).toHaveClass(
+    'max-h-[90dvh]',
+    'grid-rows-[auto_minmax(0,1fr)_auto]',
+    'data-[size=default]:sm:max-w-5xl'
+  )
+  const sourceRegion = within(dialog).getByRole('group', {
+    name: 'Invoice sources',
+  })
+  expect(sourceRegion).toHaveClass('min-h-0', 'overflow-y-auto')
+  expect(sourceRegion).not.toContainElement(
+    within(dialog).getByRole('button', { name: 'Approve' })
+  )
   await userEvent.click(within(dialog).getByRole('button', { name: 'Approve' }))
   await waitFor(() =>
     expect(post).toHaveBeenCalledWith(
@@ -197,9 +214,14 @@ it('requires administrator confirmation before approving an application', async 
 })
 
 it('requires a reason before an administrator can reject an application', async () => {
-  vi.spyOn(api, 'get').mockResolvedValue({
-    data: { success: true, data: { items: [application], total: 1 } },
-  })
+  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data: url.endsWith('/7')
+        ? application
+        : { items: [application], total: 1 },
+    },
+  }))
   const post = vi
     .spyOn(api, 'post')
     .mockResolvedValue({ data: { success: true } })
@@ -222,13 +244,48 @@ it('requires a reason before an administrator can reject an application', async 
   )
 })
 
+it('prevents approval when recharge source details fail and allows a successful retry', async () => {
+  let unavailable = true
+  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: url.endsWith('/7')
+      ? {
+          success: !unavailable,
+          message: 'Unavailable',
+          data: unavailable ? undefined : application,
+        }
+      : { success: true, data: { items: [application], total: 1 } },
+  }))
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  renderAdmin()
+  await userEvent.click(await screen.findByRole('button', { name: 'Approve' }))
+  const dialog = await screen.findByRole('alertdialog', {
+    name: 'Approve invoice application',
+  })
+  expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+    'Failed to load invoice details'
+  )
+  expect(within(dialog).getByRole('button', { name: 'Approve' })).toBeDisabled()
+  expect(post).not.toHaveBeenCalled()
+  unavailable = false
+  await userEvent.click(within(dialog).getByRole('button', { name: 'Retry' }))
+  await waitFor(() =>
+    expect(
+      within(dialog).getByRole('button', { name: 'Approve' })
+    ).toBeEnabled()
+  )
+})
+
 it('blocks issue until an invoice number, date and PDF are supplied', async () => {
-  vi.spyOn(api, 'get').mockResolvedValue({
+  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
     data: {
       success: true,
-      data: { items: [{ ...application, status: 'approved' }], total: 1 },
+      data: url.endsWith('/7')
+        ? { ...application, status: 'approved' }
+        : { items: [{ ...application, status: 'approved' }], total: 1 },
     },
-  })
+  }))
   renderAdmin()
   await userEvent.click(
     await screen.findByRole('button', { name: 'Issue invoice' })
@@ -276,7 +333,9 @@ it('keeps translated all and rejected labels on the Chinese status trigger after
   await userEvent.click(trigger)
   await userEvent.click(await screen.findByRole('option', { name: '已驳回' }))
   await waitFor(() => {
-    const selected = screen.getByRole('combobox', { name: locale.t('Invoice status') })
+    const selected = screen.getByRole('combobox', {
+      name: locale.t('Invoice status'),
+    })
     expect(selected).toHaveTextContent('已驳回')
     expect(selected).not.toHaveTextContent('rejected')
   })

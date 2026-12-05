@@ -10,6 +10,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import { getInvoiceApplication } from '../api'
 import type { InvoiceApplication } from '../types'
 import { InvoiceDownloadButton } from './invoice-download-button'
+import { InvoiceRechargeSources } from './invoice-recharge-sources'
 import {
   getInvoiceEmailLabel,
   getInvoiceStatusLabel,
@@ -122,26 +123,7 @@ function InvoiceDetails(props: {
           )}
         </div>
       )}
-      <div className='space-y-2'>
-        <h4 className='font-medium'>{t('Invoice sources')}</h4>
-        {application.lines.length === 0 ? (
-          <p className='text-muted-foreground text-sm'>
-            {t('No invoice sources')}
-          </p>
-        ) : (
-          application.lines.map((line) => (
-            <div
-              key={line.id}
-              className='flex flex-wrap items-center justify-between gap-2 rounded-md border p-3 text-sm'
-            >
-              <span className='break-all'>{line.source_trade_no}</span>
-              <span>
-                {line.allocated} / {t('Paid')} {line.paid}
-              </span>
-            </div>
-          ))
-        )}
-      </div>
+      <InvoiceRechargeSources lines={application.lines} />
       {application.review_reason && (
         <div className='bg-muted/50 rounded-md p-3 text-sm'>
           <span className='font-medium'>{t('Review reason')}: </span>
@@ -252,6 +234,7 @@ export function InvoiceDetailsDialog(props: {
       open={props.applicationId != null}
       onOpenChange={props.onOpenChange}
       title={title}
+      contentClassName='sm:max-w-5xl'
       description={t(
         'Review application information, invoice sources and audit events.'
       )}

@@ -86,9 +86,17 @@ func writeStreamingLogExport(c *gin.Context, params model.LogExportParams, forma
 	contentType := "text/csv; charset=utf-8"
 	if format == "xlsx" {
 		contentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-		err = streamLogExportXLSX(ctx, params, w, directory)
+		if params.LogType == comprehensiveBillType {
+			err = streamComprehensiveXLSX(ctx, params, w, directory)
+		} else {
+			err = streamLogExportXLSX(ctx, params, w, directory)
+		}
 	} else {
-		err = streamLogExportCSV(ctx, params, w)
+		if params.LogType == comprehensiveBillType {
+			err = streamComprehensiveCSV(ctx, params, w)
+		} else {
+			err = streamLogExportCSV(ctx, params, w)
+		}
 	}
 	if err != nil {
 		if c.Request.Context().Err() != nil {
@@ -98,7 +106,7 @@ func writeStreamingLogExport(c *gin.Context, params model.LogExportParams, forma
 		status := http.StatusInternalServerError
 		if errors.Is(err, context.DeadlineExceeded) {
 			message, status = "账单生成超过 5 分钟，请缩小时间范围或增加筛选条件", http.StatusRequestTimeout
-		} else if errors.Is(err, errLogExportExcelRows) || errors.Is(err, errLogExportExcelCell) || errors.Is(err, errLogExportFileSize) || errors.Is(err, errLogExportTempSize) {
+		} else if errors.Is(err, errComprehensiveSettlement) || errors.Is(err, model.ErrTopupTraceTooLarge) || errors.Is(err, errLogExportExcelRows) || errors.Is(err, errLogExportExcelCell) || errors.Is(err, errLogExportFileSize) || errors.Is(err, errLogExportTempSize) {
 			message, status = err.Error(), http.StatusBadRequest
 		}
 		c.JSON(status, gin.H{"success": false, "message": message})

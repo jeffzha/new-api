@@ -57,9 +57,12 @@ import { CompactDateTimeRangePicker } from './compact-date-time-range-picker'
 import { useLogsViewScope } from './usage-logs-provider'
 
 const route = getRouteApi('/_authenticated/usage-logs/$section')
-const billTypes = [2, 1, 8, 4, 5, 6].flatMap((value) =>
-  LOG_TYPES.filter((item) => item.value === value)
-)
+const billTypes = [
+  { value: 100, label: 'Comprehensive summary' },
+  ...[2, 1, 8, 4, 5, 6].flatMap((value) =>
+    LOG_TYPES.filter((item) => item.value === value)
+  ),
+]
 
 type BillUserOption = Pick<User, 'id' | 'username' | 'display_name'>
 const emptyBillUsers: BillUserOption[] = []
@@ -231,7 +234,12 @@ export function CommonLogsHeaderActions() {
       params.end_timestamp = end ? Math.floor(end.getTime() / 1000) : undefined
       params.username = isRootView ? selectedUser?.username : undefined
       params.type = billType
-      if (billType === 1 || billType === 8 || billType === 4) {
+      if (
+        billType === 1 ||
+        billType === 8 ||
+        billType === 4 ||
+        billType === 100
+      ) {
         params.model_name = undefined
         params.token_name = undefined
         params.channel = undefined
@@ -315,7 +323,15 @@ export function CommonLogsHeaderActions() {
                 label: t(item.label),
               }))}
               onValueChange={(value) => {
-                if (value !== null) setBillType(value)
+                if (value !== null) {
+                  setBillType(value)
+                  if (
+                    value === 100 &&
+                    (format === 'pdf' || format === 'docx')
+                  ) {
+                    setFormat('xlsx')
+                  }
+                }
               }}
             >
               <SelectTrigger
@@ -340,6 +356,16 @@ export function CommonLogsHeaderActions() {
               <AlertDescription className='text-xs'>
                 {t(
                   "Actual consumption is the customer's final charge after agency sales pricing, customer-specific pricing, and applicable discounts. Exported files show whether each charge used an agency discount and the discount amount."
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
+          {billType === 100 && (
+            <Alert>
+              <Info className='size-4' />
+              <AlertDescription className='text-xs'>
+                {t(
+                  'Period totals cover recharge, consumption and issued invoices. Allocation, uninvoiced amounts and balances are current, not historical closing balances.'
                 )}
               </AlertDescription>
             </Alert>
@@ -421,7 +447,12 @@ export function CommonLogsHeaderActions() {
                 { value: 'pdf', label: t('PDF document') },
                 { value: 'csv', label: t('CSV file') },
                 { value: 'docx', label: t('Word document (DOCX)') },
-              ]}
+              ].filter(
+                (item) =>
+                  billType !== 100 ||
+                  item.value === 'xlsx' ||
+                  item.value === 'csv'
+              )}
               onValueChange={(value) => {
                 if (value) setFormat(value as typeof format)
               }}
@@ -436,11 +467,15 @@ export function CommonLogsHeaderActions() {
                 <SelectItem value='xlsx'>
                   {t('Excel workbook (XLSX)')}
                 </SelectItem>
-                <SelectItem value='pdf'>{t('PDF document')}</SelectItem>
+                {billType !== 100 && (
+                  <SelectItem value='pdf'>{t('PDF document')}</SelectItem>
+                )}
                 <SelectItem value='csv'>{t('CSV file')}</SelectItem>
-                <SelectItem value='docx'>
-                  {t('Word document (DOCX)')}
-                </SelectItem>
+                {billType !== 100 && (
+                  <SelectItem value='docx'>
+                    {t('Word document (DOCX)')}
+                  </SelectItem>
+                )}
               </SelectContent>
             </Select>
           </div>

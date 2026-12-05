@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/xuri/excelize/v2"
@@ -114,6 +115,28 @@ func logExportTableRows(document logExportDocument) [][]string {
 }
 
 func writeLogExport(c *gin.Context, params model.LogExportParams) {
+	if c.Query("type") == "100" {
+		if params.IsAdmin && c.GetInt("role") < common.RoleRootUser {
+			params.IsAdmin = false
+			params.UserID = c.GetInt("id")
+			params.Username = ""
+		}
+		format := strings.ToLower(c.DefaultQuery("format", "xlsx"))
+		if format != "csv" && format != "xlsx" {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "综合汇总请使用 Excel 或 CSV"})
+			return
+		}
+		params.LogType = comprehensiveBillType
+		select {
+		case logExportSlot <- struct{}{}:
+			defer func() { <-logExportSlot }()
+		default:
+			c.JSON(http.StatusTooManyRequests, gin.H{"success": false, "message": "当前有账单正在生成，请稍后再试"})
+			return
+		}
+		writeStreamingLogExport(c, params, format)
+		return
+	}
 	params.LogType = model.LogTypeConsume
 	if value, exists := c.GetQuery("type"); exists {
 		logType, err := strconv.Atoi(value)

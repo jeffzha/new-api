@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -13,6 +14,53 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestTopupTraceAcrossDialects(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := agencyDialectDB(t, dialect)
+			if db == nil {
+				t.Skip("isolated external test database is not configured")
+			}
+			pool, err := db.DB()
+			require.NoError(t, err)
+			pool.SetMaxOpenConns(1)
+			t.Cleanup(func() { require.NoError(t, pool.Close()) })
+			require.NoError(t, db.Migrator().DropTable(append(AgencyModels(), &TopUp{}, &User{})...))
+			require.NoError(t, db.AutoMigrate(&TopUp{}, &User{}))
+			require.NoError(t, MigrateAgency(db))
+			previous := DB
+			DB = db
+			t.Cleanup(func() { DB = previous })
+			user := User{Username: "trace-owner", AffCode: "trace-aff", BillingMode: AgencyDurableBillingMode}
+			require.NoError(t, db.Create(&user).Error)
+			topup := createInvoiceTestTopUp(t, user.Id, "trace-paid", "epay-001", "100.00", 100, 25)
+			require.NoError(t, db.Model(topup).Updates(map[string]any{"payment_provider": PaymentProviderEpay, "payment_method": "wxpay", "invoice_issued_cents": 1000, "invoice_reserved_cents": 500}).Error)
+			require.NoError(t, db.Model(&AgencyFundingLot{}).Where("source_id = ?", topup.TradeNo).Updates(map[string]any{"paid_available": 40, "paid_reserved": 5, "paid_revoked": 20, "paid_debt_repaid": 10}).Error)
+			// Non-model debt repayment and revoked money are not unspent funds.
+			trace, err := GetTopupTrace(context.Background(), user.Id, topup.TradeNo)
+			require.NoError(t, err)
+			assert.Equal(t, int64(2500), *trace.ConsumedCents)
+			assert.Equal(t, int64(4500), *trace.RemainingCents)
+			assert.Equal(t, int64(1500), *trace.UninvoicedCents)
+			assert.Equal(t, int64(1000), *trace.AvailableCents)
+			assert.Equal(t, "epay-001", trace.WechatMerchantOrder)
+			assert.Empty(t, trace.WechatMerchantID)
+			assert.Equal(t, "funding_ledger", trace.AllocationBasis)
+			_, err = GetTopupTrace(context.Background(), user.Id+1, topup.TradeNo)
+			assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+			unknown := TopUp{UserId: user.Id, TradeNo: "trace-missing", Status: common.TopUpStatusSuccess}
+			require.NoError(t, db.Create(&unknown).Error)
+			trace, err = GetTopupTrace(context.Background(), user.Id, unknown.TradeNo)
+			require.NoError(t, err)
+			assert.Nil(t, trace.PaidCents)
+			assert.Nil(t, trace.ConsumedCents)
+			// A read-only report must not mutate invoice reservations.
+			require.NoError(t, db.First(topup, topup.Id).Error)
+			assert.Equal(t, int64(500), topup.InvoiceReservedCents)
+		})
+	}
+}
 
 func setupInvoiceTest(t *testing.T, actualMoney string) (*User, *TopUp) {
 	t.Helper()

@@ -93,6 +93,7 @@ afterEach(() => {
 })
 
 it.each([
+  { label: 'Comprehensive summary', type: 100, relayFilters: false },
   { label: 'Consume', type: 2, relayFilters: true },
   { label: 'Top-up', type: 1, relayFilters: false },
   { label: 'Quota Adjustment', type: 8, relayFilters: false },

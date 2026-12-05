@@ -7533,6 +7533,10 @@
     "Invoice allocation": "开票分摊",
     "Payment identifiers do not match; verify the original order before reconciliation.": "支付单号不一致，请核对原订单后再对账",
     "Some payment identifiers are unavailable. Amounts are unchanged.": "部分支付单号暂未获取，不影响账务金额",
-    "Recharge source {{index}}": "充值来源 {{index}}"
+    "Recharge source {{index}}": "充值来源 {{index}}",
+    "Alipay transaction number": "支付宝交易号",
+    "Also the payment platform merchant order": "同时也是支付平台商户订单号",
+    "Payment platform merchant order": "支付平台商户订单号",
+    "Payment platform merchant number": "支付平台商户号"
   }
 }

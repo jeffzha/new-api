@@ -36,6 +36,58 @@ const trace: TopupTrace = {
 
 afterEach(() => vi.restoreAllMocks())
 
+it('shows Alipay identifiers in logs and invoice sources without suggesting missing WeChat orders', async () => {
+  const alipay = {
+    ...trace,
+    method: 'alipay',
+    payment_transaction_id: '2026091822001432851428272396',
+    payment_merchant_order: trace.payment_reference,
+    payment_merchant_id: '',
+    wechat_transaction_id: '',
+    wechat_merchant_order: '',
+    evidence_status: 'verified',
+  }
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: alipay },
+  })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <LogRechargeTrace tradeNo={alipay.trade_no} enabled />
+    </QueryClientProvider>
+  )
+  expect(await screen.findByText(alipay.payment_transaction_id)).toBeVisible()
+  expect(screen.getByText('Alipay transaction number')).toBeVisible()
+  expect(
+    screen.queryByText('WeChat transaction number')
+  ).not.toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  view.unmount()
+  client.clear()
+  render(
+    <InvoiceRechargeSources
+      lines={[
+        {
+          id: 1,
+          topup_id: 1,
+          source_trade_no: alipay.trade_no,
+          paid_cents: 10000,
+          paid: '100.00',
+          allocated_cents: 500,
+          allocated: '5.00',
+          currency_code: 'CNY',
+          recharge: alipay,
+        },
+      ]}
+    />
+  )
+  expect(screen.getByText(alipay.payment_transaction_id)).toBeVisible()
+  expect(screen.getByText('Alipay')).toBeVisible()
+  expect(screen.queryByText('WeChat Pay')).not.toBeInTheDocument()
+})
+
 it('groups payment identifiers into three linked stages without repeating matching merchant orders', () => {
   render(<RechargeTrace trace={trace} />)
   const flow = screen.getByRole('list', { name: 'Linked payment orders' })

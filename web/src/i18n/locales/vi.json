@@ -7181,6 +7181,10 @@
     "Invoice allocation": "Phân bổ hóa đơn",
     "Payment identifiers do not match; verify the original order before reconciliation.": "Mã thanh toán không khớp. Hãy kiểm tra đơn gốc trước khi đối soát.",
     "Some payment identifiers are unavailable. Amounts are unchanged.": "Chưa lấy được một số mã thanh toán. Số tiền không thay đổi.",
-    "Recharge source {{index}}": "Nguồn nạp {{index}}"
+    "Recharge source {{index}}": "Nguồn nạp {{index}}",
+    "Alipay transaction number": "Mã giao dịch Alipay",
+    "Also the payment platform merchant order": "Cũng là mã đơn hàng của bên bán trên nền tảng thanh toán",
+    "Payment platform merchant order": "Mã đơn hàng của bên bán trên nền tảng thanh toán",
+    "Payment platform merchant number": "Mã bên bán trên nền tảng thanh toán"
   }
 }

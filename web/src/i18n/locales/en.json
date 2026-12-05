@@ -7343,6 +7343,10 @@
     "Invoice allocation": "Invoice allocation",
     "Payment identifiers do not match; verify the original order before reconciliation.": "Payment identifiers do not match; verify the original order before reconciliation.",
     "Some payment identifiers are unavailable. Amounts are unchanged.": "Some payment identifiers are unavailable. Amounts are unchanged.",
-    "Recharge source {{index}}": "Recharge source {{index}}"
+    "Recharge source {{index}}": "Recharge source {{index}}",
+    "Alipay transaction number": "Alipay transaction number",
+    "Also the payment platform merchant order": "Also the payment platform merchant order",
+    "Payment platform merchant order": "Payment platform merchant order",
+    "Payment platform merchant number": "Payment platform merchant number"
   }
 }

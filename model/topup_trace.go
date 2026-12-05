@@ -11,31 +11,51 @@ import (
 // TopupTrace is a read-only projection. Unknown historical evidence is never
 // replaced with current payment configuration or inferred from a log amount.
 type TopupTrace struct {
-	TopUpID             int    `json:"topup_id"`
-	UserID              int    `json:"user_id"`
-	TradeNo             string `json:"trade_no"`
-	Provider            string `json:"provider"`
-	Method              string `json:"method"`
-	PaidAt              int64  `json:"paid_at"`
-	PaymentReference    string `json:"payment_reference"`
-	WechatTransactionID string `json:"wechat_transaction_id"`
-	WechatMerchantOrder string `json:"wechat_merchant_order"`
-	WechatMerchantID    string `json:"wechat_merchant_id"`
-	EvidenceStatus      string `json:"evidence_status"`
-	Currency            string `json:"currency"`
-	PaidCents           *int64 `json:"paid_cents"`
-	ConsumedCents       *int64 `json:"consumed_cents"`
-	RemainingCents      *int64 `json:"remaining_cents"`
-	IssuedCents         int64  `json:"issued_cents"`
-	ReservedCents       int64  `json:"reserved_cents"`
-	UninvoicedCents     *int64 `json:"uninvoiced_cents"`
-	AvailableCents      *int64 `json:"available_cents"`
-	AllocationBasis     string `json:"allocation_basis"`
+	TopUpID              int    `json:"topup_id"`
+	UserID               int    `json:"user_id"`
+	TradeNo              string `json:"trade_no"`
+	Provider             string `json:"provider"`
+	Method               string `json:"method"`
+	PaidAt               int64  `json:"paid_at"`
+	PaymentReference     string `json:"payment_reference"`
+	PaymentTransactionID string `json:"payment_transaction_id"`
+	PaymentMerchantOrder string `json:"payment_merchant_order"`
+	PaymentMerchantID    string `json:"payment_merchant_id"`
+	WechatTransactionID  string `json:"wechat_transaction_id"`
+	WechatMerchantOrder  string `json:"wechat_merchant_order"`
+	WechatMerchantID     string `json:"wechat_merchant_id"`
+	EvidenceStatus       string `json:"evidence_status"`
+	Currency             string `json:"currency"`
+	PaidCents            *int64 `json:"paid_cents"`
+	ConsumedCents        *int64 `json:"consumed_cents"`
+	RemainingCents       *int64 `json:"remaining_cents"`
+	IssuedCents          int64  `json:"issued_cents"`
+	ReservedCents        int64  `json:"reserved_cents"`
+	UninvoicedCents      *int64 `json:"uninvoiced_cents"`
+	AvailableCents       *int64 `json:"available_cents"`
+	AllocationBasis      string `json:"allocation_basis"`
 }
 
 const TopupTraceMaxUserRows = 10000
 
 var ErrTopupTraceTooLarge = errors.New("单个用户充值记录超过 10000 笔，请联系管理员分批核对，未生成不完整账单")
+
+func NewTopupPaymentTrace(topup *TopUp) TopupTrace {
+	trace := TopupTrace{TopUpID: topup.Id, UserID: topup.UserId, TradeNo: topup.TradeNo,
+		Provider: topup.PaymentProvider, Method: topup.PaymentMethod, PaidAt: topup.CompleteTime,
+		EvidenceStatus: "not_recorded"}
+	var payment TopupPaymentSnapshot
+	if common.UnmarshalJsonStr(topup.PaymentSnapshot, &payment) == nil {
+		trace.PaymentReference, trace.Currency = payment.PaymentReference, payment.CurrencyCode
+	}
+	if trace.Provider == PaymentProviderEpay && trace.Method == "wxpay" {
+		trace.WechatMerchantOrder = trace.PaymentReference
+	}
+	if _, paid, verified := invoicePaymentCents(topup); verified {
+		trace.PaidCents = &paid
+	}
+	return trace
+}
 
 func GetTopupTraces(ctx context.Context, userID int) ([]TopupTrace, error) {
 	var result []TopupTrace
@@ -85,20 +105,11 @@ func GetTopupTraces(ctx context.Context, userID int) ([]TopupTrace, error) {
 		result = make([]TopupTrace, 0, len(topups))
 		for i := range topups {
 			topup := &topups[i]
-			trace := TopupTrace{TopUpID: topup.Id, UserID: userID, TradeNo: topup.TradeNo,
-				Provider: topup.PaymentProvider, Method: topup.PaymentMethod, PaidAt: topup.CompleteTime,
-				IssuedCents: topup.InvoiceIssuedCents, ReservedCents: topup.InvoiceReservedCents,
-				EvidenceStatus: "not_recorded", AllocationBasis: "unavailable"}
-			var payment TopupPaymentSnapshot
-			if common.UnmarshalJsonStr(topup.PaymentSnapshot, &payment) == nil {
-				trace.PaymentReference, trace.Currency = payment.PaymentReference, payment.CurrencyCode
-			}
-			if trace.Provider == PaymentProviderEpay && trace.Method == "wxpay" {
-				trace.WechatMerchantOrder = trace.PaymentReference
-			}
-			_, paid, verified := invoicePaymentCents(topup)
-			if verified {
-				trace.PaidCents = &paid
+			trace := NewTopupPaymentTrace(topup)
+			trace.IssuedCents, trace.ReservedCents = topup.InvoiceIssuedCents, topup.InvoiceReservedCents
+			trace.AllocationBasis = "unavailable"
+			if trace.PaidCents != nil {
+				paid := *trace.PaidCents
 				if consumed, ok := eligible[topup.Id]; ok {
 					remaining := paid - consumed
 					if user.BillingMode == AgencyDurableBillingMode {

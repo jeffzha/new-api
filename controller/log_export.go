@@ -55,6 +55,8 @@ func logExportSummaryValues(label string, amount float64) []string {
 var errLogExportDocumentSize = errors.New("PDF/Word 账单内容过多，请选择 Excel/CSV 格式或缩小时间范围")
 
 func loadLogExportDocument(ctx context.Context, params model.LogExportParams) (logExportDocument, error) {
+	paymentContext, cancelPayments := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelPayments()
 	document := logExportDocument{LogType: params.LogType, MonthTotal: make(map[string]float64)}
 	textBytes := 0
 	err := model.WalkConsumeLogsForExport(ctx, params, func(logs []*model.Log, funding map[model.LogExportFundingKey]model.LogExportFunding, agencyPricing map[model.LogExportFundingKey]model.LogExportAgencyPricing) error {
@@ -67,7 +69,7 @@ func loadLogExportDocument(ctx context.Context, params model.LogExportParams) (l
 		if textBytes > 8<<20 {
 			return errLogExportDocumentSize
 		}
-		rows, err := logExportBatchRows(ctx, params.LogType, logs, funding, agencyPricing)
+		rows, err := logExportBatchRows(ctx, paymentContext, params.LogType, logs, funding, agencyPricing)
 		if err != nil {
 			return err
 		}

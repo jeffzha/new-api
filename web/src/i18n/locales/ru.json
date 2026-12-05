@@ -7181,6 +7181,10 @@
     "Invoice allocation": "Распределение по счетам",
     "Payment identifiers do not match; verify the original order before reconciliation.": "Платёжные номера не совпадают. Проверьте исходный заказ перед сверкой.",
     "Some payment identifiers are unavailable. Amounts are unchanged.": "Некоторые платёжные номера недоступны. Суммы не изменены.",
-    "Recharge source {{index}}": "Пополнение {{index}}"
+    "Recharge source {{index}}": "Пополнение {{index}}",
+    "Alipay transaction number": "Номер транзакции Alipay",
+    "Also the payment platform merchant order": "Также номер заказа продавца в платёжной системе",
+    "Payment platform merchant order": "Номер заказа продавца в платёжной системе",
+    "Payment platform merchant number": "Номер продавца в платёжной системе"
   }
 }

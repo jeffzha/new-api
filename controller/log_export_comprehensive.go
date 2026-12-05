@@ -21,7 +21,7 @@ import (
 const comprehensiveBillType = 100
 
 var comprehensiveSummaryHeaders = []string{"用户名", "用户ID", "期间充值金额（元）", "期间消耗金额（元）", "期间已开票金额（元）", "当前已消费未开票金额（元）", "当前用户余额（元）", "当前开票占用金额（元）", "期间支付凭据缺失笔数"}
-var comprehensiveTopupHeaders = []string{"用户名", "用户ID", "充值时间", "充值金额（元）", "聚合平台充值单号", "Epay订单号", "Epay商户订单号", "微信订单号", "微信商户订单号", "微信商户号", "本次充值累计消耗（元）", "本次充值当前剩余（元）", "本次充值累计已开票（元）", "本次充值已消费未开票（元）", "本次充值开票占用（元）", "本次充值可申请开票（元）", "支付核验状态", "分摊依据"}
+var comprehensiveTopupHeaders = []string{"用户名", "用户ID", "充值时间", "充值金额（元）", "聚合平台充值单号", "支付方式", "Epay订单号", "Epay商户订单号", "支付平台交易号（微信/支付宝）", "支付平台商户订单号", "支付平台商户号", "本次充值累计消耗（元）", "本次充值当前剩余（元）", "本次充值累计已开票（元）", "本次充值已消费未开票（元）", "本次充值开票占用（元）", "本次充值可申请开票（元）", "支付核验状态", "分摊依据"}
 
 const comprehensiveNotice = "充值、消耗、已开票按所选时间段统计；消耗为逐笔扣费减期间任务退款，跨期退款可能使本期净消耗为负。优先使用冻结换算凭据，旧日志无换算快照时按导出时额度单位与汇率折算。未开票、开票占用、余额及每笔充值分摊为导出时状态，不是期末历史快照。未开票仅含已消费部分，包含审核占用；可申请金额另扣审核占用。未偿还欠款不计可开票，已偿还模型欠款仅计一次。缺失凭据显示未记录，外币不混入人民币合计。旧钱包分摊为历史重建。"
 
@@ -149,10 +149,9 @@ func walkComprehensiveBill(ctx context.Context, params model.LogExportParams, su
 				} else {
 					paid = paid.Add(decimal.NewFromInt(*trace.PaidCents))
 				}
-				values := []string{user.Username, strconv.Itoa(user.Id), time.Unix(trace.PaidAt, 0).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05"), traceCents(trace.PaidCents), trace.TradeNo, trace.PaymentReference, "", trace.WechatTransactionID, trace.WechatMerchantOrder, trace.WechatMerchantID, traceCents(trace.ConsumedCents), traceCents(trace.RemainingCents), model.FormatInvoiceCents(trace.IssuedCents), traceCents(trace.UninvoicedCents), model.FormatInvoiceCents(trace.ReservedCents), traceCents(trace.AvailableCents), trace.EvidenceStatus, trace.AllocationBasis}
-				if trace.Provider == model.PaymentProviderEpay {
-					values[6] = trace.TradeNo
-				}
+				values := []string{user.Username, strconv.Itoa(user.Id), time.Unix(trace.PaidAt, 0).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05"), traceCents(trace.PaidCents), trace.TradeNo}
+				values = append(values, paymentTraceExportValues(&trace)...)
+				values = append(values, traceCents(trace.ConsumedCents), traceCents(trace.RemainingCents), model.FormatInvoiceCents(trace.IssuedCents), traceCents(trace.UninvoicedCents), model.FormatInvoiceCents(trace.ReservedCents), traceCents(trace.AvailableCents), trace.EvidenceStatus, trace.AllocationBasis)
 				for i := range values {
 					values[i] = logExportCSVSafe(values[i])
 				}

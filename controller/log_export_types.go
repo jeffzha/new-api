@@ -26,7 +26,7 @@ func logExportSchemaFor(logType int) logExportSchema {
 	case model.LogTypeTopup:
 		schema.Title = "充值明细"
 		schema.Notice = "仅包含用户直充和代充；实付金额及币种来自支付凭据，历史缺失显示未记录。到账额度为原始额度单位，不等同于实付人民币。"
-		schema.Headers = []string{"用户名称", "用户ID", "时间", "充值来源", "商户订单号", "支付方式", "实付金额", "币种", "到账额度（原始单位）", "说明"}
+		schema.Headers = []string{"用户名称", "用户ID", "时间", "充值来源", "商户订单号", "支付方式", "实付金额", "币种", "到账额度（原始单位）", "说明", "Epay订单号", "Epay商户订单号", "支付平台交易号（微信/支付宝）", "支付平台商户订单号", "支付平台商户号", "支付核验状态"}
 	case model.LogTypeQuotaAdjustment:
 		schema.Title = "额度调整明细"
 		schema.Notice = "包含管理员额度调整和兑换码兑换，含可识别的历史记录。额度为原始单位；未记录的方向及调整前后额度不作推算。"
@@ -146,6 +146,16 @@ func logExportEventValues(logType int, row logExportRow) []string {
 			quota = strconv.Itoa(log.Quota)
 		}
 		values = append(values, source, other.TradeNo, method, amount, currency, quota, log.Content)
+		payment := paymentTraceExportValues(row.PaymentTrace)
+		if row.PaymentTrace != nil {
+			values[5] = payment[0]
+		}
+		values = append(values, payment[1:]...)
+		status := "not_recorded"
+		if row.PaymentTrace != nil {
+			status = row.PaymentTrace.EvidenceStatus
+		}
+		values = append(values, status)
 	case model.LogTypeQuotaAdjustment:
 		direction, before, after := "未记录", "未记录", "未记录"
 		if other.Direction == "credit" || other.Op.Action == "user.quota_add" || strings.HasPrefix(log.Content, "Increased user quota by ") {
@@ -198,7 +208,7 @@ func logExportEventValues(logType int, row logExportRow) []string {
 	return values
 }
 
-func logExportBatchRows(ctx context.Context, logType int, logs []*model.Log, funds map[model.LogExportFundingKey]model.LogExportFunding, prices map[model.LogExportFundingKey]model.LogExportAgencyPricing) ([]logExportRow, error) {
+func logExportBatchRows(ctx, paymentContext context.Context, logType int, logs []*model.Log, funds map[model.LogExportFundingKey]model.LogExportFunding, prices map[model.LogExportFundingKey]model.LogExportAgencyPricing) ([]logExportRow, error) {
 	var topups map[model.LogExportFundingKey]model.TopUp
 	if logType == model.LogTypeTopup {
 		var err error
@@ -208,6 +218,7 @@ func logExportBatchRows(ctx context.Context, logType int, logs []*model.Log, fun
 		}
 	}
 	rows := make([]logExportRow, 0, len(logs))
+	pending := make([]*model.TopupTrace, 0, len(topups))
 	for _, log := range logs {
 		other, parsed := parseLogExportOther(log)
 		if !parsed {
@@ -222,9 +233,17 @@ func logExportBatchRows(ctx context.Context, logType int, logs []*model.Log, fun
 			_ = common.UnmarshalJsonStr(log.Other, &event)
 			if topup, ok := topups[model.LogExportFundingKey{UserID: int64(log.UserId), RequestID: event.TradeNo}]; ok {
 				row.Topup = &topup
+				trace := model.NewTopupPaymentTrace(&topup)
+				row.PaymentTrace = &trace
+				if topup.Status == common.TopUpStatusSuccess && trace.PaidCents != nil {
+					pending = append(pending, &trace)
+				}
 			}
 		}
 		rows = append(rows, row)
+	}
+	if len(pending) > 0 {
+		enrichEpayTraces(paymentContext, pending)
 	}
 	return rows, nil
 }

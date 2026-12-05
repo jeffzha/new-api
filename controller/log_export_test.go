@@ -74,6 +74,71 @@ func TestComprehensiveLogMoneyRejectsInvalidEvidence(t *testing.T) {
 	}
 }
 
+func TestPaymentTraceRejectsUnverifiedEvidence(t *testing.T) {
+	oldAddress, oldKey, oldPID := operation_setting.PayAddress, operation_setting.EpayKey, operation_setting.EpayId
+	t.Cleanup(func() {
+		operation_setting.PayAddress, operation_setting.EpayKey, operation_setting.EpayId = oldAddress, oldKey, oldPID
+		epayTraceCache.Clear()
+	})
+	for _, tc := range []struct {
+		name, method, money, transaction, want string
+		missingReceipt, canceled, unavailable  bool
+	}{
+		{name: "alipay without merchant ID", method: "alipay", money: "100.00", transaction: "alipay-transaction", want: "verified"},
+		{name: "wrong method", method: "wxpay", money: "100.00", transaction: "wechat-transaction", want: "mismatch"},
+		{name: "wrong amount", method: "alipay", money: "99.99", transaction: "alipay-transaction", want: "mismatch"},
+		{name: "missing transaction", method: "alipay", money: "100.00", want: "partial"},
+		{name: "missing receipt", missingReceipt: true, want: "not_recorded"},
+		{name: "canceled export lookup", canceled: true, want: "unavailable"},
+		{name: "payment service unavailable", unavailable: true, want: "unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			epayTraceCache.Clear()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.missingReceipt || tc.canceled {
+					t.Error("unverified or canceled trace queried provider")
+				}
+				if tc.unavailable {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				payload, err := common.Marshal(map[string]any{"code": 1, "trade_no": "epay-order", "out_trade_no": "local-order", "api_trade_no": tc.transaction, "money": tc.money, "type": tc.method, "status": 1})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = w.Write(payload)
+			}))
+			defer server.Close()
+			operation_setting.PayAddress, operation_setting.EpayKey, operation_setting.EpayId = server.URL, "test-only-secret", "1"
+			paid := int64(10000)
+			trace := model.TopupTrace{Provider: model.PaymentProviderEpay, Method: "alipay", TradeNo: "local-order", PaymentReference: "epay-order", PaidCents: &paid}
+			if tc.missingReceipt {
+				trace.PaidCents = nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.canceled {
+				cancel()
+			}
+			enrichEpayTraces(ctx, []*model.TopupTrace{&trace})
+			assert.Equal(t, tc.want, trace.EvidenceStatus)
+			assert.Empty(t, trace.WechatTransactionID)
+			if tc.want == "verified" {
+				assert.Equal(t, tc.transaction, trace.PaymentTransactionID)
+			} else {
+				assert.Empty(t, trace.PaymentTransactionID)
+			}
+			if tc.want == "mismatch" && tc.method == "wxpay" {
+				trace.Method = "wxpay"
+				enrichEpayTrace(context.Background(), &trace)
+				assert.Equal(t, "verified", trace.EvidenceStatus, "cache must not mix payment methods")
+				assert.Equal(t, tc.transaction, trace.WechatTransactionID)
+			}
+		})
+	}
+}
+
 func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 	previousRate := operation_setting.USDExchangeRate
 	operation_setting.USDExchangeRate = 7.3
@@ -152,9 +217,9 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			assert.Equal(t, "10.00", summaries[0][4])
 			assert.Equal(t, "1.23000000", summaries[0][3])
 			assert.Equal(t, "30.00", summaries[0][5])
-			assert.Equal(t, "40.00", details[0][10])
-			assert.Equal(t, "60.00", details[0][11])
-			assert.Equal(t, "25.00", details[0][15])
+			assert.Equal(t, "40.00", details[0][11])
+			assert.Equal(t, "60.00", details[0][12])
+			assert.Equal(t, "25.00", details[0][16])
 			assert.NotContains(t, fmt.Sprint(details), "private-payment-secret")
 			// Summary is retained even when there is no recharge in the period.
 			params.StartTimestamp = 101
@@ -168,7 +233,7 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			book, err := excelize.OpenReader(bytes.NewReader(output.Bytes()))
 			require.NoError(t, err)
 			assert.Equal(t, []string{"用户汇总", "充值明细"}, book.GetSheetList())
-			assert.Equal(t, "202612041234567890123456789", mustCellValue(t, book, "充值明细", "F5"))
+			assert.Equal(t, "202612041234567890123456789", mustCellValue(t, book, "充值明细", "G5"))
 			require.NoError(t, book.Close())
 			output.Reset()
 			require.NoError(t, streamComprehensiveCSV(context.Background(), params, &output))
@@ -210,6 +275,10 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			}
 			// Unauthorized order lookup must not query Epay or reveal another user.
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("out_trade_no") == "alipay-order" {
+					_, _ = io.WriteString(w, `{"code":1,"trade_no":"epay-alipay-order","out_trade_no":"alipay-order","api_trade_no":"2026091822001432851428272396","money":"100.00","type":"alipay","status":1}`)
+					return
+				}
 				assert.Equal(t, "business-order", r.URL.Query().Get("out_trade_no"))
 				_, _ = io.WriteString(w, `{"code":1,"trade_no":"202612041234567890123456789","out_trade_no":"business-order","api_trade_no":"450000012345678901234567890","money":"100.00","type":"wxpay","status":1}`)
 			}))
@@ -226,7 +295,8 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			require.NoError(t, err)
 			enrichEpayTrace(context.Background(), trace)
 			assert.Equal(t, "450000012345678901234567890", trace.WechatTransactionID)
-			assert.Equal(t, "partial", trace.EvidenceStatus)
+			assert.Equal(t, "verified", trace.EvidenceStatus)
+			assert.Equal(t, trace.WechatTransactionID, trace.PaymentTransactionID)
 			assert.Empty(t, trace.WechatMerchantID)
 			application := model.InvoiceApplication{UserID: owner.Id}
 			response := invoiceApplicationResponse{Lines: []invoiceLineResponse{{TopUpID: topup.Id, SourceTradeNo: topup.TradeNo}}}
@@ -239,6 +309,45 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			enrichEpayTrace(context.Background(), trace)
 			assert.Equal(t, "mismatch", trace.EvidenceStatus)
 			assert.Empty(t, trace.WechatTransactionID)
+			assert.Empty(t, trace.PaymentTransactionID)
+			alipay := model.TopUp{UserId: owner.Id, TradeNo: "alipay-order", PaymentProvider: model.PaymentProviderEpay, PaymentMethod: "alipay", Status: common.TopUpStatusSuccess, CompleteTime: 102,
+				PaymentSnapshot: `{"actual_money":"100.00","currency_code":"CNY","payment_reference":"epay-alipay-order"}`, QuotaConversionSnapshot: topup.QuotaConversionSnapshot}
+			require.NoError(t, db.Create(&alipay).Error)
+			require.NoError(t, db.Create(&model.Log{UserId: owner.Id, Username: owner.Username, CreatedAt: 102, Type: model.LogTypeTopup, Other: `{"quota_source":"online_topup","trade_no":"alipay-order"}`}).Error)
+			response = invoiceApplicationResponse{Lines: []invoiceLineResponse{{TopUpID: topup.Id, SourceTradeNo: topup.TradeNo}, {TopUpID: alipay.Id, SourceTradeNo: alipay.TradeNo}}}
+			require.NoError(t, attachInvoiceTraces(c, &application, &response))
+			require.NotNil(t, response.Lines[1].Recharge)
+			assert.Equal(t, "2026091822001432851428272396", response.Lines[1].Recharge.PaymentTransactionID)
+			assert.Empty(t, response.Lines[1].Recharge.WechatTransactionID)
+			assert.Empty(t, response.Lines[1].Recharge.WechatMerchantOrder)
+			for _, typ := range []int{comprehensiveBillType, model.LogTypeTopup} {
+				for _, format := range []string{"csv", "xlsx"} {
+					recorder := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(recorder)
+					c.Request = httptest.NewRequest("GET", fmt.Sprintf("/api/log/self/export?type=%d&format=%s", typ, format), nil)
+					c.Set("id", owner.Id)
+					c.Set("role", common.RoleCommonUser)
+					GetUserLogsExport(c)
+					require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+					content := recorder.Body.String()
+					if format == "xlsx" {
+						book, err := excelize.OpenReader(bytes.NewReader(recorder.Body.Bytes()))
+						require.NoError(t, err)
+						sheet := "账单明细"
+						if typ == comprehensiveBillType {
+							sheet = "充值明细"
+						}
+						rows, err := book.GetRows(sheet)
+						require.NoError(t, err)
+						content = fmt.Sprint(rows)
+						require.NoError(t, book.Close())
+					}
+					assert.Contains(t, content, "支付平台交易号（微信/支付宝）")
+					assert.Contains(t, content, "支付宝")
+					assert.Contains(t, content, "2026091822001432851428272396")
+					assert.NotContains(t, content, "test-only-secret")
+				}
+			}
 			// Missing receipts must never turn a partial subtotal into a full total.
 			require.NoError(t, db.Create(&model.TopUp{UserId: owner.Id, TradeNo: "missing-receipt", Status: common.TopUpStatusSuccess, CompleteTime: 101}).Error)
 			summaries = nil
@@ -705,7 +814,7 @@ func TestTypedLogExportHistoryPermissionsAndFormats(t *testing.T) {
 				logs = append(logs, model.Log{Type: stored, UserId: 8, Username: "other", CreatedAt: 1790000100, Content: "other-user", Other: other})
 			}
 			require.NoError(t, db.CreateInBatches(logs, 50).Error)
-			require.NoError(t, db.Create(&model.TopUp{UserId: 7, TradeNo: "paid-order", FundingSource: "payment_assisted", PaymentMethod: "wxpay", PaymentSnapshot: `{"actual_money":"7.30","currency_code":"CNY","payment_reference":"receipt-secret"}`, PaymentParams: "payment-secret"}).Error)
+			require.NoError(t, db.Create(&model.TopUp{UserId: 7, TradeNo: "paid-order", FundingSource: "payment_assisted", PaymentMethod: "wxpay", PaymentSnapshot: `{"actual_money":"7.30","currency_code":"CNY","payment_reference":"payment-reference"}`, PaymentParams: "payment-secret"}).Error)
 			require.NoError(t, db.Create(&model.TopUp{UserId: 8, TradeNo: "other-order", PaymentSnapshot: `{"actual_money":"999","currency_code":"USD"}`}).Error)
 			for _, scenario := range []struct {
 				typ, count int

@@ -264,7 +264,7 @@ func LoadLogExportTopups(ctx context.Context, logs []*Log) (map[LogExportFunding
 	}
 	for start := 0; start < len(trades); start += logExportFundingBatchSize {
 		var batch []TopUp
-		if err := db.Select("user_id", "trade_no", "funding_source", "payment_method", "payment_snapshot", "complete_time").
+		if err := db.Select("user_id", "trade_no", "funding_source", "payment_provider", "payment_method", "payment_snapshot", "complete_time", "status").
 			Where("trade_no IN ?", trades[start:min(start+logExportFundingBatchSize, len(trades))]).Find(&batch).Error; err != nil {
 			return nil, err
 		}

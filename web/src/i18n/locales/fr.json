@@ -7181,6 +7181,10 @@
     "Invoice allocation": "Répartition de facturation",
     "Payment identifiers do not match; verify the original order before reconciliation.": "Les références de paiement diffèrent. Vérifiez la commande avant rapprochement.",
     "Some payment identifiers are unavailable. Amounts are unchanged.": "Certaines références de paiement sont indisponibles. Les montants sont inchangés.",
-    "Recharge source {{index}}": "Recharge {{index}}"
+    "Recharge source {{index}}": "Recharge {{index}}",
+    "Alipay transaction number": "Numéro de transaction Alipay",
+    "Also the payment platform merchant order": "Également la commande marchand du prestataire de paiement",
+    "Payment platform merchant order": "Commande marchand du prestataire de paiement",
+    "Payment platform merchant number": "Identifiant marchand du prestataire de paiement"
   }
 }

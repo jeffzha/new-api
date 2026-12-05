@@ -53,7 +53,13 @@ func enrichEpayTraces(ctx context.Context, traces []*model.TopupTrace) {
 // Query only after local ownership and paid receipt verification. Gateway keys
 // stay server-side; never return or log the credential-bearing query URL.
 func enrichEpayTrace(ctx context.Context, trace *model.TopupTrace) {
-	if trace.Provider != model.PaymentProviderEpay || trace.Method != "wxpay" {
+	if trace.Provider != model.PaymentProviderEpay || (trace.Method != "wxpay" && trace.Method != "alipay") {
+		return
+	}
+	trace.PaymentTransactionID, trace.PaymentMerchantOrder, trace.PaymentMerchantID = "", "", ""
+	trace.WechatTransactionID, trace.WechatMerchantID = "", ""
+	if trace.PaidCents == nil {
+		trace.EvidenceStatus = "not_recorded"
 		return
 	}
 	base, key, pid := operation_setting.PayAddress, operation_setting.EpayKey, operation_setting.EpayId
@@ -65,10 +71,11 @@ func enrichEpayTrace(ctx context.Context, trace *model.TopupTrace) {
 	if trace.PaidCents != nil {
 		amountKey = fmt.Sprint(*trace.PaidCents)
 	}
-	cacheKey := fmt.Sprintf("%s|%s|%x|%s|%s|%s", base, pid, sha256.Sum256([]byte(key)), trace.TradeNo, trace.PaymentReference, amountKey)
+	cacheKey := fmt.Sprintf("%s|%s|%x|%s|%s|%s|%s", base, pid, sha256.Sum256([]byte(key)), trace.Method, trace.TradeNo, trace.PaymentReference, amountKey)
 	if value, ok := epayTraceCache.Load(cacheKey); ok {
 		entry := value.(epayTraceCacheEntry)
 		if time.Now().Before(entry.expires) {
+			trace.PaymentTransactionID, trace.PaymentMerchantOrder, trace.PaymentMerchantID = entry.trace.PaymentTransactionID, entry.trace.PaymentMerchantOrder, entry.trace.PaymentMerchantID
 			trace.WechatTransactionID, trace.WechatMerchantID = entry.trace.WechatTransactionID, entry.trace.WechatMerchantID
 			trace.WechatMerchantOrder, trace.PaymentReference = entry.trace.WechatMerchantOrder, entry.trace.PaymentReference
 			trace.EvidenceStatus = entry.trace.EvidenceStatus
@@ -131,7 +138,7 @@ func enrichEpayTrace(ctx context.Context, trace *model.TopupTrace) {
 	if common.Unmarshal(data, &order) != nil || order.Code != 1 {
 		return
 	}
-	if order.OutTradeNo != trace.TradeNo || order.TradeNo == "" || order.Status != 1 || order.Type != "wxpay" ||
+	if order.OutTradeNo != trace.TradeNo || order.TradeNo == "" || order.Status != 1 || order.Type != trace.Method ||
 		(trace.PaymentReference != "" && order.TradeNo != trace.PaymentReference) {
 		trace.EvidenceStatus = "mismatch"
 		return
@@ -149,12 +156,44 @@ func enrichEpayTrace(ctx context.Context, trace *model.TopupTrace) {
 			return
 		}
 	}
-	trace.PaymentReference, trace.WechatMerchantOrder = order.TradeNo, order.TradeNo
-	trace.WechatTransactionID, trace.WechatMerchantID = order.APITradeNo, order.MerchantID
+	trace.PaymentReference, trace.PaymentMerchantOrder = order.TradeNo, order.TradeNo
+	trace.PaymentTransactionID, trace.PaymentMerchantID = order.APITradeNo, order.MerchantID
+	if trace.Method == "wxpay" {
+		trace.WechatMerchantOrder = order.TradeNo
+		trace.WechatTransactionID, trace.WechatMerchantID = order.APITradeNo, order.MerchantID
+	}
 	trace.EvidenceStatus = "verified"
-	if order.MerchantID == "" || order.APITradeNo == "" {
+	if order.APITradeNo == "" {
 		trace.EvidenceStatus = "partial"
 	}
+}
+
+// Shared by both bill schemas; unrelated payment methods never get WeChat IDs.
+func paymentTraceExportValues(trace *model.TopupTrace) []string {
+	if trace == nil {
+		return []string{"未记录", "未记录", "未记录", "未记录", "未记录", "未记录"}
+	}
+	method := trace.Method
+	switch method {
+	case "wxpay":
+		method = "微信支付"
+	case "alipay":
+		method = "支付宝"
+	case "":
+		method = "未记录"
+	}
+	merchant, epayOrder := "", ""
+	if trace.Provider == model.PaymentProviderEpay {
+		merchant = trace.TradeNo
+		epayOrder = trace.PaymentReference
+	}
+	values := []string{method, epayOrder, merchant, trace.PaymentTransactionID, trace.PaymentMerchantOrder, trace.PaymentMerchantID}
+	for i := range values {
+		if values[i] == "" {
+			values[i] = "未记录"
+		}
+	}
+	return values
 }
 
 func GetLogTopupTrace(c *gin.Context) {

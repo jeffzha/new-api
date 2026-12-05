@@ -7181,6 +7181,10 @@
     "Invoice allocation": "請求書への配分",
     "Payment identifiers do not match; verify the original order before reconciliation.": "支払い番号が一致しません。照合前に元の注文を確認してください",
     "Some payment identifiers are unavailable. Amounts are unchanged.": "一部の支払い番号を取得できません。金額は変わりません",
-    "Recharge source {{index}}": "チャージ元 {{index}}"
+    "Recharge source {{index}}": "チャージ元 {{index}}",
+    "Alipay transaction number": "Alipay取引番号",
+    "Also the payment platform merchant order": "決済プラットフォームの加盟店注文番号と同一",
+    "Payment platform merchant order": "決済プラットフォームの加盟店注文番号",
+    "Payment platform merchant number": "決済プラットフォームの加盟店番号"
   }
 }

@@ -17,6 +17,9 @@ export interface TopupTrace {
   method: string
   paid_at: number
   payment_reference: string
+  payment_transaction_id?: string
+  payment_merchant_order?: string
+  payment_merchant_id?: string
   wechat_transaction_id: string
   wechat_merchant_order: string
   wechat_merchant_id: string
@@ -34,6 +37,17 @@ export interface TopupTrace {
 export function RechargeTrace(props: { trace: TopupTrace }) {
   const { t } = useTranslation()
   const trace = props.trace
+  const isAlipay = trace.method === 'alipay'
+  const isWechat = trace.method === 'wxpay'
+  const transaction = isWechat
+    ? trace.payment_transaction_id || trace.wechat_transaction_id
+    : trace.payment_transaction_id
+  const merchantOrder = isWechat
+    ? trace.payment_merchant_order || trace.wechat_merchant_order
+    : trace.payment_merchant_order
+  const merchantID = isWechat
+    ? trace.payment_merchant_id || trace.wechat_merchant_id
+    : trace.payment_merchant_id
   const stages = [
     {
       title: t('Platform'),
@@ -53,38 +67,39 @@ export function RechargeTrace(props: { trace: TopupTrace }) {
         { label: t('Epay order number'), value: trace.payment_reference },
       ],
       relation:
-        trace.method === 'wxpay' &&
+        (isWechat || isAlipay) &&
         trace.payment_reference &&
-        trace.wechat_merchant_order === trace.payment_reference
-          ? t("Also WeChat's merchant order")
+        merchantOrder === trace.payment_reference
+          ? t('Also the payment platform merchant order')
           : '',
     })
   }
-  if (trace.method === 'wxpay') {
+  if (isWechat || isAlipay) {
     const fields = [
       {
-        label: t('WeChat transaction number'),
-        value: trace.wechat_transaction_id,
+        label: isAlipay
+          ? t('Alipay transaction number')
+          : t('WeChat transaction number'),
+        value: transaction || '',
       },
     ]
     if (
-      trace.wechat_merchant_order &&
-      (trace.provider !== 'epay' ||
-        trace.wechat_merchant_order !== trace.payment_reference)
+      merchantOrder &&
+      (trace.provider !== 'epay' || merchantOrder !== trace.payment_reference)
     ) {
       fields.push({
-        label: t('WeChat merchant order number'),
-        value: trace.wechat_merchant_order,
+        label: t('Payment platform merchant order'),
+        value: merchantOrder,
       })
     }
-    if (trace.wechat_merchant_id) {
+    if (merchantID) {
       fields.push({
-        label: t('WeChat merchant number'),
-        value: trace.wechat_merchant_id,
+        label: t('Payment platform merchant number'),
+        value: merchantID,
       })
     }
     stages.push({
-      title: t('WeChat Pay'),
+      title: isAlipay ? t('Alipay') : t('WeChat Pay'),
       icon: CreditCard,
       tone: 'bg-success/10 text-success',
       fields,

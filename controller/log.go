@@ -42,6 +42,7 @@ type logExportRow struct {
 	AgencyPricing    model.LogExportAgencyPricing
 	HasAgencyPricing bool
 	Topup            *model.TopUp
+	PaymentTrace     *model.TopupTrace
 }
 
 func logExportCSVSafe(value string) string {

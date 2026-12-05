@@ -123,6 +123,8 @@ func writeStreamingLogExport(c *gin.Context, params model.LogExportParams, forma
 
 // A single ordered cursor keeps identical request IDs and split charges intact.
 func streamLogExportRows(ctx context.Context, params model.LogExportParams, write func([]string, bool) error) error {
+	paymentContext, cancelPayments := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelPayments()
 	logType := params.LogType
 	if logType == 0 {
 		logType = model.LogTypeConsume
@@ -132,7 +134,7 @@ func streamLogExportRows(ctx context.Context, params model.LogExportParams, writ
 	monthTotal, total := 0.0, 0.0
 	count := 0.0
 	err := model.WalkConsumeLogsForExport(ctx, params, func(logs []*model.Log, funds map[model.LogExportFundingKey]model.LogExportFunding, prices map[model.LogExportFundingKey]model.LogExportAgencyPricing) error {
-		rows, err := logExportBatchRows(ctx, logType, logs, funds, prices)
+		rows, err := logExportBatchRows(ctx, paymentContext, logType, logs, funds, prices)
 		if err != nil {
 			return err
 		}

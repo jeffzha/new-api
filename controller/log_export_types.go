@@ -146,6 +146,9 @@ func logExportEventValues(logType int, row logExportRow) []string {
 			quota = strconv.Itoa(log.Quota)
 		}
 		values = append(values, source, other.TradeNo, method, amount, currency, quota, log.Content)
+		if row.Topup != nil {
+			values[4] = row.Topup.TradeNo
+		}
 		payment := paymentTraceExportValues(row.PaymentTrace)
 		if row.PaymentTrace != nil {
 			values[5] = payment[0]
@@ -209,7 +212,7 @@ func logExportEventValues(logType int, row logExportRow) []string {
 }
 
 func logExportBatchRows(ctx, paymentContext context.Context, logType int, logs []*model.Log, funds map[model.LogExportFundingKey]model.LogExportFunding, prices map[model.LogExportFundingKey]model.LogExportAgencyPricing) ([]logExportRow, error) {
-	var topups map[model.LogExportFundingKey]model.TopUp
+	var topups map[*model.Log]model.TopUp
 	if logType == model.LogTypeTopup {
 		var err error
 		topups, err = model.LoadLogExportTopups(ctx, logs)
@@ -229,9 +232,7 @@ func logExportBatchRows(ctx, paymentContext context.Context, logType int, logs [
 		price, hasPrice := prices[key]
 		row := logExportRow{Log: log, Other: other, Funding: funding, HasFunds: hasFunding, AgencyPricing: price, HasAgencyPricing: hasPrice}
 		if topups != nil {
-			var event logExportEventOther
-			_ = common.UnmarshalJsonStr(log.Other, &event)
-			if topup, ok := topups[model.LogExportFundingKey{UserID: int64(log.UserId), RequestID: event.TradeNo}]; ok {
+			if topup, ok := topups[log]; ok {
 				row.Topup = &topup
 				trace := model.NewTopupPaymentTrace(&topup)
 				row.PaymentTrace = &trace

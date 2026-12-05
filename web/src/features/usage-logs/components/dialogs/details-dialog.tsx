@@ -567,6 +567,11 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const isRefund = props.log.type === 6
   const isConsume = props.log.type === 2
   const isTopup = props.log.type === 1
+  const showRechargeTrace =
+    isTopup &&
+    (Boolean(other?.trade_no) ||
+      (props.log.display_type !== 8 &&
+        props.log.content.startsWith('使用在线充值成功，')))
   const isManage = props.log.type === 3
   const isSubscription = other?.billing_source === 'subscription'
   const isTieredBilling =
@@ -722,7 +727,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
       contentClassName={cn(
         'min-w-0 overflow-hidden',
         'max-sm:max-h-[calc(100dvh-1.5rem)] max-sm:w-[calc(100vw-1.5rem)] max-sm:max-w-[calc(100vw-1.5rem)] max-sm:p-4',
-        (isConsume && !isViolation) || (isTopup && other?.trade_no)
+        (isConsume && !isViolation) || showRechargeTrace
           ? 'sm:max-w-4xl lg:max-w-5xl'
           : 'sm:max-w-lg'
       )}
@@ -733,8 +738,12 @@ export function DetailsDialog(props: DetailsDialogProps) {
       bodyClassName='pr-2 sm:pr-4'
     >
       <div className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 sm:space-y-3'>
-        {isTopup && other?.trade_no && (
-          <LogRechargeTrace tradeNo={other.trade_no} enabled={props.open} />
+        {showRechargeTrace && (
+          <LogRechargeTrace
+            tradeNo={other?.trade_no}
+            logId={props.log.id}
+            enabled={props.open}
+          />
         )}
         {/* Overview section - key identifiers */}
         <div className='min-w-0 space-y-1'>

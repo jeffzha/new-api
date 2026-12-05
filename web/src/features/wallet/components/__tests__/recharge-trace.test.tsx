@@ -36,6 +36,26 @@ const trace: TopupTrace = {
 
 afterEach(() => vi.restoreAllMocks())
 
+it('loads historical recharge flow using the log identity when no order was recorded', async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const get = vi
+    .spyOn(api, 'get')
+    .mockResolvedValue({ data: { success: true, data: trace } })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <LogRechargeTrace logId={123} enabled />
+    </QueryClientProvider>
+  )
+  expect(await screen.findByText(trace.wechat_transaction_id)).toBeVisible()
+  expect(get).toHaveBeenCalledWith('/api/log/topup-trace', {
+    params: { log_id: 123 },
+  })
+  view.unmount()
+  client.clear()
+})
+
 it('shows Alipay identifiers in logs and invoice sources without suggesting missing WeChat orders', async () => {
   const alipay = {
     ...trace,

@@ -265,17 +265,25 @@ export function RechargeTrace(props: { trace: TopupTrace }) {
   )
 }
 
-export function LogRechargeTrace(props: { tradeNo: string; enabled: boolean }) {
+export function LogRechargeTrace(props: {
+  tradeNo?: string
+  logId?: number
+  enabled: boolean
+}) {
   const { t } = useTranslation()
   const query = useQuery({
-    queryKey: ['topup-trace', props.tradeNo],
-    enabled: props.enabled && Boolean(props.tradeNo),
+    queryKey: ['topup-trace', props.tradeNo, props.logId],
+    enabled: props.enabled && Boolean(props.tradeNo || props.logId),
     queryFn: async () => {
       const response = await api.get<{
         success: boolean
         message?: string
         data: TopupTrace
-      }>('/api/log/topup-trace', { params: { trade_no: props.tradeNo } })
+      }>('/api/log/topup-trace', {
+        params: props.tradeNo
+          ? { trade_no: props.tradeNo }
+          : { log_id: props.logId },
+      })
       return requireServerSuccess(response.data).data
     },
     retry: false,

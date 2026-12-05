@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -198,6 +199,37 @@ func paymentTraceExportValues(trace *model.TopupTrace) []string {
 
 func GetLogTopupTrace(c *gin.Context) {
 	tradeNo := strings.TrimSpace(c.Query("trade_no"))
+	if c.Query("log_id") != "" {
+		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+			common.ApiErrorMsg(c, "充值订单不存在")
+			return
+		}
+		logID, err := strconv.Atoi(c.Query("log_id"))
+		if err != nil || logID <= 0 {
+			common.ApiErrorMsg(c, "充值订单不存在")
+			return
+		}
+		query := model.LOG_DB.WithContext(c.Request.Context()).Where("id = ? AND type = ?", logID, model.LogTypeTopup)
+		if c.GetInt("role") < common.RoleAdminUser {
+			query = query.Where("user_id = ?", c.GetInt("id"))
+		}
+		var log model.Log
+		if query.First(&log).Error != nil {
+			common.ApiErrorMsg(c, "充值订单不存在")
+			return
+		}
+		topups, err := model.LoadLogExportTopups(c.Request.Context(), []*model.Log{&log})
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		topup, ok := topups[&log]
+		if !ok {
+			common.ApiErrorMsg(c, "充值订单不存在")
+			return
+		}
+		tradeNo = topup.TradeNo
+	}
 	if tradeNo == "" || len(tradeNo) > 255 {
 		common.ApiErrorMsg(c, "充值订单不存在")
 		return

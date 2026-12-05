@@ -27,6 +27,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/agencycontract"
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
@@ -242,10 +243,10 @@ func WalkConsumeLogsForExport(ctx context.Context, params LogExportParams, visit
 	}
 }
 
-// LoadLogExportTopups reads only non-secret payment facts, in bounded batches.
-// Both the trade number and owner must match before facts are attached to a log.
-func LoadLogExportTopups(ctx context.Context, logs []*Log) (map[LogExportFundingKey]TopUp, error) {
-	result := make(map[LogExportFundingKey]TopUp)
+// LoadLogExportTopups resolves explicit references and unique historical receipts
+// without writing inferred references back to financial data.
+func LoadLogExportTopups(ctx context.Context, logs []*Log) (map[*Log]TopUp, error) {
+	result := make(map[*Log]TopUp)
 	if DB == nil || len(logs) == 0 {
 		return result, ctx.Err()
 	}
@@ -262,6 +263,7 @@ func LoadLogExportTopups(ctx context.Context, logs []*Log) (map[LogExportFunding
 			trades = append(trades, other.TradeNo)
 		}
 	}
+	byTrade := make(map[LogExportFundingKey]TopUp)
 	for start := 0; start < len(trades); start += logExportFundingBatchSize {
 		var batch []TopUp
 		if err := db.Select("user_id", "trade_no", "funding_source", "payment_provider", "payment_method", "payment_snapshot", "complete_time", "status").
@@ -269,10 +271,99 @@ func LoadLogExportTopups(ctx context.Context, logs []*Log) (map[LogExportFunding
 			return nil, err
 		}
 		for _, topup := range batch {
-			result[LogExportFundingKey{UserID: int64(topup.UserId), RequestID: topup.TradeNo}] = topup
+			byTrade[LogExportFundingKey{UserID: int64(topup.UserId), RequestID: topup.TradeNo}] = topup
+		}
+	}
+	legacy := make([]*Log, 0)
+	for _, log := range logs {
+		var other struct {
+			TradeNo string `json:"trade_no"`
+		}
+		if common.UnmarshalJsonStr(log.Other, &other) == nil && other.TradeNo != "" {
+			if topup, ok := byTrade[LogExportFundingKey{UserID: int64(log.UserId), RequestID: other.TradeNo}]; ok {
+				result[log] = topup
+			}
+			continue
+		}
+		if _, _, ok := legacyTopupReceipt(log); ok {
+			legacy = append(legacy, log)
+		}
+	}
+	// Bounded owner/time queries; ambiguous windows remain unresolved across pages.
+	for start := 0; start < len(legacy); start += 50 {
+		batch := legacy[start:min(start+50, len(legacy))]
+		orders, peers := db.Where("1 = 0"), LOG_DB.WithContext(ctx).Where("1 = 0")
+		for _, log := range batch {
+			orders = orders.Or("user_id = ? AND complete_time >= ? AND complete_time <= ?", log.UserId, log.CreatedAt-2, log.CreatedAt)
+			peers = peers.Or("user_id = ? AND type = ? AND created_at >= ? AND created_at <= ?", log.UserId, LogTypeTopup, log.CreatedAt-2, log.CreatedAt+2)
+		}
+		var candidates []TopUp
+		if err := orders.Select("id,user_id,trade_no,funding_source,payment_provider,payment_method,payment_snapshot,complete_time,status").Limit(1001).Find(&candidates).Error; err != nil {
+			return nil, err
+		}
+		var nearby []*Log
+		if err := peers.Select("id,user_id,type,created_at,content,other").Limit(1001).Find(&nearby).Error; err != nil {
+			return nil, err
+		}
+		if len(candidates) > 1000 || len(nearby) > 1000 {
+			continue
+		}
+		for _, log := range batch {
+			var matches []TopUp
+			for _, topup := range candidates {
+				if legacyTopupMatches(log, &topup) {
+					matches = append(matches, topup)
+				}
+			}
+			if len(matches) != 1 {
+				continue
+			}
+			count := 0
+			for _, peer := range nearby {
+				var reference struct {
+					TradeNo string `json:"trade_no"`
+				}
+				if peer.UserId == log.UserId && common.UnmarshalJsonStr(peer.Other, &reference) == nil && reference.TradeNo == matches[0].TradeNo {
+					count++
+					continue
+				}
+				if legacyTopupMatches(peer, &matches[0]) {
+					count++
+				}
+			}
+			if count == 1 {
+				result[log] = matches[0]
+			}
 		}
 	}
 	return result, ctx.Err()
+}
+
+// Old Epay callbacks wrote amount/method but no trade_no. Match only a verified
+// CNY receipt within the two-second callback boundary, never amount alone.
+func legacyTopupReceipt(log *Log) (string, decimal.Decimal, bool) {
+	var other struct {
+		TradeNo string `json:"trade_no"`
+		Source  string `json:"quota_source"`
+		Admin   struct {
+			Method string `json:"payment_method"`
+		} `json:"admin_info"`
+	}
+	if log.Type != LogTypeTopup || log.UserId <= 0 || log.CreatedAt <= 2 || !strings.HasPrefix(log.Content, "使用在线充值成功，") || common.UnmarshalJsonStr(log.Other, &other) != nil || other.TradeNo != "" || other.Source != "" || (other.Admin.Method != "wxpay" && other.Admin.Method != "alipay") {
+		return "", decimal.Zero, false
+	}
+	_, raw, found := strings.Cut(log.Content, "支付金额：")
+	amount, err := decimal.NewFromString(strings.TrimSpace(raw))
+	return other.Admin.Method, amount, found && err == nil && amount.IsPositive()
+}
+
+func legacyTopupMatches(log *Log, topup *TopUp) bool {
+	method, amount, ok := legacyTopupReceipt(log)
+	if !ok || topup.UserId != log.UserId || topup.Status != common.TopUpStatusSuccess || topup.PaymentProvider != PaymentProviderEpay || topup.PaymentMethod != method || topup.CompleteTime < log.CreatedAt-2 || topup.CompleteTime > log.CreatedAt {
+		return false
+	}
+	trace := NewTopupPaymentTrace(topup)
+	return trace.PaymentReference != "" && trace.Currency == "CNY" && trace.PaidCents != nil && amount.Equal(decimal.NewFromInt(*trace.PaidCents).Div(decimal.NewFromInt(100)))
 }
 
 func loadLogExportPricing(ctx context.Context, logs []*Log) (map[LogExportFundingKey]LogExportFunding, map[LogExportFundingKey]LogExportAgencyPricing, error) {

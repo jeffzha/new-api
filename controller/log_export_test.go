@@ -314,6 +314,56 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 				PaymentSnapshot: `{"actual_money":"100.00","currency_code":"CNY","payment_reference":"epay-alipay-order"}`, QuotaConversionSnapshot: topup.QuotaConversionSnapshot}
 			require.NoError(t, db.Create(&alipay).Error)
 			require.NoError(t, db.Create(&model.Log{UserId: owner.Id, Username: owner.Username, CreatedAt: 102, Type: model.LogTypeTopup, Other: `{"quota_source":"online_topup","trade_no":"alipay-order"}`}).Error)
+			legacy := model.Log{UserId: owner.Id, Username: owner.Username, CreatedAt: 101, Type: model.LogTypeTopup, Content: "使用在线充值成功，充值金额: ¥100.000000 额度，支付金额：100.000000", Other: `{"admin_info":{"payment_method":"wxpay"}}`}
+			require.NoError(t, db.Create(&legacy).Error)
+			for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser} {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest("GET", fmt.Sprintf("/api/log/topup-trace?log_id=%d", legacy.Id), nil)
+				c.Set("id", owner.Id)
+				c.Set("role", role)
+				GetLogTopupTrace(c)
+				assert.Contains(t, recorder.Body.String(), `"payment_transaction_id":"450000012345678901234567890"`)
+			}
+			document, err := loadLogExportDocument(context.Background(), model.LogExportParams{LogType: model.LogTypeTopup, UserID: owner.Id})
+			require.NoError(t, err)
+			assert.Contains(t, fmt.Sprint(logExportTableRows(document)), "450000012345678901234567890")
+			duplicate := legacy
+			duplicate.Id = 0
+			require.NoError(t, db.Create(&duplicate).Error)
+			document, err = loadLogExportDocument(context.Background(), model.LogExportParams{LogType: model.LogTypeTopup, UserID: owner.Id})
+			require.NoError(t, err)
+			assert.NotContains(t, fmt.Sprint(logExportTableRows(document)), "450000012345678901234567890", "ambiguous legacy logs must not share a receipt")
+			require.NoError(t, db.Delete(&duplicate).Error)
+			explicit := model.Log{UserId: owner.Id, Username: owner.Username, CreatedAt: 100, Type: model.LogTypeTopup, Other: `{"quota_source":"online_topup","trade_no":"business-order"}`}
+			require.NoError(t, db.Create(&explicit).Error)
+			claimed, err := model.LoadLogExportTopups(context.Background(), []*model.Log{&legacy})
+			require.NoError(t, err)
+			assert.Empty(t, claimed, "a referenced order must not also be assigned to a legacy log")
+			require.NoError(t, db.Delete(&explicit).Error)
+			for _, change := range []struct{ method, amount string }{{"alipay", "100.000000"}, {"wxpay", "99.000000"}} {
+				wrong := legacy
+				wrong.Content = "使用在线充值成功，充值金额: ¥100.000000 额度，支付金额：" + change.amount
+				wrong.Other = fmt.Sprintf(`{"admin_info":{"payment_method":%q}}`, change.method)
+				resolved, err := model.LoadLogExportTopups(context.Background(), []*model.Log{&wrong})
+				require.NoError(t, err)
+				assert.Empty(t, resolved)
+			}
+			otherReceipt := topup
+			otherReceipt.Id, otherReceipt.TradeNo = 0, "ambiguous-receipt"
+			require.NoError(t, db.Create(&otherReceipt).Error)
+			resolved, err := model.LoadLogExportTopups(context.Background(), []*model.Log{&legacy})
+			require.NoError(t, err)
+			assert.Empty(t, resolved, "two matching paid receipts must not be guessed")
+			require.NoError(t, db.Delete(&otherReceipt).Error)
+			recorder = httptest.NewRecorder()
+			c, _ = gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest("GET", fmt.Sprintf("/api/log/topup-trace?log_id=%d", legacy.Id), nil)
+			c.Set("id", other.Id)
+			c.Set("role", common.RoleCommonUser)
+			GetLogTopupTrace(c)
+			assert.Contains(t, recorder.Body.String(), `"success":false`)
+			assert.NotContains(t, recorder.Body.String(), "450000012345678901234567890")
 			response = invoiceApplicationResponse{Lines: []invoiceLineResponse{{TopUpID: topup.Id, SourceTradeNo: topup.TradeNo}, {TopUpID: alipay.Id, SourceTradeNo: alipay.TradeNo}}}
 			require.NoError(t, attachInvoiceTraces(c, &application, &response))
 			require.NotNil(t, response.Lines[1].Recharge)

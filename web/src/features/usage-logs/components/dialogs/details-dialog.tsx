@@ -570,7 +570,8 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const showRechargeTrace =
     isTopup &&
     (Boolean(other?.trade_no) ||
-      (props.log.display_type !== 8 &&
+      (props.isAdmin &&
+        props.log.display_type !== 8 &&
         props.log.content.startsWith('使用在线充值成功，')))
   const isManage = props.log.type === 3
   const isSubscription = other?.billing_source === 'subscription'
@@ -741,7 +742,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
         {showRechargeTrace && (
           <LogRechargeTrace
             tradeNo={other?.trade_no}
-            logId={props.log.id}
+            logId={props.isAdmin ? props.log.id : undefined}
             enabled={props.open}
           />
         )}

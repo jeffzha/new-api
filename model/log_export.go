@@ -24,6 +24,7 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/agencycontract"
@@ -241,6 +242,39 @@ func WalkConsumeLogsForExport(ctx context.Context, params LogExportParams, visit
 		}
 		last = batch[len(batch)-1]
 	}
+}
+
+// Resolve references before user-log formatting removes receipt metadata and
+// replaces database IDs with display positions. This does not modify stored logs.
+func attachTopupLogReferences(logs []*Log) error {
+	var legacy []*Log
+	for _, log := range logs {
+		if _, _, ok := legacyTopupReceipt(log); ok {
+			legacy = append(legacy, log)
+		}
+	}
+	if len(legacy) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	topups, err := LoadLogExportTopups(ctx, legacy)
+	if err != nil {
+		return err
+	}
+	for log, topup := range topups {
+		var other map[string]any
+		if err := common.UnmarshalJsonStr(log.Other, &other); err != nil {
+			return err
+		}
+		other["trade_no"] = topup.TradeNo
+		encoded, err := common.Marshal(other)
+		if err != nil {
+			return err
+		}
+		log.Other = string(encoded)
+	}
+	return nil
 }
 
 // LoadLogExportTopups resolves explicit references and unique historical receipts

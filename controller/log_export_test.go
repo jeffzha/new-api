@@ -316,6 +316,20 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			require.NoError(t, db.Create(&model.Log{UserId: owner.Id, Username: owner.Username, CreatedAt: 102, Type: model.LogTypeTopup, Other: `{"quota_source":"online_topup","trade_no":"alipay-order"}`}).Error)
 			legacy := model.Log{UserId: owner.Id, Username: owner.Username, CreatedAt: 101, Type: model.LogTypeTopup, Content: "使用在线充值成功，充值金额: ¥100.000000 额度，支付金额：100.000000", Other: `{"admin_info":{"payment_method":"wxpay"}}`}
 			require.NoError(t, db.Create(&legacy).Error)
+			userLogs, _, err := model.GetUserLogs(owner.Id, model.LogTypeTopup, 101, 101, "", "", 0, 10, "", "", "")
+			require.NoError(t, err)
+			require.Len(t, userLogs, 1)
+			assert.Equal(t, 1, userLogs[0].Id, "ordinary users receive display positions, not database IDs")
+			var userOther map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(userLogs[0].Other, &userOther))
+			assert.Equal(t, topup.TradeNo, userOther["trade_no"])
+			assert.NotContains(t, userOther, "admin_info")
+			var storedLegacy model.Log
+			require.NoError(t, db.First(&storedLegacy, legacy.Id).Error)
+			assert.Equal(t, legacy.Other, storedLegacy.Other, "historical linkage must be response-only")
+			otherLogs, _, err := model.GetUserLogs(other.Id, model.LogTypeTopup, 101, 101, "", "", 0, 10, "", "", "")
+			require.NoError(t, err)
+			assert.Empty(t, otherLogs)
 			for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser} {
 				recorder := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(recorder)

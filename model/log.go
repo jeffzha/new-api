@@ -719,6 +719,10 @@ func GetUserLogs(userId int, logType int, startTimestamp int64, endTimestamp int
 		return nil, 0, errors.New("查询日志失败")
 	}
 
+	if err := attachTopupLogReferences(logs); err != nil {
+		common.SysError("failed to resolve user recharge references: " + err.Error())
+		return nil, 0, errors.New("查询日志失败")
+	}
 	formatUserLogs(logs, startIdx)
 	return logs, total, err
 }

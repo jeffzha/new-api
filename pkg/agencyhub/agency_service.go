@@ -1051,7 +1051,7 @@ func BindUserByInvite(tx *gorm.DB, userID int64, inviteCode, source string, root
 		return model.AgencyUserBinding{}, errors.New("agency invitation is disabled")
 	}
 	var user model.User
-	if err := model.AgencyLockForUpdate(tx).Select("id, quota, billing_mode, funding_version").First(&user, userID).Error; err != nil {
+	if err := model.AgencyLockForUpdate(tx).Select("id, quota, used_quota, billing_mode, funding_version").First(&user, userID).Error; err != nil {
 		return model.AgencyUserBinding{}, err
 	}
 	var active model.AgencyActiveUserBinding
@@ -1068,8 +1068,6 @@ func BindUserByInvite(tx *gorm.DB, userID int64, inviteCode, source string, root
 	if err := tx.Create(&model.AgencyActiveUserBinding{UserID: userID, BindingID: binding.ID, Revision: 1, AgencyID: agency.ID, UpdatedAt: now / 1000}).Error; err != nil {
 		return model.AgencyUserBinding{}, err
 	}
-	openingNonpaid := int64(0)
-	openingDebt := int64(0)
 	if source == "root_bind" {
 		if user.BillingMode == model.AgencyDurableBillingMode {
 			return model.AgencyUserBinding{}, errors.New("user is already durable")
@@ -1084,43 +1082,20 @@ func BindUserByInvite(tx *gorm.DB, userID int64, inviteCode, source string, root
 		if inFlight > 0 {
 			return model.AgencyUserBinding{}, errors.New("user has in-flight tasks; provisioning is blocked")
 		}
-		if user.Quota >= 0 {
-			openingNonpaid = int64(user.Quota)
-		} else {
-			openingDebt = -int64(user.Quota)
+		if err := model.ImportAgencyOpeningFundingTx(tx, user, binding); err != nil {
+			return model.AgencyUserBinding{}, err
 		}
 		if err := tx.Model(&model.User{}).Where("id = ? AND billing_mode <> ?", userID, model.AgencyDurableBillingMode).Updates(map[string]any{"billing_mode": model.AgencyDurableBillingMode, "funding_version": 1}).Error; err != nil {
 			return model.AgencyUserBinding{}, err
 		}
+		return binding, nil
 	}
-	opening, err := common.Marshal(map[string]int64{"quota": int64(user.Quota), "paid": 0, "nonpaid": openingNonpaid, "debt": openingDebt})
+	opening, err := common.Marshal(map[string]int64{"quota": int64(user.Quota), "paid": 0, "nonpaid": 0, "debt": 0})
 	if err != nil {
 		return model.AgencyUserBinding{}, err
 	}
-	openingSeq := int64(0)
-	if openingNonpaid > 0 || openingDebt > 0 {
-		openingSeq = 1
-	}
-	if err := tx.Create(&model.AgencyFundingAccount{UserID: userID, PaidAvailable: 0, NonpaidAvailable: openingNonpaid, DebtQuota: openingDebt, MoneySeq: openingSeq, Version: 1, OpeningSnapshot: string(opening), ReconcileBlocked: false, UpdatedAt: now / 1000}).Error; err != nil {
+	if err := tx.Create(&model.AgencyFundingAccount{UserID: userID, Version: 1, OpeningSnapshot: string(opening), UpdatedAt: now / 1000}).Error; err != nil {
 		return model.AgencyUserBinding{}, err
-	}
-	var openingLotID *int64
-	if openingNonpaid > 0 {
-		lot := model.AgencyFundingLot{UserID: userID, SourceKind: "provisioning_opening", SourceID: fmt.Sprintf("provisioning-%d", userID), CompletionSource: "provisioning", BonusInitial: openingNonpaid, BonusAvailable: openingNonpaid, MoneySeq: openingSeq, Version: 1, CreatedAt: now / 1000}
-		if err := tx.Create(&lot).Error; err != nil {
-			return model.AgencyUserBinding{}, err
-		}
-		openingLotID = &lot.ID
-	}
-	if openingDebt > 0 {
-		if err := tx.Create(&model.AgencyFundingDebt{UserID: userID, OriginOperationID: fmt.Sprintf("provisioning-opening-%d", userID), DebtKind: "provisioning_opening", OriginalQuota: openingDebt, OutstandingQuota: openingDebt, CreatedAtMS: now}).Error; err != nil {
-			return model.AgencyUserBinding{}, err
-		}
-	}
-	if openingSeq > 0 {
-		if err := tx.Create(&model.AgencyFundingLedger{OperationID: fmt.Sprintf("provisioning-opening-%d", userID), EntryNo: 0, UserID: userID, MoneySeq: openingSeq, SourceKind: "provisioning_opening", LotID: openingLotID, NonpaidDelta: openingNonpaid, DebtDelta: openingDebt, NonpaidAfter: openingNonpaid, DebtAfter: openingDebt, AgencyID: &agency.ID, BindingID: &binding.ID, CreatedAtMS: now}).Error; err != nil {
-			return model.AgencyUserBinding{}, err
-		}
 	}
 	return binding, nil
 }

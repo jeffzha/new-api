@@ -327,10 +327,9 @@ func invoiceEligibleCentsByTopUp(db *gorm.DB, userID int, topUps []TopUp, lockUs
 		}
 		totalPaidQuota += capacity.PaidQuota
 	}
-	remainingPaidQuota := min(max(int64(user.Quota), 0), totalPaidQuota)
 	// A balance decrease alone is not proof of usage (manual deductions and
 	// refunds also lower quota). Bound legacy reconstruction by settled usage.
-	consumedPaidQuota := min(totalPaidQuota-remainingPaidQuota, max(int64(user.UsedQuota), 0))
+	consumedPaidQuota := legacyConsumedPaidQuota(user, totalPaidQuota)
 	for _, capacity := range capacities {
 		consumed := min(capacity.PaidQuota, consumedPaidQuota)
 		cents, ok := invoiceProratedCents(capacity.PaidCents, consumed, capacity.PaidQuota)

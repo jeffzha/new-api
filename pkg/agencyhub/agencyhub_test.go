@@ -39,6 +39,7 @@ func newAgencyTestApp(t *testing.T) *App {
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, model.MigrateAgency(db))
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}))
 	previousDB := model.DB
 	model.DB = db
 	t.Cleanup(func() { model.DB = previousDB })
@@ -80,7 +81,7 @@ func TestOpsPolicyCustomerSnapshotAndReplay(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, pool.Close()) })
 			require.NoError(t, model.MigrateAgency(db))
 			require.NoError(t, model.MigrateAgency(db))
-			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Task{}))
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Task{}, &model.TopUp{}))
 			db = db.Begin()
 			require.NoError(t, db.Error)
 			t.Cleanup(func() { require.NoError(t, db.Rollback().Error) })

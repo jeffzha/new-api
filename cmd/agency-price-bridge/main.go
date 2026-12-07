@@ -20,32 +20,35 @@ import (
 )
 
 type request struct {
-	Action           string                               `json:"action"`
-	AgencyID         int64                                `json:"agencyId"`
-	AgencyIDs        []int64                              `json:"agencyIds"`
-	ExpectedSnapshot string                               `json:"expectedSnapshot"`
-	CommandID        string                               `json:"commandId"`
-	Policy           agencycontract.Policy                `json:"policy"`
-	Customers        []agencyhub.OpsCustomerSalesOverride `json:"customers"`
-	Children         []agencyhub.OpsChildPolicyOverride   `json:"children"`
-	Name             string                               `json:"name"`
-	Status           string                               `json:"status"`
-	AfterUserID      int64                                `json:"afterUserId"`
-	UserID           int64                                `json:"userId"`
-	BindingRevision  int64                                `json:"bindingRevision"`
-	Account          agencyhub.OpsPayoutAccount           `json:"account"`
-	RootUserID       int64                                `json:"rootUserId"`
-	Distributor      agencyhub.OpsDistributorProvision    `json:"distributor"`
-	Credential       agencyhub.OpsCredentialChange        `json:"credential"`
-	ReviewBeforeMS   int64                                `json:"reviewBeforeMs"`
-	ReviewAtMS       int64                                `json:"reviewAtMs"`
-	Reviews          []model.AgencyOpsReview              `json:"reviews"`
-	Withdrawal       agencyhub.OpsWithdrawalCommand       `json:"withdrawal"`
-	IssueID          int64                                `json:"issueId"`
-	BeforeID         int64                                `json:"beforeId"`
-	PlatformPrice    agencyhub.OpsPlatformPriceCommand    `json:"platformPrice"`
-	WithdrawalAction agencyhub.OpsWithdrawalAction        `json:"withdrawalAction"`
-	Identity         agencyhub.OpsIdentityCommand         `json:"identity"`
+	RetentionBeforeMS int64                                `json:"retentionBeforeMs"`
+	RetentionAfterID  int64                                `json:"retentionAfterId"`
+	RetentionApply    bool                                 `json:"retentionApply"`
+	Action            string                               `json:"action"`
+	AgencyID          int64                                `json:"agencyId"`
+	AgencyIDs         []int64                              `json:"agencyIds"`
+	ExpectedSnapshot  string                               `json:"expectedSnapshot"`
+	CommandID         string                               `json:"commandId"`
+	Policy            agencycontract.Policy                `json:"policy"`
+	Customers         []agencyhub.OpsCustomerSalesOverride `json:"customers"`
+	Children          []agencyhub.OpsChildPolicyOverride   `json:"children"`
+	Name              string                               `json:"name"`
+	Status            string                               `json:"status"`
+	AfterUserID       int64                                `json:"afterUserId"`
+	UserID            int64                                `json:"userId"`
+	BindingRevision   int64                                `json:"bindingRevision"`
+	Account           agencyhub.OpsPayoutAccount           `json:"account"`
+	RootUserID        int64                                `json:"rootUserId"`
+	Distributor       agencyhub.OpsDistributorProvision    `json:"distributor"`
+	Credential        agencyhub.OpsCredentialChange        `json:"credential"`
+	ReviewBeforeMS    int64                                `json:"reviewBeforeMs"`
+	ReviewAtMS        int64                                `json:"reviewAtMs"`
+	Reviews           []model.AgencyOpsReview              `json:"reviews"`
+	Withdrawal        agencyhub.OpsWithdrawalCommand       `json:"withdrawal"`
+	IssueID           int64                                `json:"issueId"`
+	BeforeID          int64                                `json:"beforeId"`
+	PlatformPrice     agencyhub.OpsPlatformPriceCommand    `json:"platformPrice"`
+	WithdrawalAction  agencyhub.OpsWithdrawalAction        `json:"withdrawalAction"`
+	Identity          agencyhub.OpsIdentityCommand         `json:"identity"`
 }
 
 func main() {
@@ -67,7 +70,7 @@ func run() error {
 	if err := common.DecodeJson(io.LimitReader(os.Stdin, 2<<20), &input); err != nil {
 		return err
 	}
-	review := input.Action == "events-review" || input.Action == "events-review-ack" || input.Action == "withdrawal-create" || input.Action == "withdrawal-action" || input.Action == "identity" || input.Action == "reconciliation-read" || input.Action == "platform-read" || input.Action == "platform-apply"
+	review := input.Action == "events-retention-restore" || input.Action == "events-retention-read" || input.Action == "events-retention-compact" || input.Action == "events-review" || input.Action == "events-review-ack" || input.Action == "withdrawal-create" || input.Action == "withdrawal-action" || input.Action == "identity" || input.Action == "reconciliation-read" || input.Action == "platform-read" || input.Action == "platform-apply"
 	many := input.Action == "read-many" || input.Action == "directory-read" || input.Action == "customers-read" || input.Action == "payout-read" || input.Action == "distributor-provision" || input.Action == "credential-apply" || review
 	if (input.AgencyID <= 0 && !many) || (!review && input.Action != "read" && input.Action != "read-many" && input.Action != "apply" && input.Action != "directory-read" && input.Action != "directory-apply" && input.Action != "customers-read" && input.Action != "customer-transfer" && input.Action != "payout-read" && input.Action != "payout-apply" && input.Action != "customer-provision" && input.Action != "distributor-provision" && input.Action != "credential-apply") || len(input.Customers) > 1000 || len(input.Children) > 1000 {
 		return fmt.Errorf("invalid bounded bridge request")
@@ -116,6 +119,23 @@ func run() error {
 			result, e = agencyhub.ReadOpsReconciliation(tx, input.RootUserID, input.IssueID, input.BeforeID)
 			return e
 		}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	} else if input.Action == "events-retention-restore" {
+		var count int
+		var next int64
+		count, next, err = model.RestoreAgencyOpsEvents(model.DB.WithContext(ctx), input.RetentionAfterID, input.RetentionApply)
+		result = map[string]any{"restored": count, "next": next, "applied": input.RetentionApply}
+	} else if input.Action == "events-retention-read" {
+		var events []model.AgencyOpsEvent
+		var next int64
+		events, next, err = model.ReadAgencyOpsRetention(model.DB.WithContext(ctx), input.RetentionBeforeMS, input.RetentionAfterID)
+		items := make([]map[string]any, 0, len(events))
+		for _, event := range events {
+			items = append(items, map[string]any{"id": event.ID, "hash": event.PayloadHash, "payload": string(event.Payload)})
+		}
+		result = map[string]any{"items": items, "next": next}
+	} else if input.Action == "events-retention-compact" {
+		err = model.CompactAgencyOpsEvents(model.DB.WithContext(ctx), input.RetentionBeforeMS, input.Reviews)
+		result = map[string]any{"compacted": len(input.Reviews)}
 	} else if input.Action == "events-review" {
 		var events []model.AgencyOpsEvent
 		events, err = model.ReadAgencyOpsReview(model.DB.WithContext(ctx), input.ReviewBeforeMS)

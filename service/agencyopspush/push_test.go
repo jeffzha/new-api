@@ -17,6 +17,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/syncarchive"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -427,6 +428,59 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, page, 1)
 			assert.Equal(t, int64(8000001), page[0].ID)
+			// Bulk subtree changes emit one identity-only notification for each
+			archiveRoot := t.TempDir()
+			require.NoError(t, os.Chmod(archiveRoot, 0700))
+			t.Setenv("OPS_DISTRIBUTOR_ARCHIVE_DIR", archiveRoot)
+			cutoff := time.Now().Add(-31 * 24 * time.Hour).UnixMilli()
+			original := []byte(`{"eventId":"retention-fixture","kind":"usage","objectId":1,"revision":1,"record":{"id":1,"origin_model_name":"provider/model-name-preserved-in-the-immutable-archive","input_tokens":12,"output_tokens":7}}`)
+			retained := model.AgencyOpsEvent{EventID: "retention-fixture", Payload: model.AgencyOpsPayload(original), PayloadHash: syncarchive.Digest(original), Status: "delivered", CreatedAtMS: cutoff - 2000, DeliveredMS: cutoff - 1000, ReviewedAtMS: reviewAt}
+			require.NoError(t, db.Create(&retained).Error)
+			proof := []model.AgencyOpsReview{{ID: retained.ID, Hash: retained.PayloadHash}}
+			require.Error(t, model.CompactAgencyOpsEvents(db, time.Now().UnixMilli(), proof))
+			require.Error(t, model.CompactAgencyOpsEvents(db, cutoff, []model.AgencyOpsReview{{ID: retained.ID, Hash: strings.Repeat("0", 64)}}))
+			items, next, err := model.ReadAgencyOpsRetention(db, cutoff, retained.ID-1)
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			assert.GreaterOrEqual(t, next, retained.ID)
+			for range 2 {
+				require.NoError(t, model.CompactAgencyOpsEvents(db, cutoff, proof))
+			}
+			var compacted model.AgencyOpsEvent
+			require.NoError(t, db.First(&compacted, retained.ID).Error)
+			assert.True(t, syncarchive.IsReference([]byte(compacted.Payload)))
+			assert.Equal(t, retained.PayloadHash, compacted.PayloadHash)
+			restored, err := syncarchive.Resolve(os.Getenv("OPS_DISTRIBUTOR_ARCHIVE_DIR"), []byte(compacted.Payload))
+			require.NoError(t, err)
+			assert.Equal(t, original, restored)
+			require.NoError(t, db.Model(&retained).Update("reviewed_at_ms", 0).Error)
+			page, err = model.ReadAgencyOpsReview(db, reviewAt)
+			require.NoError(t, err)
+			found := false
+			for _, r := range page {
+				if r.ID == retained.ID {
+					assert.Equal(t, string(original), string(r.Payload))
+					found = true
+				}
+			}
+			assert.True(t, found)
+			restoredCount, _, err := model.RestoreAgencyOpsEvents(db, retained.ID-1, false)
+			require.NoError(t, err)
+			assert.Equal(t, 1, restoredCount)
+			restoredCount, _, err = model.RestoreAgencyOpsEvents(db, retained.ID-1, true)
+			require.NoError(t, err)
+			assert.Equal(t, 1, restoredCount)
+			require.NoError(t, db.Model(&retained).Update("reviewed_at_ms", reviewAt).Error)
+			require.NoError(t, model.CompactAgencyOpsEvents(db, cutoff, proof))
+			require.NoError(t, db.First(&compacted, retained.ID).Error)
+			require.NoError(t, db.Model(&retained).Update("reviewed_at_ms", 0).Error)
+			pack := strings.Split(strings.TrimSuffix(strings.TrimPrefix(string(compacted.Payload), `{"_syncArchiveV1":"`), `"}`), ":")[0]
+			require.NoError(t, os.WriteFile(filepath.Join(os.Getenv("OPS_DISTRIBUTOR_ARCHIVE_DIR"), pack+".tar.gz"), []byte("corrupt"), 0600))
+			_, err = model.ReadAgencyOpsReview(db, reviewAt)
+			require.Error(t, err)
+			// Retention leaves all business facts and financial rows intact.
+			require.NoError(t, db.Model(&model.AgencyUsageFact{}).Where("event_id = ?", "old-fact").Count(&count).Error)
+			assert.EqualValues(t, 1, count)
 			// Bulk subtree changes emit one identity-only notification for each
 			// affected distributor, including descendants without individual audits.
 			directory := []model.Agency{

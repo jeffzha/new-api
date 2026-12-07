@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/syncarchive"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/schema"
@@ -86,7 +87,13 @@ func ReadAgencyOpsReview(db *gorm.DB, beforeMS int64) ([]AgencyOpsEvent, error) 
 		return nil, err
 	}
 	size, count := 0, 0
-	for _, row := range rows {
+	for i := range rows {
+		body, err := syncarchive.Resolve(os.Getenv("OPS_DISTRIBUTOR_ARCHIVE_DIR"), []byte(rows[i].Payload))
+		if err != nil {
+			return nil, err
+		}
+		rows[i].Payload = AgencyOpsPayload(body)
+		row := rows[i]
 		if count > 0 && size+len(row.Payload) > 500*1024 {
 			break
 		}

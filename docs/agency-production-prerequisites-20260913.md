@@ -1,5 +1,22 @@
 # 代理商正式发布前置修复与演练记录
 
+## 产品同步正文归档（2026-12-07，尚未上线）
+
+此节覆盖新增的本地桥接动作 `events-retention-read`、`events-retention-compact`、`events-retention-restore`，不改变下方历史发布记录。产品聚合和产品 OPS 使用同批兼容读取版本；未在联通/项目分支交付，也未整理线上数据。
+
+- 聚合的 `OPS_DISTRIBUTOR_ARCHIVE_DIR` 必须是该区域独立持久卷中的绝对路径，目录 0700、归档文件 0600，不能使用容器临时层。桥接和所有复核程序均需共享可读挂载。数据库备份/恢复必须一并包含归档。
+- 先发布具备归档读取能力的 OPS HTTP/投影/复核 worker 和聚合桥接，完成零流量候选验证及原 API 可用性核查，所有读取者兼容后再执行整理。现有健康服务继续接流量；本工具不执行迁移、不新增索引、不暂停同步或用户调用。部署仍须执行目标环境索引门禁。
+- 默认只预览，由产品 OPS 显式指定 tenant/gateway 和至少 30 天前的截止时间；按主键每次扫描最多 100 条。已送达、逐事件复核且 OPS 当前投影一致的正文才可压缩归档。包/条目哈希、持久落盘和读回通过后用原值 CAS 替换正文；ID、哈希、版本和财务表不变。不能归档的原记录继续保留。
+- `events-retention-read` 输入 `retentionBeforeMs`、`retentionAfterId`，输出 `items/next`；OPS 验证持久接收和投影后，以原 `reviews:[{id,hash}]` 和同截止时间调用 `events-retention-compact`。不向公网新增管理接口，不允许仅凭历史 HTTP 200 自动整理。
+- 回退不支持引用的旧桥接前，先保持新服务正常运行，逐页调用 `events-retention-restore`，传 `retentionAfterId`，默认只预览；明确 `retentionApply:true` 才还原正文。核实 `restored/next/applied`、完整哈希和原复核接口，所有引用还原后才回退旧程序。不删除归档或改变交付状态。
+- 不安装默认定时器。应用整理必须限速分批，记录环境/版本/截止时间/游标/计数/失败原因，不记录正文或密钥。禁止为回收文件空间执行长时间锁表、VACUUM FULL 或生产大表重建。
+
+对应 OPS 的完整命令、独立游标和回退说明见产品 OPS 既有 `docs/operations/AGENCY_SYNC_REPAIR_20261121.md` 的 2026-12-07 节。本批只治理事件正文及经过逐字段核实的普通用量复用，未将佣金、提现或整套来源账务替换为 OPS 计算。
+
+本地验证基于远程产品提交 `8b8360cd801bd6691844a8b52c44bbc5b2468f38` 的独立工作树。设置 `AGENCY_HUB_RUN_EXTERNAL_DB_TESTS=1` 及本地隔离 MySQL/PostgreSQL DSN 后运行 `go test ./service/agencyopspush -count=1 -v`，真实 SQLite 3.50.4、MySQL 8.4.6、PostgreSQL 16.16 均通过，包含初始化/重复迁移、归档、哈希拒绝、幂等、复核读取、还原和损坏拒绝。`go test ./pkg/agencyhub ./cmd/agency-price-bridge ./pkg/syncarchive -count=1`、受影响包 `go vet` 通过；OPS 本地 PostgreSQL 测试实际调用本版本桥接完成双方预览、归档、复核和还原。没有连接生产或创建线上测试账号。
+
+构建使用 Go 1.26.6、Bun 1.4.2：`bun install --frozen-lockfile`、`bun run build`、`GOFLAGS=-buildvcs=false go build ./...` 均通过，未修改前端源码、依赖声明或锁文件。WSL 构建前临时将本工作树的 `node_modules` 移至同一隔离工作区外层，避免 Go 包发现遍历依赖，构建后放回；`web/dist` 来自本工作树实际前端构建。
+
 日期：2026-09-13，维护后复核于 2026-09-14 完成（Asia/Shanghai）。目标：修复会话限流串扰、补齐生产 SSO 密钥配置、验证原 PostgreSQL 的增量升级。
 
 ## 邀请注册开通（2026-09-14 最新状态）

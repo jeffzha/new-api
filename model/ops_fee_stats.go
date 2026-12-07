@@ -4,18 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/shopspring/decimal"
 	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
-	"time"
 )
 
 // Display totals use confirmed OPS results, never the old quota/USD estimate.
-// Reads are bounded and use the existing indexed fee batch lookup. This also
-// supports a separate log database without a cross-database SQL join.
+// Reads stream narrow rows with a deadline and the existing fee primary key.
+// Separate log databases retain the indexed batch lookup instead of a join.
 type OpsFeeSummary struct {
 	Amount    string `json:"amount"`
 	Currency  string `json:"currency"`
@@ -38,31 +39,71 @@ func (s *OpsFeeSummary) add(fee *OpsFee) {
 	s.Confirmed++
 }
 
-func scanOpsFeeLogs(ctx context.Context, query *gorm.DB, visit func(*Log)) error {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+func scanOpsFeeLogs(ctx context.Context, query *gorm.DB, visit func(*Log) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	var lastID int
-	count := 0
-	for {
-		var logs []*Log
-		if err := query.WithContext(ctx).Select("id,user_id,username,created_at,type,model_name,quota,prompt_tokens,completion_tokens,request_id,other").Where("id > ?", lastID).Order("id ASC").Limit(500).Find(&logs).Error; err != nil {
-			return err
-		}
-		if len(logs) == 0 {
-			return nil
-		}
-		count += len(logs)
-		if count > 50000 {
-			return errors.New("fee statistics range exceeds 50000 calls; narrow the time range")
-		}
-		if err := AttachOpsFees(ctx, logs); err != nil {
-			return err
-		}
-		for _, log := range logs {
-			visit(log)
-		}
-		lastID = logs[len(logs)-1].Id
+	config := opsFeeRuntime.Load()
+	columns := "id,user_id,username,created_at,type,model_name,quota,prompt_tokens,completion_tokens,request_id"
+	if config != nil && config.SharedLogConnection != "" {
+		columns += ",other"
 	}
+	stream := query.WithContext(ctx).Select(columns)
+	joined := DB == LOG_DB && config != nil
+	if joined {
+		// Keep the complete authorized filter inside the subquery to avoid
+		// ambiguous columns; the composite fee primary key prevents fan-out.
+		fields := []string{"fee_logs.*"}
+		for name := range strings.SplitSeq("connection,request_id,user_id,model,amount,station_amount,refund_amount,difference,currency,charged_at,fetched_at,status", ",") {
+			fields = append(fields, "fee_results."+name+" AS fee_"+name)
+		}
+		stream = LOG_DB.WithContext(ctx).Table("(?) AS fee_logs", stream).
+			Select(strings.Join(fields, ",")).
+			Joins("LEFT JOIN ops_fees AS fee_results ON fee_results.connection = ? AND fee_results.request_id = fee_logs.request_id", config.Connection)
+	}
+	rows, err := stream.Rows()
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	logs := make([]*Log, 0, 500)
+	fees := make([]OpsFee, 0, 500)
+	for rows.Next() {
+		var row struct {
+			Log `gorm:"embedded"`
+			Fee OpsFee `gorm:"embedded;embeddedPrefix:fee_"`
+		}
+		if err := stream.ScanRows(rows, &row); err != nil {
+			return err
+		}
+		logs = append(logs, &row.Log)
+		if row.Fee.RequestID != "" {
+			fees = append(fees, row.Fee)
+		}
+		if len(logs) == cap(logs) {
+			if err := attachOpsFees(ctx, logs, fees, joined); err != nil {
+				return err
+			}
+			for _, log := range logs {
+				if err := visit(log); err != nil {
+					return err
+				}
+			}
+			clear(logs)
+			logs, fees = logs[:0], fees[:0]
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := attachOpsFees(ctx, logs, fees, joined); err != nil {
+		return err
+	}
+	for _, log := range logs {
+		if err := visit(log); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 type opsFeeAggregation struct {
@@ -76,16 +117,17 @@ var opsFeeStatsCache = struct {
 	entries map[string]*opsFeeAggregation
 }{entries: make(map[string]*opsFeeAggregation)}
 var opsFeeStatsFlight singleflight.Group
+var opsFeeStatsSlots = make(chan struct{}, 2)
 
 // Coalesce identical authorized filters and reuse only a two-second snapshot.
 // This bounds dashboard polling work without querying OPS.
-func aggregateOpsFeeLogs(query *gorm.DB) (*opsFeeAggregation, error) {
+func aggregateOpsFeeLogs(query *gorm.DB, includeRows bool) (*opsFeeAggregation, error) {
 	dry := query.Session(&gorm.Session{DryRun: true}).Select("id").Find(&[]Log{})
 	vars, err := common.Marshal(dry.Statement.Vars)
 	if err != nil {
 		return nil, err
 	}
-	key := fmt.Sprintf("%p/%p/%p/%s/%s", DB, LOG_DB, opsFeeRuntime.Load(), dry.Statement.SQL.String(), vars)
+	key := fmt.Sprintf("%p/%p/%p/%t/%s/%s", DB, LOG_DB, opsFeeRuntime.Load(), includeRows, dry.Statement.SQL.String(), vars)
 	value, err, _ := opsFeeStatsFlight.Do(key, func() (any, error) {
 		opsFeeStatsCache.Lock()
 		cached := opsFeeStatsCache.entries[key]
@@ -94,6 +136,14 @@ func aggregateOpsFeeLogs(query *gorm.DB) (*opsFeeAggregation, error) {
 			return cached, nil
 		}
 		opsFeeStatsCache.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		select {
+		case opsFeeStatsSlots <- struct{}{}:
+			defer func() { <-opsFeeStatsSlots }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		result := &opsFeeAggregation{summary: OpsFeeSummary{Amount: "0.000000", Currency: "CNY"}, rows: []*QuotaData{}}
 		type bucket struct {
 			model  string
@@ -101,11 +151,17 @@ func aggregateOpsFeeLogs(query *gorm.DB) (*opsFeeAggregation, error) {
 			userID int
 		}
 		buckets := map[bucket]*QuotaData{}
-		err := scanOpsFeeLogs(context.Background(), query, func(log *Log) {
+		err := scanOpsFeeLogs(ctx, query, func(log *Log) error {
 			result.summary.add(log.OpsFee)
+			if !includeRows {
+				return nil
+			}
 			key := bucket{log.ModelName, log.CreatedAt / 3600 * 3600, log.UserId}
 			row := buckets[key]
 			if row == nil {
+				if len(buckets) >= 50000 {
+					return errors.New("too many statistics groups; narrow the time range")
+				}
 				row = &QuotaData{UserID: log.UserId, Username: log.Username, ModelName: key.model, CreatedAt: key.at, OpsFee: &OpsFeeSummary{Amount: "0.000000", Currency: "CNY"}}
 				buckets[key] = row
 				result.rows = append(result.rows, row)
@@ -114,6 +170,7 @@ func aggregateOpsFeeLogs(query *gorm.DB) (*opsFeeAggregation, error) {
 			row.TokenUsed += log.PromptTokens + log.CompletionTokens
 			row.Quota += log.Quota
 			row.OpsFee.add(log.OpsFee)
+			return nil
 		})
 		if err != nil {
 			return nil, err
@@ -146,7 +203,7 @@ func opsQuotaDates(start, end int64, userID int, username string) ([]*QuotaData,
 	if username != "" {
 		query = query.Where("username = ?", username)
 	}
-	result, err := aggregateOpsFeeLogs(query)
+	result, err := aggregateOpsFeeLogs(query, true)
 	if err != nil {
 		return nil, err
 	}

@@ -144,6 +144,12 @@ func ReserveOpsFeeRequest(ctx context.Context, db *gorm.DB, connection, owner st
 // Only the requested, already-authorized log page is enriched. One indexed batch
 // query, including when the logs database is separate from the primary database.
 func AttachOpsFees(ctx context.Context, logs []*Log) error {
+	return attachOpsFees(ctx, logs, nil, false)
+}
+
+// Statistics can supply the same indexed fee lookup from a streaming SQL join.
+// Keep cache, receipt, ownership and shared-scope precedence identical to log pages.
+func attachOpsFees(ctx context.Context, logs []*Log, fees []OpsFee, preloaded bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	config := opsFeeRuntime.Load()
@@ -181,12 +187,16 @@ func AttachOpsFees(ctx context.Context, logs []*Log) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	var fees []OpsFee
-	if err := DB.WithContext(ctx).Where("connection = ? AND request_id IN ?", config.Connection, ids).Find(&fees).Error; err != nil {
-		return err
+	if !preloaded {
+		if err := DB.WithContext(ctx).Where("connection = ? AND request_id IN ?", config.Connection, ids).Find(&fees).Error; err != nil {
+			return err
+		}
 	}
 	byID := make(map[string]*OpsFee, len(fees))
 	for i := range fees {
+		if fees[i].Connection != config.Connection {
+			continue
+		}
 		if cached, _ := config.memory.get(fees[i].RequestID, time.Now()); cached != nil && cached.Status != "waiting" {
 			// A background page/receipt may have completed during this cold SQL
 			// read. Its in-memory result must not be replaced by the old snapshot.

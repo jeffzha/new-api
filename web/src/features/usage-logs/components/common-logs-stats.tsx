@@ -18,15 +18,17 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
+import { RotateCw } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
+import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useStatus } from '@/hooks/use-status'
 import { formatLogQuota } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
 import { getLogStats, getUserLogStats } from '../api'
-import { DEFAULT_LOG_STATS } from '../constants'
 import { buildApiParams } from '../lib/utils'
 import {
   useLogsSearchParams,
@@ -57,8 +59,15 @@ export function CommonLogsStats() {
   const { isAdminView: isAdmin } = useLogsViewScope()
   const searchParams = useLogsSearchParams(route.useSearch())
   const { sensitiveVisible } = useUsageLogsContext()
+  const { status } = useStatus()
 
-  const { data: stats, isLoading } = useQuery({
+  const {
+    data: stats,
+    isLoading,
+    isError,
+    isFetching,
+    refetch,
+  } = useQuery({
     queryKey: ['usage-logs-stats', isAdmin, searchParams],
     queryFn: async () => {
       const params = buildApiParams({
@@ -73,11 +82,9 @@ export function CommonLogsStats() {
         ? requireServerSuccess(await getLogStats(params))
         : requireServerSuccess(await getUserLogStats(params))
 
-      return result.success
-        ? result.data || DEFAULT_LOG_STATS
-        : DEFAULT_LOG_STATS
+      return result.data
     },
-    placeholderData: (previousData) => previousData,
+    retry: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     refetchOnMount: false,
@@ -93,8 +100,40 @@ export function CommonLogsStats() {
     )
   }
 
+  if (isError || !stats || (status?.ops_fees_enabled && !stats.ops_fee)) {
+    return (
+      <div className='flex flex-wrap items-center gap-2' role='status'>
+        <StatBadge
+          label={t('Usage')}
+          value={t('Unavailable')}
+          accent='bg-amber-500/70'
+        />
+        <StatBadge
+          label={t('RPM')}
+          value={t('Unavailable')}
+          accent='bg-amber-500/70'
+        />
+        <StatBadge
+          label={t('TPM')}
+          value={t('Unavailable')}
+          accent='bg-amber-500/70'
+        />
+        <Button
+          variant='ghost'
+          size='icon-sm'
+          aria-label={t('Retry')}
+          title={t('Retry')}
+          disabled={isFetching}
+          onClick={() => void refetch()}
+        >
+          <RotateCw className={cn('size-3.5', isFetching && 'animate-spin')} />
+        </Button>
+      </div>
+    )
+  }
+
   let cost = stats?.ops_fee
-    ? '¥' + stats.ops_fee.amount
+    ? `¥${stats.ops_fee.amount}`
     : formatLogQuota(stats?.quota || 0)
   if (!sensitiveVisible) cost = '••••'
   return (

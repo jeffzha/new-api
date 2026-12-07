@@ -794,7 +794,7 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 	stat.Tpm = rateStat.Tpm
 
 	if OpsFeesEnabled() {
-		result, feeErr := aggregateOpsFeeLogs(tx)
+		result, feeErr := aggregateOpsFeeLogs(tx, false)
 		if feeErr != nil {
 			return stat, feeErr
 		}

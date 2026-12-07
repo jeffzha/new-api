@@ -2,14 +2,17 @@ package model
 
 import (
 	"context"
-	"github.com/QuantumNous/new-api/common"
-	"github.com/glebarez/sqlite"
-	"github.com/go-redis/redis/v8"
-	"github.com/stretchr/testify/require"
-	"gorm.io/gorm"
+	"fmt"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestOpsFeeStatisticsAcrossDatabases(t *testing.T) {
@@ -24,6 +27,8 @@ func TestOpsFeeStatisticsAcrossDatabases(t *testing.T) {
 			oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
 			if engine == "postgres" {
 				common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
+			} else if engine == "mysql" {
+				common.SetDatabaseTypes(common.DatabaseTypeMySQL, common.DatabaseTypeMySQL)
 			} else {
 				common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 			}
@@ -70,15 +75,100 @@ func TestOpsFeeStatisticsAcrossDatabases(t *testing.T) {
 			empty, err := GetAllQuotaDates(at+100, at+200, "acceptance")
 			require.NoError(t, err)
 			require.Empty(t, empty)
-			// The exact same contract works when log rows live in a separate database.
 			separate, err := gorm.Open(sqlite.Open("file:fee-stats-separate-"+engine+"?mode=memory&cache=shared"), &gorm.Config{})
 			require.NoError(t, err)
 			require.NoError(t, separate.AutoMigrate(&Log{}))
 			require.NoError(t, separate.Create(&logs).Error)
 			LOG_DB = separate
+			common.SetLogDatabaseType(common.DatabaseTypeSQLite)
 			rows, err = GetQuotaDataByUserId(2, at-1, at+1)
 			require.NoError(t, err)
 			require.Equal(t, "0.000080", rows[0].OpsFee.Amount)
+			// Reproduce the former hard failure without changing the authorized filters.
+			large := make([]Log, 50001)
+			for i := range large {
+				large[i] = logs[0]
+				large[i].Id = 0
+				large[i].RequestId = fmt.Sprintf("large-%d", i)
+				large[i].CreatedAt = at - 7200
+			}
+			large[0].RequestId = "stat-a"
+			large[1].RequestId = "stat-b"
+			large[2].RequestId = "stat-other"
+			largeFees := []OpsFee{
+				{Connection: "statistics-local", RequestID: "stat-other", UserID: "3", Model: "qwen", Amount: &amount, Currency: "CNY", Status: "available"},
+				{Connection: "statistics-local", RequestID: "large-3", UserID: "2", Model: "wrong-model", Amount: &amount, Currency: "CNY", Status: "available"},
+				{Connection: "another-environment", RequestID: "large-4", UserID: "2", Model: "qwen", Amount: &amount, Currency: "CNY", Status: "available"},
+			}
+			for i := 5; i < len(large); i++ {
+				largeFees = append(largeFees, OpsFee{Connection: "statistics-local", RequestID: large[i].RequestId, UserID: "2", Model: "qwen", Amount: &amount, Currency: "CNY", Status: "available"})
+			}
+			require.NoError(t, db.CreateInBatches(&largeFees, 50).Error)
+			for _, logDB := range []*gorm.DB{db, separate} {
+				LOG_DB = logDB
+				ConfigureOpsFees(&OpsFeeRuntime{Connection: "statistics-local"})
+				require.NoError(t, logDB.CreateInBatches(&large, 100).Error)
+				feeReads := 0
+				require.NoError(t, db.Callback().Query().Before("gorm:query").Register("count_stat_fee_reads", func(tx *gorm.DB) {
+					if tx.Statement.Table == "ops_fees" {
+						feeReads++
+					}
+				}))
+				stat, err = SumUsedQuota(2, at-7201, at-7199, "qwen", "acceptance", "test-key", 2, "test")
+				require.NoError(t, db.Callback().Query().Remove("count_stat_fee_reads"))
+				require.NoError(t, err)
+				if logDB == db {
+					assert.Zero(t, feeReads, "same-database statistics must not issue extra fee queries")
+				} else {
+					assert.LessOrEqual(t, feeReads, 101, "separate-database statistics must batch fee reads")
+				}
+				assert.Equal(t, "1.999920", stat.OpsFee.Amount)
+				assert.Equal(t, 49998, stat.OpsFee.Confirmed)
+				// Only explicitly matching shared scopes and validated receipts
+				// may fill the gap before an OPS result has been persisted.
+				gapLogs := []Log{
+					{UserId: 2, Username: "acceptance", ModelName: "qwen", Type: LogTypeConsume, CreatedAt: at - 14400, RequestId: "gap-receipt"},
+					{UserId: 2, Username: "acceptance", ModelName: "qwen", Type: LogTypeConsume, CreatedAt: at - 14400, RequestId: "gap-shared", Other: `{"billing_scope":"shared"}`},
+					{UserId: 2, Username: "acceptance", ModelName: "qwen", Type: LogTypeConsume, CreatedAt: at - 14400, RequestId: "gap-denied", Other: `{"billing_scope":"wrong"}`},
+				}
+				require.NoError(t, logDB.Create(&gapLogs).Error)
+				ConfigureOpsFees(&OpsFeeRuntime{Connection: "statistics-local", Scope: "own", SharedLogConnection: "statistics-shared", SharedLogScope: "shared", CachedReceipt: func(id string, userID int, name string, _ time.Time) *OpsFee {
+					if id != "gap-receipt" {
+						return nil
+					}
+					return &OpsFee{RequestID: id, UserID: "2", Model: name, Amount: &amount, Currency: "CNY", Status: "available"}
+				}})
+				AcceptSharedOpsFeeResults("statistics-shared", []OpsFee{
+					{RequestID: "gap-shared", UserID: "2", Model: "qwen", Amount: &amount, Currency: "CNY", Status: "available"},
+					{RequestID: "gap-denied", UserID: "2", Model: "qwen", Amount: &amount, Currency: "CNY", Status: "available"},
+				}, false)
+				rows, err = GetQuotaDataByUserId(2, at-14401, at-14399)
+				require.NoError(t, err)
+				require.Len(t, rows, 1)
+				assert.Equal(t, "0.000080", rows[0].OpsFee.Amount)
+				assert.Equal(t, 2, rows[0].OpsFee.Confirmed)
+				assert.Equal(t, 1, rows[0].OpsFee.Pending)
+				canceled, cancel := context.WithCancel(context.Background())
+				cancel()
+				err = scanOpsFeeLogs(canceled, LOG_DB.Model(&Log{}), func(*Log) error { return nil })
+				assert.ErrorIs(t, err, context.Canceled)
+				assert.Equal(t, 3, stat.OpsFee.Pending)
+				assert.Equal(t, 150003, stat.Quota)
+				rows, err = GetQuotaDataByUserId(2, at-7201, at-7199)
+				require.NoError(t, err)
+				require.Len(t, rows, 1)
+				assert.Equal(t, 50001, rows[0].Count)
+				assert.Equal(t, "1.999920", rows[0].OpsFee.Amount)
+				// A newer OPS refund/correction overrides the persisted snapshot.
+				corrected := fees[0]
+				zero := "0"
+				corrected.Amount = &zero
+				AcceptOpsFeeResults("statistics-local", []OpsFee{corrected}, true)
+				stat, err = SumUsedQuota(2, at-7202, at-7199, "qwen", "acceptance", "test-key", 2, "test")
+				require.NoError(t, err)
+				assert.Equal(t, "1.999880", stat.OpsFee.Amount)
+				assert.Equal(t, 49998, stat.OpsFee.Confirmed)
+			}
 		})
 	}
 }

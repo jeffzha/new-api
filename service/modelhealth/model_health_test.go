@@ -693,8 +693,48 @@ func TestOverviewTotalsIncludeEveryActiveTargetRegardlessOfPage(t *testing.T) {
 	assert.True(t, IsValidation(err))
 }
 
+func TestModelMockChannelIsExcludedFromHealthMonitoring(t *testing.T) {
+	db := healthDB(t)
+	migrateHealth(t, db)
+	ctx := context.Background()
+	now := time.Now().Unix()
+	for i, name := range []string{"model-mock", " MODEL-MOCK ", "model-mock-backup", "Custom fixture"} {
+		channel := model.Channel{Name: name, Type: constant.ChannelTypeOpenAI, Models: "example-chat", Status: common.ChannelStatusEnabled}
+		require.NoError(t, db.Create(&channel).Error)
+		excluded := i < 2
+		require.NoError(t, db.Create(&model.OpsRequestEvent{RequestID: fmt.Sprintf("mock-exclusion-%d", i), ChannelID: channel.Id, ModelName: channel.Models, UpstreamModelName: channel.Models, Method: "POST", Path: "/v1/chat/completions", OccurredAtMs: now * 1000, CompletedAtMs: now * 1000, Success: !excluded, StatusCode: 200}).Error)
+		if !excluded {
+			_, err := findTarget(db, channel.Id, channel.Models, "openai")
+			require.NoError(t, err)
+			continue
+		}
+		target := targetFor(&channel, channel.Models)
+		history := model.ModelHealthRun{Target: target.ID, ChannelID: channel.Id, ModelName: channel.Models, UpstreamModel: channel.Models, Endpoint: "openai", Source: "manual", State: "failed", CreatedAt: now, FinishedAt: now}
+		require.NoError(t, db.Create(&history).Error)
+		_, err := GetPlan(ctx, Selection{Channel: channel.Id, Model: channel.Models, Endpoint: "openai"})
+		assert.True(t, IsValidation(err), "excluded channels must not accept new probes")
+		result, err := List(ctx, Filter{Channel: fmt.Sprint(channel.Id), Limit: 20})
+		require.NoError(t, err)
+		assert.Empty(t, result.Rows)
+		assert.Zero(t, result.Total)
+		require.NoError(t, db.First(&history, history.ID).Error, "historical evidence must be retained")
+		var current model.Channel
+		require.NoError(t, db.First(&current, channel.Id).Error)
+		assert.Equal(t, common.ChannelStatusEnabled, current.Status, "normal channel routing must remain enabled")
+		assert.Equal(t, channel.Models, current.Models)
+	}
+	result, err := List(ctx, Filter{Limit: 20, From: now - 1, To: now + 1})
+	require.NoError(t, err)
+	require.Len(t, result.Rows, 2)
+	assert.Equal(t, 2, result.Total)
+	assert.Equal(t, "model-mock-backup", result.Rows[0].Channel)
+	assert.Equal(t, "Custom fixture", result.Rows[1].Channel)
+	assert.Equal(t, map[string]int{"healthy": 2}, result.Counts)
+	assert.Equal(t, Outcomes{UserCount: 2, UserOK: 2}, result.Outcomes)
+}
+
 func TestQueuedDetectionIsNotSubmittedAfterTargetIsRetired(t *testing.T) {
-	for _, retired := range []string{"channel disabled", "channel deleted", "model disabled", "model removed"} {
+	for _, retired := range []string{"channel disabled", "channel deleted", "channel excluded", "model disabled", "model removed"} {
 		t.Run(retired, func(t *testing.T) {
 			db := healthDB(t)
 			migrateHealth(t, db)
@@ -706,6 +746,8 @@ func TestQueuedDetectionIsNotSubmittedAfterTargetIsRetired(t *testing.T) {
 				require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", sel.Channel).Update("status", common.ChannelStatusManuallyDisabled).Error)
 			case "channel deleted":
 				require.NoError(t, db.Delete(&model.Channel{}, sel.Channel).Error)
+			case "channel excluded":
+				require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", sel.Channel).Update("name", "model-mock").Error)
 			case "model disabled":
 				require.NoError(t, db.Create(&model.Model{ModelName: sel.Model, Status: 2}).Error)
 			case "model removed":

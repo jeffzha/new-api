@@ -2,6 +2,10 @@ import type { Locale, Messages } from "./types";
 
 // Source key, zh, zh-TW, fr, ja, ru, vi. Feature dictionaries share this layout.
 const rows: [string, string, string, string, string, string, string][] = [
+  ["Reset", "重置", "重設", "Réinitialiser", "リセット", "Сбросить", "Đặt lại"],
+  ["Search agency name, account, invitation code or ID", "搜索代理商名称、账号、邀请码或 ID", "搜尋代理商名稱、帳號、邀請碼或 ID", "Rechercher nom, compte, code ou ID d’agence", "代理店名・アカウント・招待コード・IDを検索", "Поиск по имени, аккаунту, коду или ID агентства", "Tìm tên, tài khoản, mã mời hoặc ID đại lý"],
+  ["Search customer account, name, email or ID", "搜索客户账号、名称、邮箱或 ID", "搜尋客戶帳號、名稱、信箱或 ID", "Rechercher compte, nom, e-mail ou ID client", "顧客アカウント・名前・メール・IDを検索", "Поиск по аккаунту, имени, почте или ID клиента", "Tìm tài khoản, tên, email hoặc ID khách hàng"],
+  ["Records", "记录表格", "紀錄表格", "Tableau des enregistrements", "記録一覧", "Таблица записей", "Bảng bản ghi"],
   ["Agency ID", "代理商 ID", "代理商 ID", "ID agence", "代理店ID", "ID агентства", "ID đại lý"],
   ["Currency", "币种", "幣別", "Devise", "通貨", "Валюта", "Tiền tệ"],
   ["Created", "创建时间", "建立時間", "Création", "作成日時", "Дата создания", "Ngày tạo"],

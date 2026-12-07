@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -34,6 +35,7 @@ type TopupTrace struct {
 	UninvoicedCents      *int64 `json:"uninvoiced_cents"`
 	AvailableCents       *int64 `json:"available_cents"`
 	AllocationBasis      string `json:"allocation_basis"`
+	AllocationIssue      string `json:"allocation_issue,omitempty"`
 }
 
 const TopupTraceMaxUserRows = 10000
@@ -45,14 +47,27 @@ func NewTopupPaymentTrace(topup *TopUp) TopupTrace {
 		Provider: topup.PaymentProvider, Method: topup.PaymentMethod, PaidAt: topup.CompleteTime,
 		EvidenceStatus: "not_recorded"}
 	var payment TopupPaymentSnapshot
-	if common.UnmarshalJsonStr(topup.PaymentSnapshot, &payment) == nil {
+	if strings.TrimSpace(topup.PaymentSnapshot) == "" {
+		trace.AllocationIssue = "payment_snapshot_missing"
+	} else if common.UnmarshalJsonStr(topup.PaymentSnapshot, &payment) != nil {
+		trace.AllocationIssue = "payment_snapshot_invalid"
+	} else {
 		trace.PaymentReference, trace.Currency = payment.PaymentReference, payment.CurrencyCode
+		switch {
+		case strings.ToUpper(strings.TrimSpace(payment.CurrencyCode)) != "CNY":
+			trace.AllocationIssue = "non_cny_payment"
+		case strings.TrimSpace(payment.PaymentReference) == "":
+			trace.AllocationIssue = "payment_reference_missing"
+		default:
+			trace.AllocationIssue = "payment_amount_invalid"
+		}
 	}
 	if trace.Provider == PaymentProviderEpay && trace.Method == "wxpay" {
 		trace.WechatMerchantOrder = trace.PaymentReference
 	}
 	if _, paid, verified := invoicePaymentCents(topup); verified {
 		trace.PaidCents = &paid
+		trace.AllocationIssue = ""
 	}
 	return trace
 }
@@ -109,6 +124,10 @@ func GetTopupTraces(ctx context.Context, userID int) ([]TopupTrace, error) {
 			trace.IssuedCents, trace.ReservedCents = topup.InvoiceIssuedCents, topup.InvoiceReservedCents
 			trace.AllocationBasis = "unavailable"
 			if trace.PaidCents != nil {
+				trace.AllocationIssue = "funding_record_missing"
+				if _, valid := topup.settledQuota(); !valid {
+					trace.AllocationIssue = "credited_quota_missing"
+				}
 				paid := *trace.PaidCents
 				if consumed, ok := eligible[topup.Id]; ok {
 					remaining := paid - consumed
@@ -130,6 +149,7 @@ func GetTopupTraces(ctx context.Context, userID int) ([]TopupTrace, error) {
 					trace.ConsumedCents, trace.RemainingCents = &consumed, &remaining
 					trace.AvailableCents, trace.UninvoicedCents = &available, &uninvoiced
 					trace.AllocationBasis = "legacy_reconstruction"
+					trace.AllocationIssue = ""
 					if user.BillingMode == AgencyDurableBillingMode {
 						trace.AllocationBasis = "funding_ledger"
 					}

@@ -217,6 +217,14 @@ export function CommonLogsHeaderActions() {
   const [start, setStart] = useState<Date>()
   const [end, setEnd] = useState<Date>()
   const [selectedUser, setSelectedUser] = useState<BillUserOption | null>(null)
+  const availableBillTypes = billTypes.filter(
+    (item) => item.value !== 100 || isRootView
+  )
+  const effectiveBillType = billType === 100 && !isRootView ? 2 : billType
+
+  useEffect(() => {
+    if (!isRootView) setBillType((value) => (value === 100 ? 2 : value))
+  }, [isRootView])
 
   const handleDownload = async () => {
     setDownloading(true)
@@ -233,12 +241,12 @@ export function CommonLogsHeaderActions() {
         : undefined
       params.end_timestamp = end ? Math.floor(end.getTime() / 1000) : undefined
       params.username = isRootView ? selectedUser?.username : undefined
-      params.type = billType
+      params.type = effectiveBillType
       if (
-        billType === 1 ||
-        billType === 8 ||
-        billType === 4 ||
-        billType === 100
+        effectiveBillType === 1 ||
+        effectiveBillType === 8 ||
+        effectiveBillType === 4 ||
+        effectiveBillType === 100
       ) {
         params.model_name = undefined
         params.token_name = undefined
@@ -316,9 +324,9 @@ export function CommonLogsHeaderActions() {
           <div className='space-y-2'>
             <Label htmlFor='usage-bill-type'>{t('Type')}</Label>
             <Select
-              value={billType}
+              value={effectiveBillType}
               disabled={downloading}
-              items={billTypes.map((item) => ({
+              items={availableBillTypes.map((item) => ({
                 value: item.value,
                 label: t(item.label),
               }))}
@@ -342,7 +350,7 @@ export function CommonLogsHeaderActions() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {billTypes.map((item) => (
+                {availableBillTypes.map((item) => (
                   <SelectItem key={item.value} value={item.value}>
                     {t(item.label)}
                   </SelectItem>

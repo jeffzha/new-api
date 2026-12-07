@@ -3,6 +3,7 @@ import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 
+import { TooltipProvider } from '@/components/ui/tooltip'
 import { InvoiceRechargeSources } from '@/features/invoices/components/invoice-recharge-sources'
 import { api } from '@/lib/api'
 
@@ -35,6 +36,26 @@ const trace: TopupTrace = {
 }
 
 afterEach(() => vi.restoreAllMocks())
+
+it('explains a zero pending invoice amount on keyboard focus without implying a wallet charge', async () => {
+  render(
+    <TooltipProvider>
+      <RechargeTrace trace={{ ...trace, reserved_cents: 0 }} />
+    </TooltipProvider>
+  )
+  const help = screen.getByRole('button', { name: 'Pending invoice amount' })
+  await userEvent.tab()
+  help.focus()
+  const tooltip = await screen.findByText(
+    /An application temporarily reserves/,
+    {
+      selector: '[data-slot="tooltip-content"]',
+    }
+  )
+  expect(tooltip).toBeVisible()
+  expect(tooltip).toHaveTextContent('not wallet funds')
+  expect(tooltip).toHaveTextContent('Zero means')
+})
 
 it('loads historical recharge flow using the log identity when no order was recorded', async () => {
   const client = new QueryClient({

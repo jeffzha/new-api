@@ -232,7 +232,9 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			require.NoError(t, streamComprehensiveXLSX(context.Background(), params, &output, t.TempDir()))
 			book, err := excelize.OpenReader(bytes.NewReader(output.Bytes()))
 			require.NoError(t, err)
-			assert.Equal(t, []string{"用户汇总", "充值明细"}, book.GetSheetList())
+			assert.Equal(t, []string{"用户汇总", "充值明细", "字段说明"}, book.GetSheetList())
+			assert.Contains(t, mustCellValue(t, book, "字段说明", "B5"), "不会再扣钱包")
+			assert.Equal(t, "历史重建", mustCellValue(t, book, "充值明细", "S5"))
 			assert.Equal(t, "202612041234567890123456789", mustCellValue(t, book, "充值明细", "G5"))
 			require.NoError(t, book.Close())
 			output.Reset()
@@ -247,7 +249,7 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 				c.Set("id", owner.Id)
 				c.Set("role", role)
 				writeLogExport(c, logExportQuery(c, role == common.RoleAdminUser))
-				require.Equal(t, 200, recorder.Code, recorder.Body.String())
+				require.Equal(t, http.StatusForbidden, recorder.Code, recorder.Body.String())
 				assert.NotContains(t, recorder.Body.String(), "another-owner")
 			}
 			for _, username := range []string{"", owner.Username, other.Username} {
@@ -390,7 +392,7 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 					c, _ := gin.CreateTestContext(recorder)
 					c.Request = httptest.NewRequest("GET", fmt.Sprintf("/api/log/self/export?type=%d&format=%s", typ, format), nil)
 					c.Set("id", owner.Id)
-					c.Set("role", common.RoleCommonUser)
+					c.Set("role", common.RoleRootUser)
 					GetUserLogsExport(c)
 					require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 					content := recorder.Body.String()
@@ -417,8 +419,23 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			summaries = nil
 			require.NoError(t, walkComprehensiveBill(context.Background(), params, func(v []string) error { summaries = append(summaries, v); return nil }, func([]string) error { return nil }))
 			require.Len(t, summaries, 1)
-			assert.Equal(t, "凭据不全，无法完整核算", summaries[0][2])
+			assert.Equal(t, "待核对（见原因列）", summaries[0][2])
 			assert.Equal(t, "1", summaries[0][8])
+			assert.Contains(t, summaries[0][9], "missing-receipt")
+			assert.Contains(t, summaries[0][9], "未保存充值支付快照")
+			for _, tc := range []struct{ snapshot, quota, issue string }{
+				{"{", "", "payment_snapshot_invalid"},
+				{`{"actual_money":"1","currency_code":"USD","payment_reference":"ref"}`, "", "non_cny_payment"},
+				{`{"actual_money":"1","currency_code":"CNY"}`, "", "payment_reference_missing"},
+				{`{"actual_money":"0","currency_code":"CNY","payment_reference":"ref"}`, "", "payment_amount_invalid"},
+				{`{"actual_money":"1","currency_code":"CNY","payment_reference":"ref"}`, "", "credited_quota_missing"},
+			} {
+				receipt := model.TopUp{UserId: other.Id, TradeNo: common.GetUUID(), Status: common.TopUpStatusSuccess, PaymentSnapshot: tc.snapshot, QuotaConversionSnapshot: tc.quota}
+				require.NoError(t, db.Create(&receipt).Error)
+				projection, err := model.GetTopupTrace(context.Background(), other.Id, receipt.TradeNo)
+				require.NoError(t, err)
+				assert.Equal(t, tc.issue, projection.AllocationIssue)
+			}
 		})
 	}
 }

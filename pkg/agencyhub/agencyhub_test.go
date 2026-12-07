@@ -1262,6 +1262,76 @@ func TestBillingEventRecordsUsageFactForNonCommissionableUsage(t *testing.T) {
 	require.Equal(t, int64(0), stat.CommissionMicros)
 }
 
+func TestDirectorySearchAcrossDialects(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := reconciliationConcurrentDB(t, dialect)
+			require.NoError(t, db.AutoMigrate(&model.User{}))
+			app := New(db, db, Config{})
+			suffix := common.GetUUID()[:8]
+			first := model.Agency{Code: suffix + "a", InviteCode: suffix + "A", DisplayName: "Literal_%" + suffix, Status: AgencyStatusActive}
+			second := model.Agency{Code: suffix + "b", InviteCode: suffix + "B", DisplayName: "Other " + suffix, Status: AgencyStatusDisabled, DisabledReason: "archived_test_data"}
+			require.NoError(t, db.Create(&first).Error)
+			require.NoError(t, db.Create(&second).Error)
+			op := model.AgencyOperatorAccount{AgencyID: first.ID, NormalizedUsername: suffix + "@fixture.invalid", Username: suffix + "@fixture.invalid", Status: OperatorStatusActive}
+			require.NoError(t, db.Create(&op).Error)
+			users := []model.User{
+				{Username: suffix + "one", DisplayName: "Customer_%" + suffix, Email: suffix + "@fixture.invalid", AffCode: suffix + "one"},
+				{Username: suffix + "two", DisplayName: "Other", AffCode: suffix + "two"},
+			}
+			require.NoError(t, db.Create(&users).Error)
+			for i, agencyID := range []int64{first.ID, second.ID} {
+				require.NoError(t, db.Create(&model.AgencyActiveUserBinding{UserID: int64(users[i].Id), AgencyID: agencyID, BindingID: int64(i + 1), Revision: 1}).Error)
+			}
+			t.Cleanup(func() {
+				require.NoError(t, db.Where("user_id IN ?", []int{users[0].Id, users[1].Id}).Delete(&model.AgencyActiveUserBinding{}).Error)
+				require.NoError(t, db.Where("id IN ?", []int{users[0].Id, users[1].Id}).Delete(&model.User{}).Error)
+				require.NoError(t, db.Delete(&op).Error)
+				require.NoError(t, db.Where("id IN ?", []int64{first.ID, second.ID}).Delete(&model.Agency{}).Error)
+			})
+			for _, tc := range []struct {
+				name, search string
+				agencyID     int64
+				want         []int
+			}{
+				{"literal wildcards", "_%", first.ID, []int{users[0].Id}},
+				{"email case insensitive", strings.ToUpper(users[0].Email), first.ID, []int{users[0].Id}},
+				{"exact ID", strconv.Itoa(users[0].Id), first.ID, []int{users[0].Id}},
+				{"never cross agency", users[1].Username, first.ID, []int{}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					q, err := filterCustomerDirectory(db.Model(&model.AgencyActiveUserBinding{}).Where("agency_id = ?", tc.agencyID), tc.search)
+					require.NoError(t, err)
+					ids := []int{}
+					require.NoError(t, q.Order("user_id").Pluck("user_id", &ids).Error)
+					assert.Equal(t, tc.want, ids)
+				})
+			}
+			for _, search := range []string{"_%", strings.ToUpper(op.Username), first.InviteCode, strconv.FormatInt(first.ID, 10)} {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodGet, "/root/agencies?search="+url.QueryEscape(search), nil)
+				c.Set("agency_identity", &Identity{ActorType: ActorTypeRoot, ActorID: 1})
+				app.listAgencies(c)
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				assert.Contains(t, recorder.Body.String(), first.DisplayName)
+				assert.NotContains(t, recorder.Body.String(), second.DisplayName)
+			}
+			for _, include := range []bool{false, true} {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/root/agencies?search=%s&include_archived=%t", second.InviteCode, include), nil)
+				c.Set("agency_identity", &Identity{ActorType: ActorTypeRoot, ActorID: 1})
+				app.listAgencies(c)
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				assert.Equal(t, include, strings.Contains(recorder.Body.String(), second.DisplayName))
+			}
+			_, err := filterCustomerDirectory(db, strings.Repeat("a", 101))
+			require.Error(t, err)
+		})
+	}
+}
+
 func TestCustomerUsageAndTopupsAreScopedToEventAgency(t *testing.T) {
 	app := newAgencyTestApp(t)
 	require.NoError(t, app.db.AutoMigrate(&model.User{}))

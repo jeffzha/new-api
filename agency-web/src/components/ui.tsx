@@ -1,4 +1,4 @@
-import { cloneElement, isValidElement, useEffect, useId, useRef } from "react";
+import { cloneElement, isValidElement, useEffect, useId, useRef, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { Column } from "../lib/types";
@@ -43,6 +43,16 @@ export function Loading() {
     </p>
   );
 }
+
+export function DirectorySearch(props: { label: string; onSearch: (value: string) => void }) {
+  const { t } = useTranslation();
+  const [value, setValue] = useState("");
+  return <form role="search" className="toolbar directory-search" onSubmit={(event) => { event.preventDefault(); props.onSearch(value.trim()); }}>
+    <label className="search-field"><ActionIcon name="search" /><input type="search" maxLength={100} aria-label={props.label} placeholder={props.label} value={value} onChange={(event) => setValue(event.target.value)} /></label>
+    <button type="submit" className="button-icon"><ActionIcon name="search" />{t("Search")}</button>
+    <button type="button" className="secondary button-icon" onClick={() => { setValue(""); props.onSearch(""); }}><ActionIcon name="refresh" />{t("Reset")}</button>
+  </form>;
+}
 export function DataTable<T>(props: {
   rows: T[];
   columns: Column<T>[];
@@ -53,7 +63,7 @@ export function DataTable<T>(props: {
   const { t } = useTranslation();
   if (!props.rows.length) return <p className="empty">{props.empty || t("No records yet.")}</p>;
   return (
-    <div className="table-wrap">
+    <div className="table-wrap" tabIndex={0} role="region" aria-label={t("Records")}>
       <table>
         <thead>
           <tr>

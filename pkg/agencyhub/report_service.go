@@ -31,6 +31,35 @@ var errExportScopeChanged = errors.New("export permission scope changed")
 var errExportCredentialChanged = errors.New("export download credential changed")
 var exportAttemptNamePattern = regexp.MustCompile(`^agency-export-([1-9][0-9]*)-([1-9][0-9]*)-([A-Za-z0-9_-]{32})\.csv(?:\.tmp)?$`)
 
+// Directory search treats SQL wildcard characters as literal user input.
+func directorySearchPattern(search string) (string, error) {
+	search = strings.TrimSpace(search)
+	if len([]rune(search)) > 100 {
+		return "", errors.New("搜索关键词不能超过100个字符")
+	}
+	if search == "" {
+		return "", nil
+	}
+	return "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(strings.ToLower(search)) + "%", nil
+}
+
+func directorySearchID(search string) int64 {
+	id, err := strconv.ParseInt(strings.TrimSpace(search), 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
+func filterCustomerDirectory(db *gorm.DB, search string) (*gorm.DB, error) {
+	pattern, err := directorySearchPattern(search)
+	if err != nil || pattern == "" {
+		return db, err
+	}
+	users := db.Session(&gorm.Session{NewDB: true}).Model(&model.User{}).Select("id").Where("LOWER(username) LIKE ? ESCAPE '!' OR LOWER(display_name) LIKE ? ESCAPE '!' OR LOWER(email) LIKE ? ESCAPE '!' OR id = ?", pattern, pattern, pattern, directorySearchID(search))
+	return db.Where("user_id IN (?)", users), nil
+}
+
 // ProcessExportJobs claims and materializes queued export jobs. It is safe to
 // call from more than one worker: the status CAS ensures one claimant per job.
 // The generated file is private to the configured export directory and the
@@ -676,6 +705,11 @@ func (a *App) listCustomers(c *gin.Context) {
 		}
 	}
 	baseQuery := a.db.Where("agency_id = ?", agency.ID)
+	baseQuery, err = filterCustomerDirectory(baseQuery, c.Query("search"))
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "invalid_search", err.Error(), nil)
+		return
+	}
 	var total int64
 	if err := baseQuery.Model(&model.AgencyActiveUserBinding{}).Count(&total).Error; err != nil {
 		respondError(c, http.StatusInternalServerError, "database_error", err.Error(), nil)
@@ -797,6 +831,11 @@ func (a *App) listRootCustomers(c *gin.Context) {
 		}
 	}
 	query := a.db.Model(&model.AgencyActiveUserBinding{})
+	query, err = filterCustomerDirectory(query, c.Query("search"))
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "invalid_search", err.Error(), nil)
+		return
+	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
 		respondError(c, http.StatusInternalServerError, "database_error", "读取客户失败", nil)

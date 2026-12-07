@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ActionIcon, PageHeading } from "../../components/Heading";
 import { PageHeader } from "../../components/PageHeader";
-import { DataTable, ErrorNotice, Loading, Money, Pagination, Time } from "../../components/ui";
+import { DataTable, DirectorySearch, ErrorNotice, Loading, Money, Pagination, Time } from "../../components/ui";
 import { useQuery } from "../../lib/query";
 import { useMutation } from "../../lib/mutations";
 import type { Column, Identity, Page } from "../../lib/types";
@@ -258,13 +258,14 @@ export function CustomersPage({
   const { t } = useTranslation();
   const [cursor, setCursor] = useState("");
   const [selected, setSelected] = useState<Customer | null>(null);
+  const [search, setSearch] = useState("");
   const [management, setManagement] = useState<{ username?: string } | null>(null);
   const [salesCustomer, setSalesCustomer] = useState<Customer | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const global = identity.actor_type === "root" && !identity.agency_id;
   const query = useQuery<Page<Customer>>(
-    `${global ? "/root" : ""}/customers?page_size=30&cursor=${encodeURIComponent(cursor)}`,
+    `${global ? "/root" : ""}/customers?page_size=30&cursor=${encodeURIComponent(cursor)}&search=${encodeURIComponent(search)}`,
   );
   if (salesCustomer) {
     return <CustomerSalesEditor
@@ -287,6 +288,7 @@ export function CustomersPage({
           {t("Refresh")}
         </button></>} />
       <ErrorNotice error={query.error || error} />
+      {!selected && <DirectorySearch label={t("Search customer account, name, email or ID")} onSearch={(value) => { setSearch(value); setCursor(""); }} />}
       {management && (
         <CustomerManagementDialog
           username={management.username}

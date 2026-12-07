@@ -243,7 +243,7 @@ async function verifyAgencyPricingHidesChannels(table: Locator) {
   await expect(table.getByText(channels[1].channel_name, { exact: true })).toHaveCount(0);
 }
 
-for (const width of [1440, 390]) {
+for (const width of [1440, 1280, 960, 390]) {
   test(`platform pricing aligns wrapped channels with costs and contains scrolling at width ${width}`, async ({
     page,
   }) => {
@@ -292,6 +292,46 @@ for (const width of [1440, 390]) {
     });
   });
 }
+
+for (const viewport of [{ width: 1280, height: 720 }, { width: 960, height: 540 }, { width: 390, height: 700 }]) {
+  test(`pricing editors retain usable table height at ${viewport.width}x${viewport.height}`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await openWorkspace(page, false);
+    await page.getByRole('button', { name: 'Agencies', exact: true }).click();
+    await page.getByRole('button', { name: 'Manage child pricing', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    const input = dialog.getByLabel('Child cost coefficient: unlisted-model', { exact: true });
+    await input.fill('0.7800');
+    await expect(input).toHaveValue('0.7800');
+    const matrix = dialog.locator('.child-pricing-matrix-wrap');
+    expect((await matrix.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(220);
+    await page.screenshot({ path: test.info().outputPath(`child-editor-${viewport.width}.png`), fullPage: true });
+    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+    await page.getByRole('button', { name: 'Customers', exact: true }).click();
+    await page.getByRole('button', { name: 'Customer pricing', exact: true }).click();
+    await page.getByLabel('Select model: unlisted-model', { exact: true }).check();
+    await page.getByRole('button', { name: 'Increase/decrease sales prices', exact: true }).click();
+    const preview = page.getByRole('dialog').locator('.coefficient-adjust-preview');
+    expect((await preview.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(200);
+    await page.screenshot({ path: test.info().outputPath(`bulk-editor-${viewport.width}.png`), fullPage: true });
+    await page.getByRole('dialog').getByRole('button', { name: 'Apply to selected models', exact: true }).click();
+    await page.screenshot({ path: test.info().outputPath(`scaled-${viewport.width}.png`), fullPage: true });
+  });
+}
+
+test('directory search submits server filters and clears them on reset', async ({ page }) => {
+  await openWorkspace(page, true);
+  for (const section of ['Agencies', 'Customers']) {
+    await page.getByRole('button', { name: section, exact: true }).click();
+    const search = page.getByRole('searchbox');
+    await search.fill('matching-account');
+    const request = page.waitForRequest((request) => new URL(request.url()).searchParams.get('search') === 'matching-account');
+    await search.press('Enter');
+    expect(new URL((await request).url()).searchParams.get('cursor')).toBe('');
+    await page.getByRole('button', { name: 'Reset', exact: true }).click();
+    await expect(search).toHaveValue('');
+  }
+});
 
 test("reconciliation keeps checks and history visible while hiding service status blocks", async ({
   page,

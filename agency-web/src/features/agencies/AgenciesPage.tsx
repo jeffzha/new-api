@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { ActionIcon } from "../../components/Heading";
 import { PageHeader } from "../../components/PageHeader";
 import { useQuery } from "../../lib/client";
-import { ErrorNotice, Loading, Pager, Table } from "../../components/ui";
+import { DirectorySearch, ErrorNotice, Loading, Pager, Table } from "../../components/ui";
 import { AgencyForm } from "./AgencyForm";
 import { AgencyEditor } from "./AgencyEditor";
 import { PasswordDelivery } from "./PasswordDelivery";
@@ -15,6 +15,7 @@ export function AgenciesPage(props: {
 }) {
   const { t } = useTranslation();
   const [cursor, setCursor] = useState("");
+  const [search, setSearch] = useState("");
   const [create, setCreate] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [delivery, setDelivery] = useState<Delivery | null>(null);
@@ -22,7 +23,7 @@ export function AgenciesPage(props: {
   const [copied, setCopied] = useState("");
   const [entering, setEntering] = useState(false);
   const query = useQuery<AgencyList>(
-    "/root/agencies?limit=50&cursor=" + encodeURIComponent(cursor),
+    "/root/agencies?limit=50&cursor=" + encodeURIComponent(cursor) + "&search=" + encodeURIComponent(search),
   );
   async function copyInvite(url: string, id: string) {
     setError(null);
@@ -66,6 +67,7 @@ export function AgenciesPage(props: {
         </button></>}
       />
       <ErrorNotice error={query.error ?? error} />
+      <DirectorySearch label={t("Search agency name, account, invitation code or ID")} onSearch={(value) => { setSearch(value); setCursor(""); }} />
       {create && !delivery && (
         <AgencyForm
           onCancel={() => setCreate(false)}

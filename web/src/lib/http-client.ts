@@ -95,8 +95,14 @@ api.interceptors.response.use(
     const config = error?.config as ApiRequestConfig | undefined
     const skipErrorHandler = config?.skipErrorHandler
     const status = error?.response?.status
+    const requestPath = config?.url?.split('?')[0]
+    const isPasswordLogin =
+      requestPath === '/api/user/login' ||
+      requestPath === '/agency/api/v1/auth/login'
 
-    if (status === 401) {
+    // A rejected sign-in is not an expired authenticated session. Never refresh
+    // or replay passwords, and let the form display the server's rejection.
+    if (status === 401 && !isPasswordLogin) {
       if (config && !config.skipAuthRefresh && !config.authRetry) {
         config.authRetry = true
         const outcome = await refreshAuthentication()

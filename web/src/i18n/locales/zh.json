@@ -7537,6 +7537,11 @@
     "Alipay transaction number": "支付宝交易号",
     "Also the payment platform merchant order": "同时也是支付平台商户订单号",
     "Payment platform merchant order": "支付平台商户订单号",
-    "Payment platform merchant number": "支付平台商户号"
+    "Payment platform merchant number": "支付平台商户号",
+    "Invalid username or password": "账号或密码错误",
+    "Pending invoice amount": "待审核开票金额",
+    "The amount already covered by issued invoices. It is no longer reserved.": "已经开出发票的金额，不再计入待审核占用。",
+    "Consumed recharge funds not yet invoiced, including pending applications. Unspent funds are excluded.": "已消费但还没开出发票的充值金额，包含正在审核的申请，不包含尚未消费的余额。",
+    "An application temporarily reserves invoice eligibility, not wallet funds. For example, with 30 yuan uninvoiced and 5 yuan pending, 25 yuan remains available to apply. Issuing, rejecting or cancelling clears that reservation. Zero means none is currently reserved.": "提交申请后，这部分可开票金额会暂时锁定，不会再次扣钱包。例如未开票30元、申请5元，待审核就是5元，还能申请25元。开票完成、驳回或取消后解除占用；0表示当前没有待审核占用。"
   }
 }

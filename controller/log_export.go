@@ -118,10 +118,9 @@ func logExportTableRows(document logExportDocument) [][]string {
 
 func writeLogExport(c *gin.Context, params model.LogExportParams) {
 	if c.Query("type") == "100" {
-		if params.IsAdmin && c.GetInt("role") < common.RoleRootUser {
-			params.IsAdmin = false
-			params.UserID = c.GetInt("id")
-			params.Username = ""
+		if c.GetInt("role") < common.RoleRootUser {
+			c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "综合汇总仅限超级管理员下载"})
+			return
 		}
 		format := strings.ToLower(c.DefaultQuery("format", "xlsx"))
 		if format != "csv" && format != "xlsx" {

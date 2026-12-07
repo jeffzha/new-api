@@ -1057,9 +1057,9 @@ h3 {
   flex-direction: column;
   height: min(880px, calc(100dvh - 32px));
   max-height: calc(100dvh - 32px);
-  overflow: hidden;
+  overflow: auto;
 }
-.child-pricing-dialog > .child-pricing-matrix-wrap { flex: 1 1 auto; min-height: 60px; max-height: none; overflow: auto; }
+.child-pricing-dialog > .child-pricing-matrix-wrap { flex: 1 0 240px; min-height: 240px; max-height: none; overflow: auto; }
 .child-pricing-dialog > .muted { flex: 0 0 auto; }
 .child-pricing-dialog > .pricing-search,
 .child-pricing-dialog > .vendor-tabs,
@@ -1171,11 +1171,11 @@ h3 {
   flex-direction: column;
   height: min(780px, calc(100dvh - 32px));
   max-height: calc(100dvh - 32px);
-  overflow: hidden;
+  overflow: auto;
 }
 .dialog.coefficient-adjust-dialog:not([open]),
 .dialog.child-pricing-dialog:not([open]) { display: none; }
-.dialog.coefficient-adjust-dialog > .coefficient-adjust-preview { flex: 1 1 auto; min-height: 48px; }
+.dialog.coefficient-adjust-dialog > .coefficient-adjust-preview { flex: 1 0 220px; min-height: 220px; }
 .dialog.coefficient-adjust-dialog > .coefficient-adjust-controls { max-height: 32dvh; overflow: auto; }
 .dialog.coefficient-adjust-dialog > .muted,
 .dialog.coefficient-adjust-dialog > .coefficient-adjust-summary,
@@ -1199,7 +1199,7 @@ h3 {
   .dialog.coefficient-adjust-dialog > .coefficient-adjust-summary,
   .dialog.coefficient-adjust-dialog > .error { max-height: 7dvh; }
   .dialog.coefficient-adjust-dialog > .coefficient-adjust-controls { max-height: 19dvh; }
-  .dialog.coefficient-adjust-dialog > .coefficient-adjust-preview { min-height: 20px; }
+  .dialog.coefficient-adjust-dialog > .coefficient-adjust-preview { min-height: 220px; }
   .coefficient-adjust-dialog > .dialog-actions { padding-top: 6px; }
 }
 .coefficient-adjust-preview table { min-width: 760px; }
@@ -1318,7 +1318,12 @@ legend {
   margin: 10px 0;
   max-width: 100%;
   overflow-x: auto;
+  flex-shrink: 0;
 }
+.directory-search { margin: 0 0 14px; }
+.directory-search .search-field { margin: 0; max-width: 560px; }
+.directory-search .search-field input { max-width: none; }
+.table-wrap:focus-visible { outline: 2px solid #185adb; outline-offset: 2px; }
 .table-wrap .toolbar {
   margin: 0;
 }

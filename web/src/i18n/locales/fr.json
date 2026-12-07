@@ -7185,6 +7185,11 @@
     "Alipay transaction number": "Numéro de transaction Alipay",
     "Also the payment platform merchant order": "Également la commande marchand du prestataire de paiement",
     "Payment platform merchant order": "Commande marchand du prestataire de paiement",
-    "Payment platform merchant number": "Identifiant marchand du prestataire de paiement"
+    "Payment platform merchant number": "Identifiant marchand du prestataire de paiement",
+    "Invalid username or password": "Identifiant ou mot de passe incorrect",
+    "Pending invoice amount": "Montant de facture en attente",
+    "The amount already covered by issued invoices. It is no longer reserved.": "Montant déjà facturé. Il n’est plus réservé.",
+    "Consumed recharge funds not yet invoiced, including pending applications. Unspent funds are excluded.": "Fonds rechargés consommés mais pas encore facturés, demandes en attente incluses. Les fonds non dépensés sont exclus.",
+    "An application temporarily reserves invoice eligibility, not wallet funds. For example, with 30 yuan uninvoiced and 5 yuan pending, 25 yuan remains available to apply. Issuing, rejecting or cancelling clears that reservation. Zero means none is currently reserved.": "La demande réserve le droit à facturation, sans débiter le portefeuille. Par exemple, sur 30 yuans non facturés et 5 en attente, 25 restent disponibles. Émission, refus ou annulation libèrent la réserve. Zéro signifie aucune réserve en cours."
   }
 }

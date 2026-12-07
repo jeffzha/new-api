@@ -590,6 +590,19 @@ func (a *App) listAgencies(c *gin.Context) {
 		}
 	}
 	query := a.db.Model(&model.Agency{})
+	// Archived test directories retain financial history but leave the default list.
+	if c.Query("include_archived") != "true" {
+		query = query.Where("NOT (status = ? AND COALESCE(disabled_reason, '') = ?)", AgencyStatusDisabled, "archived_test_data")
+	}
+	pattern, err := directorySearchPattern(c.Query("search"))
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "invalid_search", err.Error(), nil)
+		return
+	}
+	if pattern != "" {
+		operators := a.db.Model(&model.AgencyOperatorAccount{}).Select("agency_id").Where("LOWER(username) LIKE ? ESCAPE '!'", pattern)
+		query = query.Where("LOWER(display_name) LIKE ? ESCAPE '!' OR LOWER(invite_code) LIKE ? ESCAPE '!' OR id IN (?) OR id = ?", pattern, pattern, operators, directorySearchID(c.Query("search")))
+	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
 		respondError(c, http.StatusInternalServerError, "database_error", err.Error(), nil)

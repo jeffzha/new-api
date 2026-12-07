@@ -42,6 +42,34 @@ import { useAuthStore, type AuthBundle } from '@/stores/auth-store'
 
 const originalAdapter = api.defaults.adapter
 
+it.each(['/api/user/login', '/agency/api/v1/auth/login'])(
+  'reports bad credentials without refreshing or replaying %s',
+  async (path) => {
+    const send = vi.spyOn(XMLHttpRequest.prototype, 'send')
+    const adapter = vi.fn<AxiosAdapter>(async (config) => {
+      throw new AxiosError('HTTP 401', 'ERR_BAD_REQUEST', config, undefined, {
+        data: {
+          error: { code: 'invalid_credentials', message: '账号或密码错误' },
+        },
+        status: 401,
+        statusText: 'Unauthorized',
+        headers: {},
+        config,
+      })
+    })
+    api.defaults.adapter = adapter
+    const notify = vi.spyOn(toast, 'error').mockReturnValue('error')
+    await api
+      .post(path, { username: 'fixture', password: 'not-a-real-password' })
+      .catch(handleServerError)
+    expect(adapter).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+    expect(notify.mock.calls.map(([message]) => message)).toEqual([
+      'Invalid username or password',
+    ])
+  }
+)
+
 afterEach(() => {
   api.defaults.adapter = originalAdapter
   vi.restoreAllMocks()

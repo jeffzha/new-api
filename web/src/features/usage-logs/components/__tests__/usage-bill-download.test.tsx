@@ -93,7 +93,6 @@ afterEach(() => {
 })
 
 it.each([
-  { label: 'Comprehensive summary', type: 100, relayFilters: false },
   { label: 'Consume', type: 2, relayFilters: true },
   { label: 'Top-up', type: 1, relayFilters: false },
   { label: 'Quota Adjustment', type: 8, relayFilters: false },
@@ -139,6 +138,32 @@ it.each([
     expect(url.includes('model_name=deepseek-chat')).toBe(testCase.relayFilters)
     expect(url).not.toContain('username=')
     expect(url).not.toContain('channel=')
+  }
+)
+
+it.each([ROLE.USER, ROLE.ADMIN, ROLE.SUPER_ADMIN])(
+  'restricts comprehensive summary to the super administrator (role %i)',
+  async (role) => {
+    useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role })
+    renderDownload('/usage-logs/common')
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Download bill' })
+    )
+    await userEvent.click(screen.getByRole('combobox', { name: 'Type' }))
+    const option = screen.queryByRole('option', {
+      name: 'Comprehensive summary',
+    })
+    if (role === ROLE.SUPER_ADMIN) {
+      expect(option).toBeVisible()
+      await userEvent.click(
+        screen.getByRole('option', { name: 'Comprehensive summary' })
+      )
+      expect(screen.getByRole('combobox', { name: 'Type' })).toHaveTextContent(
+        'Comprehensive summary'
+      )
+    } else {
+      expect(option).not.toBeInTheDocument()
+    }
   }
 )
 

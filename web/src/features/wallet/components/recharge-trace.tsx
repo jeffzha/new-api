@@ -1,11 +1,16 @@
 import { useQuery } from '@tanstack/react-query'
-import { CreditCard, Link2, Network, WalletCards } from 'lucide-react'
+import { CreditCard, Info, Link2, Network, WalletCards } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { api } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -32,6 +37,7 @@ export interface TopupTrace {
   uninvoiced_cents: number | null
   available_cents: number | null
   allocation_basis: string
+  allocation_issue?: string
 }
 
 export function RechargeTrace(props: { trace: TopupTrace }) {
@@ -112,9 +118,30 @@ export function RechargeTrace(props: { trace: TopupTrace }) {
     [t('Unconsumed balance'), trace.remaining_cents, 'text-primary'],
   ] as const
   const invoices = [
-    [t('Invoiced amount'), trace.issued_cents, 'text-success'],
-    [t('Consumed but uninvoiced'), trace.uninvoiced_cents, 'text-foreground'],
-    [t('Reserved for invoices'), trace.reserved_cents, 'text-warning'],
+    [
+      t('Invoiced amount'),
+      trace.issued_cents,
+      'text-success',
+      t(
+        'The amount already covered by issued invoices. It is no longer reserved.'
+      ),
+    ],
+    [
+      t('Consumed but uninvoiced'),
+      trace.uninvoiced_cents,
+      'text-foreground',
+      t(
+        'Consumed recharge funds not yet invoiced, including pending applications. Unspent funds are excluded.'
+      ),
+    ],
+    [
+      t('Pending invoice amount'),
+      trace.reserved_cents,
+      'text-warning',
+      t(
+        'An application temporarily reserves invoice eligibility, not wallet funds. For example, with 30 yuan uninvoiced and 5 yuan pending, 25 yuan remains available to apply. Issuing, rejecting or cancelling clears that reservation. Zero means none is currently reserved.'
+      ),
+    ],
   ] as const
   const consumedProgress =
     trace.paid_cents != null &&
@@ -236,10 +263,30 @@ export function RechargeTrace(props: { trace: TopupTrace }) {
       <div className='space-y-3 border-t pt-4'>
         <h4 className='text-sm font-medium'>{t('Invoice allocation')}</h4>
         <dl className='grid grid-cols-1 gap-4 min-[360px]:grid-cols-3'>
-          {invoices.map(([label, cents, tone]) => (
+          {invoices.map(([label, cents, tone, explanation]) => (
             <div key={label} className='min-w-0'>
               <dt className='text-muted-foreground text-xs leading-5'>
-                {label}
+                <span className='inline-flex items-center gap-1'>
+                  {label}
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          type='button'
+                          variant='ghost'
+                          size='icon'
+                          className='size-6 shrink-0'
+                          aria-label={label}
+                        />
+                      }
+                    >
+                      <Info className='size-3.5' />
+                    </TooltipTrigger>
+                    <TooltipContent className='max-w-80 text-xs leading-5'>
+                      {explanation}
+                    </TooltipContent>
+                  </Tooltip>
+                </span>
               </dt>
               <dd
                 className={`mt-1 text-sm font-medium break-all tabular-nums ${tone}`}

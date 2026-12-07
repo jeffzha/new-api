@@ -7185,6 +7185,11 @@
     "Alipay transaction number": "Mã giao dịch Alipay",
     "Also the payment platform merchant order": "Cũng là mã đơn hàng của bên bán trên nền tảng thanh toán",
     "Payment platform merchant order": "Mã đơn hàng của bên bán trên nền tảng thanh toán",
-    "Payment platform merchant number": "Mã bên bán trên nền tảng thanh toán"
+    "Payment platform merchant number": "Mã bên bán trên nền tảng thanh toán",
+    "Invalid username or password": "Tài khoản hoặc mật khẩu không đúng",
+    "Pending invoice amount": "Số tiền hóa đơn chờ duyệt",
+    "The amount already covered by issued invoices. It is no longer reserved.": "Số tiền đã xuất hóa đơn, không còn nằm trong khoản chờ duyệt.",
+    "Consumed recharge funds not yet invoiced, including pending applications. Unspent funds are excluded.": "Tiền nạp đã dùng nhưng chưa xuất hóa đơn, gồm cả đơn đang duyệt. Không gồm số dư chưa dùng.",
+    "An application temporarily reserves invoice eligibility, not wallet funds. For example, with 30 yuan uninvoiced and 5 yuan pending, 25 yuan remains available to apply. Issuing, rejecting or cancelling clears that reservation. Zero means none is currently reserved.": "Đơn tạm giữ hạn mức xuất hóa đơn, không trừ thêm ví. Ví dụ có 30 tệ chưa xuất và 5 tệ chờ duyệt thì còn 25 tệ được đăng ký. Xuất, từ chối hoặc hủy đơn sẽ giải phóng khoản giữ. Số 0 nghĩa là hiện không có khoản giữ."
   }
 }

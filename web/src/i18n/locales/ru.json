@@ -7185,6 +7185,11 @@
     "Alipay transaction number": "Номер транзакции Alipay",
     "Also the payment platform merchant order": "Также номер заказа продавца в платёжной системе",
     "Payment platform merchant order": "Номер заказа продавца в платёжной системе",
-    "Payment platform merchant number": "Номер продавца в платёжной системе"
+    "Payment platform merchant number": "Номер продавца в платёжной системе",
+    "Invalid username or password": "Неверный логин или пароль",
+    "Pending invoice amount": "Сумма заявок на проверке",
+    "The amount already covered by issued invoices. It is no longer reserved.": "Сумма уже выставленных счетов. Она больше не зарезервирована.",
+    "Consumed recharge funds not yet invoiced, including pending applications. Unspent funds are excluded.": "Потраченные средства пополнений, по которым счет еще не выставлен, включая заявки на проверке. Неизрасходованный остаток исключен.",
+    "An application temporarily reserves invoice eligibility, not wallet funds. For example, with 30 yuan uninvoiced and 5 yuan pending, 25 yuan remains available to apply. Issuing, rejecting or cancelling clears that reservation. Zero means none is currently reserved.": "Заявка временно резервирует право на счет, а не деньги кошелька. Например, из 30 юаней без счета при заявке на 5 доступны еще 25. Выставление, отказ или отмена снимают резерв. Ноль означает отсутствие текущего резерва."
   }
 }

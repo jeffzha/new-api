@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -13,6 +14,66 @@ import (
 	"github.com/QuantumNous/new-api/pkg/opsstorage"
 	"gorm.io/gorm"
 )
+
+// Internal task settlement retains an explicit zero as financial evidence.
+// OPS error events must omit amount. Derive a deterministic wire batch without
+// rewriting that evidence or the persisted retry batch, including legacy rows.
+func (p *Pusher) taskDeliveryBody(state *State) ([]byte, error) {
+	body := []byte(state.BatchBody)
+	if p.Config.Scope == "" || !strings.HasPrefix(state.BatchId, "custody-task-") {
+		return body, nil
+	}
+	var delivery batch
+	if common.Unmarshal(body, &delivery) != nil || delivery.BatchId != state.BatchId {
+		return nil, errors.New("invalid OPS terminal delivery batch")
+	}
+	changed := false
+	for _, event := range delivery.Events {
+		extra, _ := event["extra"].(map[string]any)
+		if extra["recordKind"] != "error" {
+			continue
+		}
+		amount, present := event["amount"]
+		if !present {
+			continue
+		}
+		if amount != "0" || event["currency"] != "USD" || event["status"] != "error" || extra["direction"] != "debit" || extra["billing_scope"] != p.Config.Scope || extra["project_task_terminal"] != true {
+			return nil, errors.New("invalid OPS failed task amount evidence")
+		}
+		row, _ := extra["project_task_row"].(string)
+		id, err := strconv.ParseInt(row, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, errors.New("OPS failed task row missing")
+		}
+		var task model.Task
+		if err := p.DB.First(&task, id).Error; err != nil {
+			return nil, err
+		}
+		intent, execution := task.PrivateData.OPSTerminal, task.PrivateData.Execution
+		original, _ := extra["project_original_request"].(string)
+		if task.Status != model.TaskStatusFailure || task.Quota != 0 || task.PrivateData.BillingSource != "ops" || task.PrivateData.BillingScope != p.Config.Scope || intent == nil || intent.Quota != 0 || execution == nil || original == "" || execution.RequestID != original || event["requestId"] != opsauthority.TaskRequestID(original) || event["userId"] != strconv.Itoa(task.UserId) || !matchesFrozenUsage(intent.Event, event, p.Config.Scope, true) || !matchesFrozenUsage(task.PrivateData.OpsUsage, event, p.Config.Scope, true) {
+			return nil, errors.New("OPS failed task terminal evidence mismatch")
+		}
+		hold, err := model.GetOPSWalletHold(p.DB, original, task.UserId)
+		if err != nil {
+			return nil, err
+		}
+		if hold.TaskID != task.ID || hold.Model != event["model"] || hold.ChargeRequestID != event["requestId"] || hold.ActualQuota != 0 || hold.HeldQuota != 0 || hold.State != "reconciled" {
+			return nil, errors.New("OPS failed task reservation evidence mismatch")
+		}
+		delete(event, "amount")
+		changed = true
+	}
+	if !changed {
+		return body, nil
+	}
+	raw, err := common.Marshal(delivery.Events)
+	if err != nil {
+		return nil, err
+	}
+	delivery.BatchId = fmt.Sprintf("custody-task-%x", sha256.Sum256(raw))
+	return common.Marshal(delivery)
+}
 
 func (p *Pusher) buildRelayBatch(state *State) (bool, error) {
 	var rows []model.OPSWalletUsage

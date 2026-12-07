@@ -145,6 +145,8 @@ func freezeOPSAuthorityTaskTerminal(task *model.Task, target int, result *relayc
 	if err != nil {
 		return
 	}
+	// Local finalization verifies this exact amount; task delivery omits the
+	// internal zero from error events as required by the OPS wire contract.
 	record["amount"] = amount
 	extra := record["extra"].(map[string]any)
 	extra["recordKind"], extra["direction"] = recordKind, "debit"

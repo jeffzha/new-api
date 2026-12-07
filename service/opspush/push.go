@@ -559,7 +559,11 @@ type okBody struct {
 }
 
 func (p *Pusher) send(state *State) time.Duration {
-	body := []byte(state.BatchBody)
+	body, err := p.taskDeliveryBody(state)
+	if err != nil {
+		p.fail(state, err.Error())
+		return stalledWait
+	}
 	request, err := http.NewRequest(http.MethodPost, p.Config.URL+pushPath, bytes.NewReader(body))
 	if err != nil {
 		p.fail(state, err.Error())

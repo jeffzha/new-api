@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -411,6 +412,105 @@ func TestCustodyBatchesRetainUnsentEvents(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFailedTaskDeliveryOmitsInternalZeroAndRecoversPersistedBatch(t *testing.T) {
+	stub := &opsStub{responses: []func(http.ResponseWriter){
+		reply(503, `{"error":{"code":"storage_unavailable"}}`),
+		reply(200, `{"data":{"accepted":0,"duplicates":1,"rejected":[]}}`),
+	}}
+	p, db := pusherFixture(t, stub)
+	p.Config.Scope, p.Config.StateID = "overseas-usd", 2
+	p.Config.Spec, p.Config.Currency, p.Config.UsageOnly = SpecV11, "USD", true
+	t.Setenv("OPS_WALLET_AUTHORITY", "ops")
+	t.Setenv("OPS_PROJECT_SCOPE", p.Config.Scope)
+	require.NoError(t, db.AutoMigrate(&model.Task{}, &model.TaskBillingReconciliation{}, &model.User{}, &model.Token{}, &model.OPSWalletAdmission{}, &model.OPSWalletHold{}, &model.OPSWalletUsage{}))
+	require.NoError(t, p.Migrate())
+	user := model.User{Username: "failed-task-delivery", Quota: 12345}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "test-only-failed-task-delivery", RemainQuota: 1000, Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&token).Error)
+	original := "failed-task-delivery"
+	request := opsauthority.TaskRequestID(original)
+	_, err := model.ReserveOPSWallet(db, model.OPSWalletHoldIdentity{RequestID: original, ChargeRequestID: request, UserID: user.Id, TokenID: token.Id, Model: "video-test"}, 40, model.OPSWalletPosition{UserID: user.Id, EntryID: 1, Quota: 100})
+	require.NoError(t, err)
+	require.NoError(t, model.BeginOPSTaskDispatch(db, original, user.Id, "public-failure", strings.Repeat("a", 64), 8, "video"))
+	require.NoError(t, model.ResolveOPSTaskDispatch(db, original, user.Id, "upstream-failure", false))
+	event := map[string]any{"requestId": request, "userId": fmt.Sprint(user.Id), "model": "video-test", "status": "error", "currency": "USD", "amount": "0", "extra": map[string]any{"billing_scope": p.Config.Scope, "project_task_terminal": true, "project_original_request": original, "recordKind": "error", "direction": "debit"}}
+	frozen, err := common.Marshal(event)
+	require.NoError(t, err)
+	task := model.Task{TaskID: "public-failure", ChannelId: 8, Platform: "video", UserId: user.Id, Quota: 40, Status: model.TaskStatusFailure, OpsUsagePending: true, PrivateData: model.TaskPrivateData{UpstreamTaskID: "upstream-failure", BillingSource: "ops", BillingScope: p.Config.Scope, TokenId: token.Id, Execution: &model.TaskExecutionSnapshot{RequestID: original}, OPSTerminal: &model.OPSTaskTerminal{Quota: 0, Event: frozen}}}
+	require.NoError(t, db.Create(&task).Error)
+	require.NoError(t, model.FinalizeOPSTask(db, &task, original, 0, frozen))
+	require.NoError(t, db.First(&task, task.ID).Error)
+	var pending State
+	require.NoError(t, db.Model(&State{}).Where("id = ?", 2).Update("owner", p.Owner).Error)
+	require.NoError(t, db.First(&pending, 2).Error)
+	built, err := p.buildTaskBatch(&pending)
+	require.NoError(t, err)
+	require.True(t, built)
+	legacyBody, legacyID := pending.BatchBody, pending.BatchId
+	assert.Contains(t, string(legacyBody), `"amount":"0"`)
+	successBody, err := common.Marshal(batch{SchemaVersion: "1.1", BatchId: legacyID, Events: []map[string]any{{"status": "success", "currency": "USD", "amount": "0.625432", "extra": map[string]any{"recordKind": "usage"}}}})
+	require.NoError(t, err)
+	successState := pending
+	successState.BatchBody = opsstorage.LargeText(successBody)
+	unchanged, err := p.taskDeliveryBody(&successState)
+	require.NoError(t, err)
+	assert.Equal(t, successBody, unchanged, "successful USD charges retain their exact wire bytes")
+	// Only a proven zero-cost failed terminal can lose this wire field.
+	for _, mutation := range []struct {
+		key   string
+		value any
+	}{
+		{"amount", "0.1"}, {"amount", float64(0)}, {"currency", "CNY"}, {"status", "success"}, {"userId", "999"},
+	} {
+		var altered batch
+		require.NoError(t, common.UnmarshalJsonStr(string(legacyBody), &altered))
+		altered.Events[0][mutation.key] = mutation.value
+		raw, err := common.Marshal(altered)
+		require.NoError(t, err)
+		candidate := pending
+		candidate.BatchBody = opsstorage.LargeText(raw)
+		_, err = p.taskDeliveryBody(&candidate)
+		require.Error(t, err, mutation.key)
+	}
+	require.NoError(t, db.Model(&model.Task{}).Where("id = ?", task.ID).Update("quota", 1).Error)
+	_, err = p.taskDeliveryBody(&pending)
+	require.Error(t, err, "a failed task with a nonzero charge must not be normalized")
+	require.NoError(t, db.Model(&model.Task{}).Where("id = ?", task.ID).Update("quota", 0).Error)
+	assert.Greater(t, p.Step(), time.Duration(0))
+	require.Len(t, stub.bodies, 1)
+	var delivered batch
+	require.NoError(t, common.UnmarshalJsonStr(stub.bodies[0], &delivered))
+	assert.NotEqual(t, legacyID, delivered.BatchId, "corrected bytes have their own deterministic batch identity")
+	assert.Equal(t, request, delivered.Events[0]["requestId"])
+	assert.NotContains(t, delivered.Events[0], "amount")
+	delete(event, "amount")
+	event["extra"].(map[string]any)["project_task_row"] = strconv.FormatInt(task.ID, 10)
+	assert.Equal(t, event, delivered.Events[0], "only the forbidden amount field changes")
+	require.NoError(t, db.First(&pending, 2).Error)
+	assert.Equal(t, legacyBody, pending.BatchBody, "original durable retry evidence is retained")
+	assert.Equal(t, legacyID, pending.BatchId)
+	assert.Equal(t, 1, pending.Attempts)
+	replacement := New(db, db, p.Config)
+	replacement.Now = func() time.Time { return p.Now().Add(2 * time.Minute) }
+	assert.Zero(t, replacement.Step())
+	require.Len(t, stub.bodies, 2)
+	assert.Equal(t, stub.bodies[0], stub.bodies[1], "restart and duplicate ACK replay the exact corrected bytes")
+	require.NoError(t, db.First(&task, task.ID).Error)
+	assert.False(t, task.OpsUsagePending)
+	assert.JSONEq(t, string(frozen), string(task.PrivateData.OpsUsage))
+	assert.JSONEq(t, string(frozen), string(task.PrivateData.OPSTerminal.Event))
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, 1000, token.RemainQuota)
+	require.NoError(t, db.First(&user, user.Id).Error)
+	assert.Equal(t, 12345, user.Quota)
+	require.NoError(t, db.First(&pending, 2).Error)
+	assert.Empty(t, pending.BatchBody)
+	assert.Equal(t, int64(1), pending.Delivered)
+	assert.Equal(t, idleWait, replacement.Step())
+	assert.Len(t, stub.bodies, 2, "acknowledged failure is not sent again")
 }
 
 func TestStepDropsRejectedEventsAndKeepsBatchId(t *testing.T) {

@@ -72,6 +72,7 @@ func run() error {
 		return err
 	}
 	review := input.Action == "events-stats-flush" || input.Action == "events-retention-restore" || input.Action == "events-retention-read" || input.Action == "events-retention-compact" || input.Action == "events-review" || input.Action == "events-review-ack" || input.Action == "withdrawal-create" || input.Action == "withdrawal-action" || input.Action == "identity" || input.Action == "reconciliation-read" || input.Action == "platform-read" || input.Action == "platform-apply"
+	review = review || input.Action == "events-storage-preview"
 	many := input.Action == "read-many" || input.Action == "directory-read" || input.Action == "customers-read" || input.Action == "payout-read" || input.Action == "distributor-provision" || input.Action == "credential-apply" || review
 	if (input.AgencyID <= 0 && !many) || (!review && input.Action != "read" && input.Action != "read-many" && input.Action != "apply" && input.Action != "directory-read" && input.Action != "directory-apply" && input.Action != "customers-read" && input.Action != "customer-transfer" && input.Action != "payout-read" && input.Action != "payout-apply" && input.Action != "customer-provision" && input.Action != "distributor-provision" && input.Action != "credential-apply") || len(input.Customers) > 1000 || len(input.Children) > 1000 {
 		return fmt.Errorf("invalid bounded bridge request")
@@ -119,6 +120,19 @@ func run() error {
 			var e error
 			result, e = agencyhub.ReadOpsReconciliation(tx, input.RootUserID, input.IssueID, input.BeforeID)
 			return e
+		}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	} else if input.Action == "events-storage-preview" {
+		err = model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			page, events, e := model.ReadAgencyOpsStorage(tx, input.RetentionBeforeMS, input.RetentionAfterID)
+			if e != nil {
+				return e
+			}
+			candidates := make([]map[string]any, 0, len(events))
+			for _, event := range events {
+				candidates = append(candidates, map[string]any{"id": event.ID, "hash": event.PayloadHash, "payload": string(event.Payload)})
+			}
+			result = map[string]any{"page": page, "candidates": candidates}
+			return nil
 		}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	} else if input.Action == "events-stats-flush" {
 		var count int

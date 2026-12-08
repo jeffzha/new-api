@@ -440,6 +440,49 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			original := []byte(`{"eventId":"retention-fixture","kind":"usage","objectId":1,"revision":1,"record":{"id":1,"origin_model_name":"provider/model-name-preserved-in-the-immutable-archive","input_tokens":12,"output_tokens":7}}`)
 			retained := model.AgencyOpsEvent{EventID: "retention-fixture", Payload: model.AgencyOpsPayload(original), PayloadHash: syncarchive.Digest(original), Status: "delivered", CreatedAtMS: cutoff - 2000, DeliveredMS: cutoff - 1000, ReviewedAtMS: reviewAt}
 			require.NoError(t, db.Create(&retained).Error)
+			// Preview counts UTF-8 bytes, not characters, and never rewrites a
+			// queue row or creates archive packs. Each page has an independent PK
+			// cursor; a later low-ID commit is found by a new pass from zero.
+			previewFixtures := make([]model.AgencyOpsEvent, 101)
+			for i := range previewFixtures {
+				body := []byte(`{"fixture":"` + strings.Repeat("预览", 40) + `"}`)
+				previewFixtures[i] = model.AgencyOpsEvent{ID: 9000000 + int64(i), EventID: fmt.Sprintf("storage-%d", i), Payload: model.AgencyOpsPayload(body), PayloadHash: syncarchive.Digest(body), Status: "delivered", CreatedAtMS: cutoff - 2000, DeliveredMS: cutoff - 1000, ReviewedAtMS: reviewAt}
+			}
+			previewFixtures[1].Status = "queued"
+			previewFixtures[2].CreatedAtMS = time.Now().UnixMilli()
+			previewFixtures[3].ReviewedAtMS = 0
+			previewFixtures[4].Payload = "{}"
+			previewFixtures[5].PayloadHash = strings.Repeat("0", 64)
+			previewFixtures[6].Payload = model.AgencyOpsPayload(`{"large":"` + strings.Repeat("a", 500*1024) + `"}`)
+			previewFixtures[7].Payload = model.AgencyOpsPayload(`{"_syncArchiveV1":"` + strings.Repeat("a", 64) + `:` + strings.Repeat("b", 64) + `"}`)
+			require.NoError(t, db.Create(&previewFixtures).Error)
+			storage, verifiedBodies, err := model.ReadAgencyOpsStorage(db, cutoff, previewFixtures[0].ID-1)
+			require.NoError(t, err)
+			require.Len(t, storage.Items, 100)
+			assert.True(t, storage.More)
+			assert.Equal(t, previewFixtures[99].ID, storage.Next)
+			assert.EqualValues(t, len(previewFixtures[0].Payload), storage.Items[0].BodyBytes)
+			for i, reason := range []string{"needs_ops_verification", "delivery_incomplete", "retention_window", "review_missing", "no_space_gain", "content_mismatch", "verification_budget", "already_archived"} {
+				assert.Equal(t, reason, storage.Items[i].Reason)
+			}
+			assert.Len(t, verifiedBodies, 93)
+			lastPage, _, err := model.ReadAgencyOpsStorage(db, cutoff, storage.Next)
+			require.NoError(t, err)
+			require.Len(t, lastPage.Items, 1)
+			assert.False(t, lastPage.More)
+			emptyPage, _, err := model.ReadAgencyOpsStorage(db, cutoff, lastPage.Next)
+			require.NoError(t, err)
+			assert.Empty(t, emptyPage.Items)
+			assert.Equal(t, lastPage.Next, emptyPage.Next)
+			_, _, err = model.ReadAgencyOpsStorage(db, time.Now().UnixMilli(), 0)
+			require.Error(t, err)
+			var unchanged []model.AgencyOpsEvent
+			require.NoError(t, db.Where("id >= ? AND id <= ?", previewFixtures[0].ID, previewFixtures[100].ID).Order("id").Find(&unchanged).Error)
+			assert.Equal(t, previewFixtures, unchanged)
+			archiveFiles, err := os.ReadDir(archiveRoot)
+			require.NoError(t, err)
+			assert.Empty(t, archiveFiles)
+			require.NoError(t, db.Where("id >= ? AND id <= ?", previewFixtures[0].ID, previewFixtures[100].ID).Delete(&model.AgencyOpsEvent{}).Error)
 			proof := []model.AgencyOpsReview{{ID: retained.ID, Hash: retained.PayloadHash}}
 			require.Error(t, model.CompactAgencyOpsEvents(db, time.Now().UnixMilli(), proof))
 			require.Error(t, model.CompactAgencyOpsEvents(db, cutoff, []model.AgencyOpsReview{{ID: retained.ID, Hash: strings.Repeat("0", 64)}}))

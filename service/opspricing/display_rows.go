@@ -35,7 +35,7 @@ func displayRows(components map[string]any) ([]DisplayRow, error) {
 		}
 		defaults[key] = price.String()
 	}
-	if len(defaults) == 0 || (defaults["per_request"] != "" && len(defaults) > 1) {
+	if defaults["per_request"] != "" && len(defaults) > 1 {
 		return nil, errors.New("invalid default list price")
 	}
 	rows := make([]DisplayRow, 0)
@@ -111,8 +111,11 @@ func displayRows(components map[string]any) ([]DisplayRow, error) {
 			rows = append(rows, DisplayRow{When: conditions, Prices: prices})
 		}
 	}
+	if len(defaults) == 0 && len(rows) == 0 {
+		return nil, errors.New("empty list price")
+	}
 	// OPS picks the most specific matching row, then the smallest inputMax;
-	// ties retain the response order. The final row is the default fallback.
+	// ties retain the response order.
 	slices.SortStableFunc(rows, func(a, b DisplayRow) int {
 		if len(a.When) != len(b.When) {
 			return len(b.When) - len(a.When)
@@ -127,5 +130,10 @@ func displayRows(components map[string]any) ([]DisplayRow, error) {
 		}
 		return 0
 	})
-	return append(rows, DisplayRow{When: map[string]any{}, Prices: defaults}), nil
+	// Matrix-only prices have no default fallback. Display only the supplied
+	// tiers rather than inventing a price for unmatched conditions.
+	if len(defaults) > 0 {
+		rows = append(rows, DisplayRow{When: map[string]any{}, Prices: defaults})
+	}
+	return rows, nil
 }

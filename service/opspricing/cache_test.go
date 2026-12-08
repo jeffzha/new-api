@@ -15,7 +15,9 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/service/opsclient"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/shopspring/decimal"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -209,8 +211,88 @@ func TestOfficialDisplayRowsPreserveConditionsAndUnits(t *testing.T) {
 	require.Empty(t, rows[2].When)
 }
 
+func TestMatrixOnlyOfficialPricesReachDisplayAndMarketplace(t *testing.T) {
+	const response = `{"data":{"version":"matrix-only","station":{"quotaPerUnit":500000,"usdExchangeRate":"7.3"},"items":[
+		{"model":"happywan","callType":"video","officialCny":{"matrix":[
+			{"when":{"resolution":"480P"},"per_reference_video_second":"0.3","per_second":"0.3"},
+			{"when":{"resolution":"720P"},"per_reference_video_second":"0.6","per_second":"0.6"},
+			{"when":{"resolution":"1080P"},"per_reference_video_second":"1.2","per_second":"1.2"}]}},
+		{"model":"happywan-prime","callType":"video","officialCny":{"matrix":[
+			{"when":{"resolution":"480P"},"per_reference_video_second":"0.27","per_second":"0.45"},
+			{"when":{"resolution":"720P"},"per_reference_video_second":"0.54","per_second":"0.9"},
+			{"when":{"resolution":"1080P"},"per_reference_video_second":"1.08","per_second":"1.8"}]}},
+		{"model":"free-image-tier","callType":"image","officialCny":{"matrix":[
+			{"when":{"size":"1024x1024"},"per_image":"0"}]}}
+	]}}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(response))
+	}))
+	defer server.Close()
+	reader := New(Config{BaseURL: server.URL, Timeout: time.Second})
+	require.NoError(t, reader.Refresh(context.Background()))
+	assert.False(t, reader.Status().Stale)
+	cases := []struct {
+		name string
+		rows []DisplayRow
+	}{
+		{"happywan", []DisplayRow{
+			{When: map[string]any{"resolution": "480p"}, Prices: map[string]string{"per_reference_video_second": "0.3", "per_second": "0.3"}},
+			{When: map[string]any{"resolution": "720p"}, Prices: map[string]string{"per_reference_video_second": "0.6", "per_second": "0.6"}},
+			{When: map[string]any{"resolution": "1080p"}, Prices: map[string]string{"per_reference_video_second": "1.2", "per_second": "1.2"}},
+		}},
+		{"happywan-prime", []DisplayRow{
+			{When: map[string]any{"resolution": "480p"}, Prices: map[string]string{"per_reference_video_second": "0.27", "per_second": "0.45"}},
+			{When: map[string]any{"resolution": "720p"}, Prices: map[string]string{"per_reference_video_second": "0.54", "per_second": "0.9"}},
+			{When: map[string]any{"resolution": "1080p"}, Prices: map[string]string{"per_reference_video_second": "1.08", "per_second": "1.8"}},
+		}},
+		{"free-image-tier", []DisplayRow{
+			{When: map[string]any{"size": "1024x1024"}, Prices: map[string]string{"per_image": "0"}},
+		}},
+	}
+	previousReader, previousRate, previousQuota := Default, operation_setting.USDExchangeRate, common.QuotaPerUnit
+	t.Cleanup(func() {
+		Default, operation_setting.USDExchangeRate, common.QuotaPerUnit = previousReader, previousRate, previousQuota
+	})
+	Default, operation_setting.USDExchangeRate, common.QuotaPerUnit = reader, 7.3, 500000
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			local := []model.Pricing{{ModelName: tc.name, BillingMode: "tiered_expr", BillingExpr: `tier("local", fixed(9))`, BillingUsageSchema: map[string]jsplugin.UsageFieldSchema{"seconds": {Type: "number", Unit: "second"}}, BillingPluginVariants: []model.PricingPluginVariant{{PluginKey: "local-provider"}}}}
+			before, err := common.Marshal(local)
+			require.NoError(t, err)
+			display := reader.Display(local, 7.3, 500000)
+			require.Len(t, display, 1)
+			assert.Equal(t, "ops", display[0].ListPrice.Source)
+			assert.Equal(t, tc.rows, display[0].ListPrice.Rows, "retain every conditional price without inventing a default tier")
+			assert.Equal(t, local[0], display[0].Pricing, "display-only rules do not replace local billing expressions")
+			assert.Equal(t, local[0], display[0].ListPrice.Local)
+			for _, detail := range []bool{false, true} {
+				price := marketplacePrices(local, detail)[tc.name]
+				assert.Equal(t, "ops", price.Source)
+				assert.Equal(t, "available", price.Status)
+				assert.Equal(t, "CNY", price.Currency)
+				assert.Nil(t, price.Config, "never label a local fallback expression as an OPS CNY price")
+				assert.Equal(t, tc.rows, price.DisplayRows)
+			}
+			after, err := common.Marshal(local)
+			require.NoError(t, err)
+			assert.Equal(t, string(before), string(after))
+		})
+	}
+}
+
 func TestOfficialDisplayRejectsPartialOrAmbiguousRules(t *testing.T) {
 	for _, raw := range []string{
+		`{}`,
+		`{"matrix":[]}`,
+		`{"matrix":null}`,
+		`{"matrix":[{"when":{"resolution":"480P"}}]}`,
+		`{"matrix":[{"when":{},"per_second":"0.3"}]}`,
+		`{"matrix":[{"when":{"resolution":"480P"},"per_second":"-0.3"}]}`,
+		`{"matrix":[{"when":{"resolution":"480P"},"per_second":"1e-99999999"}]}`,
+		`{"matrix":[{"when":{"resolution":"480P"},"unknown_price":"0.3"}]}`,
+		`{"matrix":[{"when":{"future":true},"per_second":"0.3"}]}`,
+		`{"matrix":[{"when":{"resolution":"480P"},"per_second":"0.3"},{"when":{"resolution":"480p"},"per_second":"0.6"}]}`,
+		`{"matrix":[{"when":{"resolution":"480P"},"per_second":"0.3","per_request":"1"}]}`,
 		`{"per_image":"1","matrix":[{"when":{"resolution":"2K","future":true},"per_image":"2"}]}`,
 		`{"per_second":"1","matrix":[{"when":{"resolution":"2K"},"per_second":"2"},{"when":{"resolution":"2k"},"per_second":"3"}]}`,
 		`{"input_per_million":"1","matrix":[{"when":{"inputMax":0},"input_per_million":"2"}]}`,

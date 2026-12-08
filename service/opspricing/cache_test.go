@@ -228,7 +228,7 @@ func TestMatrixOnlyOfficialPricesReachDisplayAndMarketplace(t *testing.T) {
 		_, _ = w.Write([]byte(response))
 	}))
 	defer server.Close()
-	reader := New(Config{BaseURL: server.URL, Timeout: time.Second})
+	reader := New(Config{BaseURL: server.URL, Timeout: time.Second, Interval: 5 * time.Minute})
 	require.NoError(t, reader.Refresh(context.Background()))
 	assert.False(t, reader.Status().Stale)
 	cases := []struct {

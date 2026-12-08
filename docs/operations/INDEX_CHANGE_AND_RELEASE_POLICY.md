@@ -36,13 +36,20 @@
 
 ## 自动校验与约束范围
 
-### 2026-12-08 历史充值来源关联（仅源码交付，未部署）
+### 2026-12-08 历史充值来源关联（国内已发布，历史关联逐笔执行）
 
 - 国内同区域共享主库新增 `agency_hub_recharge_provenance`，只关联已核验充值和旧期初资金批次，不改余额、原资金桶、扣费流水、佣金或付款事件；日志库和 OPS 库不适用。
 - 主键 `lot_id` 保证一个批次只关联一次；唯一索引 `uidx_agency_recharge_provenance_topup(top_up_id)` 防止同一充值重复计入；普通索引 `idx_agency_recharge_provenance_user(user_id)` 服务用户账单查询。定义位于 `model/agency_recharge_provenance.go`，采用 ORM 支持 SQLite/MySQL/PostgreSQL。
 - `MigrateAgency` 及 `cmd/recharge-provenance -prepare` 校验实际索引名称、唯一性和字段，正确则保留、缺失才补建，冲突定义立即停止。部署时须记录目标库、源码与工具哈希、新建/跳过项，并在 PostgreSQL 额外核对实际索引 `indisvalid/indisready`。不得在常规 HTTP 启动中全量迁移代理商库。
 - 修复先 dry-run，再用完全相同的 evidence hash 显式执行；持有正常用户/资金行锁，拒绝混合来源、重复来源、凭据缺失和并发变更。只追加关联与审计；当前资金桶驱动后续消费、退款及开票，不冻结修复时金额，不重放历史佣金。修复前保存目标行证据，既有财务行不可覆盖。
-- 本地测试入口 `go test ./model -run TestOpeningRechargeProvenanceAcrossDialects -count=1 -v`，外部测试库使用既有 `AGENCY_HUB_RUN_EXTERNAL_DB_TESTS`、`AGENCY_HUB_TEST_MYSQL_DSN`、`AGENCY_HUB_TEST_POSTGRES_DSN`。覆盖真实 SQLite 3.50.4/MySQL 8.0.43/PostgreSQL 16.16、旧结构升级、重复迁移、部分/全部消费、幂等修复、退款与冲突拒绝。实际生产库尚未创建/执行，本次用户要求仅提交推送、不部署。
+- 本地测试入口 `go test ./model -run TestOpeningRechargeProvenanceAcrossDialects -count=1 -v`，外部测试库使用既有 `AGENCY_HUB_RUN_EXTERNAL_DB_TESTS`、`AGENCY_HUB_TEST_MYSQL_DSN`、`AGENCY_HUB_TEST_POSTGRES_DSN`。覆盖真实 SQLite 3.50.4/MySQL 8.0.43/PostgreSQL 16.16、旧结构升级、重复迁移、部分/全部消费、幂等修复、退款与冲突拒绝。另通过 `go test ./model ./service/modelhealth ./pkg/agencyhub ./cmd/recharge-provenance`、变更包 vet、前端构建和 `go build ./...`。
+- 用户随后授权蓝绿发布并逐笔修复。2026-12-08 国内发布源码 `f682183642bc18d3d2c7d8c2ab462f13ee08ffee`，来自 fetch 后核定的远端 `origin/codex/seedance-cn-adapter` 固定归档，不读取其他工作区未提交代码；隔离构建后上传，生产未构建。主程序 SHA-256 `5bcecff82dacedd5c0db51dcfded12a6fb27aa26e83e50f66d7c1add8d8c633a`，修复工具 SHA-256 `7dcc0aa6c2973705f8496b67e12b985767b2c96ea187a778659cc7a9aa868261`。代理商前端源与基线相同，保留基线已验证嵌入资源，未修改代理商服务。
+- 目标库 `cn/newapi`（国内共享主库 PostgreSQL）：独立准备新增关联表及主键、两个索引，连续准备两次通过；后续蓝绿门禁跳过正确结构，无 DROP/REINDEX。实际目录确认三项索引定义、唯一性及 `indisvalid/indisready=true`；原 Gateway/发票索引及依赖 OPS 索引核验后跳过，未修改 OPS、日志库或其他环境。按用户明确要求未做数据库全量备份，仅保存本次目标行的受保护核验快照与审计证据。
+- 发布根目录 `/opt/new-api/releases/cn-f68218364-20261208` 保存结构、索引、产物、静态资源、canary 和完成回执。使用私有 DNS 进行5%/20%/50%/100%渐进切流，再形成新双槽50/50；同一次前端构建的255项静态资源逐项核对哈希与MIME，保留历史静态归档，Caddy未替换或重启。
+- 全量只读核查发现三笔待关联。用户279的充值116/批次42（实付7.30元）、用户175的充值61/批次6（实付146元）分别完成dry-run、精确hash显式执行及幂等重放。每笔仅新增一条来源关联和一条审计；修复前后余额、累计扣款、资金账户/批次/分摊、充值、原账本及计费journal完全一致，无补充值、补扣或佣金重算。`repair-ready-279.json`、`repair-ready-175.json`留存回执，受保护行快照不入Git。
+- 用户206的充值91/批次38仍待核对：原充值500000额度，混合期初955582额度，不能将整个批次关联该充值，本次未修改。后续须补齐来源证据并单独设计分拆关联，不能按比例猜测或放宽一对一校验。历史修复不是启动时自动执行。
+- `business-ready.json`记录公网及双槽充值详情、CSV/Excel综合汇总核验通过：279消费/剩余按现有分币截断口径显示0.11/7.18元；175该笔146元全部消费。未借用客户凭据、创建客户发票；两笔无既有申请行，开票金额通过同源读取逻辑核对，未作真实开票测试。model-mock前缀已从监测展示、调度和手动准入排除，渠道24/25及模型调用路由未改。
+- 新双槽 `cn-gateway-f68218364-blue/green` 健康且零重启；监测worker优雅交接到 `cn-model-health-f68218364`，保留专用用户273/令牌291。旧 `cn-gateway-8b8360cd8-blue/green` 确认无活动入站连接和后台任务后优雅停止，旧监测worker正常退出；保留回滚镜像、数据卷、已验证应急fallback及无关服务。2026-12-08 10:56（北京时间）完成观察：349次连续公网探测全部200，最大75.4ms；所查窗口Gateway/Caddy无新增502/503，Gateway/worker无崩溃。这不承诺所有外部模型上游永不失败。
 
 - scripts/release/check_index_policy.py 验证本规则和根 AGENTS.md 均受版本管理，并检查四分支共用规则完整；OPS 还核对独立索引 SQL、工具注册和索引说明是否一一对应。
 - .github/workflows/index-policy.yml 对提交/拉取请求运行上述源码检查。远程分支保护是否要求该检查，由仓库实际配置决定；没有设置的不能声称已强制保护。

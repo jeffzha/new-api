@@ -658,7 +658,7 @@ func TestRootCreateAgencyReturnsInviteLinkAndQR(t *testing.T) {
 	sessionToken, csrf, err := app.CreateRootSession(int64(root.Id), source.SID, source.Version)
 	require.NoError(t, err)
 
-	body := `{"display_name":"API Agency","operator_username":"api_operator","pricing":{"default_settlement_bps":7500,"default_sales_bps":9000,"min_spread_bps":500,"sales_cap_bps":30000}}`
+	body := `{"display_name":"API Agency","operator_username":"api-operator@example.test","pricing":{"default_settlement_bps":7500,"default_sales_bps":9000,"min_spread_bps":500,"sales_cap_bps":30000}}`
 	bodyDigest := sha256.Sum256(normalizeIdempotencyBody([]byte(body)))
 	bodyHash := hex.EncodeToString(bodyDigest[:])
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)

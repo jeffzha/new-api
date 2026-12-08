@@ -62,8 +62,9 @@ export function AgencyForm(props: {
                 required
               />
             </Field>
-            <Field label={t("Operator username")}>
+            <Field label={t("Operator login email")}>
               <input
+                type="email"
                 autoComplete="off"
                 value={username}
                 maxLength={191}

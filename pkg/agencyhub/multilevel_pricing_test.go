@@ -216,7 +216,7 @@ func TestCreateChildAgencyReturnsCredentialsAndHierarchy(t *testing.T) {
 	require.NoError(t, err)
 	var account model.AgencyOperatorAccount
 	require.NoError(t, app.db.Where("agency_id = ?", parent.ID).First(&account).Error)
-	body := []byte(`{"display_name":"Child agency","operator_username":"child-operator"}`)
+	body := []byte(`{"display_name":"Child agency","operator_username":"child-operator@example.test"}`)
 
 	created := httptest.NewRecorder()
 	createContext, _ := gin.CreateTestContext(created)
@@ -277,7 +277,7 @@ func TestCreateChildAgencyReturnsCredentialsAndHierarchy(t *testing.T) {
 	require.Len(t, hierarchyResponse.Data.Children, 1)
 	require.Equal(t, createdResponse.Data.AgencyID, hierarchyResponse.Data.Children[0].ID)
 	require.Equal(t, "Child agency", hierarchyResponse.Data.Children[0].DisplayName)
-	require.Equal(t, "child-operator", hierarchyResponse.Data.Children[0].OperatorUsername)
+	require.Equal(t, "child-operator@example.test", hierarchyResponse.Data.Children[0].OperatorUsername)
 	require.Equal(t, 2, hierarchyResponse.Data.Children[0].Depth)
 
 	// A root administrator working inside the same agency scope sees the same
@@ -307,7 +307,7 @@ func TestCreateChildAgencyWhilePlatformPricingIsPending(t *testing.T) {
 	var account model.AgencyOperatorAccount
 	require.NoError(t, app.db.Where("agency_id = ?", parent.ID).First(&account).Error)
 
-	body := []byte("{\"display_name\":\"Child agency\",\"operator_username\":\"child-operator\"}")
+	body := []byte("{\"display_name\":\"Child agency\",\"operator_username\":\"child-operator@example.test\"}")
 	recorder := httptest.NewRecorder()
 	context, _ := gin.CreateTestContext(recorder)
 	context.Request = httptest.NewRequest(http.MethodPost, "/agency/api/v1/children", bytes.NewReader(body))

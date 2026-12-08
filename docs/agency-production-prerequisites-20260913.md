@@ -1,5 +1,19 @@
 # 代理商正式发布前置修复与演练记录
 
+## 国内产品同步容量只读核查（2026-12-08，未发布/未整理）
+
+北京时间 11:24—11:37 在国内产品 47.97.97.89 核查；仅经 SSH 在主机执行带 READ ONLY、2.5 秒 statement_timeout 和 250 毫秒 lock_timeout 的短查询。未安装预览二进制、申请 worker 租约/OPS 全局写锁、修改配置或生产数据；没有全表 COUNT/GROUP BY、正文导出、重启、切流或清理。两库实测 PostgreSQL 16.14。
+
+`newapi.agency_hub_ops_events` 整表含索引 24,832,573,440 字节（23.13 GiB），`pg_stat_user_tables` 估计约 1,418.6 万存活行，不是精确行数。OPS 接收事件与客户历史两表分别 20.81/9.87 GiB，三表合计 53.80 GiB；OPS 两表还包含同一服务器接收的海外租户，不能把整表容量全部算给国内单租户。此数值含页空闲/死元组及索引，不是可删除正文或磁盘可释放量。
+
+发送表从五个主键位置各取 100 条，500 条全部找到同作用域 OPS applied 回执；其中 400 条缺复核记录、300 条发送端 reviewed_at_ms=0。最早的 100 条中另有 38 条发送端 dead/delivery_needs_review，不能只因接收端 applied 就改成功。额外三个旧主键区间共 300 条（10 月 29 日、11 月 3/6 日附近）均 delivered、接收 applied 且复核 resolved；仍未做逐正文哈希/当前投影/归档读回核验，不能宣称已经可归档，也不能把非随机样本比例外推整表。
+
+主要发布前阻塞：国内 `ops-agency-review.timer` 为 disabled/inactive；`agency_nightly_reviews` 最新营业日 11 月 14 日停在 running，最早未复核事件为北京时间 11 月 14 日 00:30:34。普通发送与 OPS 投影仍持续，最新事件在本轮检查期间产生。旧国内下发/复核配置仍指向 `new-api-seedance-agency-hub-1`，该容器已在 12 月 7 日 16:59 退出，新 `cn-agency-8b8360cd8-worker` 运行。不能只启用旧定时器，须先核对并更新版本匹配的国内桥接目标，验证新旧 worker 职责和租约，再分批补复核；本轮未改变上述状态，也未归因于具体人员或会话。
+
+`agency_hub_ops_stat_checkpoints` 在线不存在，已开发 dailyStats 合并尚未上线。OPS 旧统计中 dailyStats 约占接收事件行数 6.2%，funding/journals/wallets/allocations/fundingLots 更占主要比例；统计有时效且是行数而非字节比例。因此降频可控制派生快照增长，不能承诺解决全部容量；逐笔资金来源仍保留，后续逐项验证读取改接/复用后再精简。国内待下发队列有两条历史 dead（凭据基线、客户身份需复核），本轮未改状态。单次 OPS 锁快照未见等待者，不等于历史/持续无竞争。
+
+后续顺序：先准备同版本桥接与限速复核恢复，再按索引门禁发布兼容读取/预览与统计标记能力，全部 writer 升级后才启用降频；之后运行逐页投影核验预览，另行批准才应用正文归档。保持客户 API、财务规则与现有单向/双向同步可用。脱敏证据位于本机 `D:/DevCache/product-sync-capacity-20261208-readonly/`；`summary.json` 记录容量、样本和限制，本节不是部署/清理回执。
+
 ## 同步存储只读预览（2026-12-08，本地开发，未上线）
 
 本地桥接新增 `events-storage-preview`，输入 `retentionBeforeMs`（至少 30 天前）及 `retentionAfterId`（初始 0）。在只读事务内按事件主键读取最多 100 条元数据，并多读一条判断 `page.more`；`page.next` 为本页最后 ID，空页保持输入游标。各状态均保留在统计中，不先过滤失败/排队记录。字节数由数据库按 UTF-8 正文计数，不把字符数当字节数。

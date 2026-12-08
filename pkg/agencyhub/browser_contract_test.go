@@ -69,7 +69,7 @@ func TestCreateAgencyPreservesExplicitZeroSpreadAndDefaultsMissingSpread(t *test
 			client := newFinanceRootClient(t)
 			t.Setenv("AGENCY_HUB_DELIVERY_KEY", strings.Repeat("01", 32))
 			t.Setenv("AGENCY_HUB_DELIVERY_KEY_FILE", "")
-			body := fmt.Sprintf(`{"display_name":"Explicit defaults","operator_username":"zero-spread","pricing":{"default_settlement_bps":7500,"default_sales_bps":9000,"sales_cap_bps":30000%s}}`, test.spread)
+			body := fmt.Sprintf(`{"display_name":"Explicit defaults","operator_username":"zero-spread@example.test","pricing":{"default_settlement_bps":7500,"default_sales_bps":9000,"sales_cap_bps":30000%s}}`, test.spread)
 			proof := client.proof(t, body, "agency.create", "agency:new", "create-zero-spread")
 			response := client.post("/agency/api/v1/root/agencies", body, "create-zero-spread", proof)
 			require.Equal(t, http.StatusCreated, response.Code, response.Body.String())

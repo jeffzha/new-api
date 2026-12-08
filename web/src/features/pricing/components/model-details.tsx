@@ -631,7 +631,7 @@ function ModelBackendDetailsSection(props: { model: PricingModel }) {
 function ModelHeader(props: { model: PricingModel }) {
   const { t } = useTranslation()
   const model = props.model
-  const catalogMetadata = getModelCatalogMetadata(model.model_name)
+  const catalogMetadata = getModelCatalogMetadata(model.model_name, t)
   const modelIconKey = model.icon || model.vendor_icon
   const modelIcon = modelIconKey ? getLobeIcon(modelIconKey, 20) : null
   const description = model.description || model.vendor_description || null

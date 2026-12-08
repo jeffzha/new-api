@@ -89,7 +89,17 @@ function ChildForm(props: { parent: Pricing; onClose: () => void; onCreated: (re
   const [username, setUsername] = useState("");
   const [error, setError] = useState<unknown>(null);
   async function save() { try { const result = await mutation.mutate<PasswordDelivery>("/children", { display_name: name.trim(), operator_username: username.trim() }, { action: "agency.child.create", objectId: "agency:children", title: t("Create child agency") }); props.onCreated({ ...result, operator_username: username.trim() }); } catch (cause) { setError(cause); } }
-  return <Dialog title={t("Create child agency")} onClose={props.onClose} busy={mutation.pending}><p className="muted">{t("Pricing is inherited from the parent agency. The parent must configure a child agency cost before creating the next level.")}</p><Field label={t("Agency name")}><input value={name} onChange={(event) => setName(event.target.value)} /></Field><Field label={t("Operator username")}><input value={username} onChange={(event) => setUsername(event.target.value)} /></Field><ErrorNotice error={error} /><div className="actions dialog-actions"><button className="secondary" type="button" onClick={props.onClose}>{t("Cancel")}</button><button type="button" disabled={mutation.pending || !name.trim() || !username.trim()} onClick={() => void save()}>{t("Create child agency")}</button></div></Dialog>;
+  return <Dialog title={t("Create child agency")} onClose={props.onClose} busy={mutation.pending}>
+    <p className="muted">{t("Pricing is inherited from the parent agency. The parent must configure a child agency cost before creating the next level.")}</p>
+    <form onSubmit={(event) => { event.preventDefault(); void save(); }}>
+      <fieldset disabled={mutation.pending}>
+        <Field label={t("Agency name")}><input value={name} maxLength={191} required onChange={(event) => setName(event.target.value)} /></Field>
+        <Field label={t("Operator login email")}><input type="email" autoComplete="off" value={username} maxLength={191} required onChange={(event) => setUsername(event.target.value)} /></Field>
+      </fieldset>
+      <ErrorNotice error={error} />
+      <div className="actions dialog-actions"><button className="secondary" type="button" onClick={props.onClose}>{t("Cancel")}</button><button type="submit" disabled={mutation.pending || !name.trim() || !username.trim()}>{t("Create child agency")}</button></div>
+    </form>
+  </Dialog>;
 }
 
 function ChildDelivery(props: { delivery: PasswordDelivery; onClose: () => void }) {

@@ -463,7 +463,7 @@ func TestRootVerificationProofIsSingleUseAndBodyBound(t *testing.T) {
 	publicKey, privateKey, sessionToken, csrf, rootID, sourceSID, sourceVersion := newRootEvidence(t, app)
 	_ = publicKey
 	now := time.Now().Unix()
-	body := `{"display_name":"API Agency","operator_username":"api_operator","pricing":{"default_settlement_bps":7500,"default_sales_bps":9000,"min_spread_bps":500,"sales_cap_bps":30000}}`
+	body := `{"display_name":"API Agency","operator_username":"api-operator@example.test","pricing":{"default_settlement_bps":7500,"default_sales_bps":9000,"min_spread_bps":500,"sales_cap_bps":30000}}`
 	bodyHash := idempotencyHash(body)
 	signProof := func(jti string, fn func(*SSOTicketClaims)) string {
 		c := SSOTicketClaims{Issuer: "new-api", Audience: "agency-hub-verification", Subject: rootID, SourceSID: sourceSID, SessionVersion: sourceVersion, JTI: jti, KeyID: "test-key", Action: "agency.create", ObjectID: "agency:new", BodyHash: bodyHash, IssuedAt: now, NotBefore: now, ExpiresAt: now + 300}
@@ -502,7 +502,7 @@ func TestRootVerificationProofScopeAndSessionMustMatch(t *testing.T) {
 	publicKey, privateKey, sessionToken, csrf, rootID, sourceSID, sourceVersion := newRootEvidence(t, app)
 	_ = publicKey
 	now := time.Now().Unix()
-	body := `{"display_name":"API Agency","operator_username":"api_operator","pricing":{"default_settlement_bps":7500,"default_sales_bps":9000,"min_spread_bps":500,"sales_cap_bps":30000}}`
+	body := `{"display_name":"API Agency","operator_username":"api-operator@example.test","pricing":{"default_settlement_bps":7500,"default_sales_bps":9000,"min_spread_bps":500,"sales_cap_bps":30000}}`
 	bodyHash := idempotencyHash(body)
 	signProof := func(jti string, fn func(*SSOTicketClaims)) string {
 		c := SSOTicketClaims{Issuer: "new-api", Audience: "agency-hub-verification", Subject: rootID, SourceSID: sourceSID, SessionVersion: sourceVersion, JTI: jti, KeyID: "test-key", Action: "agency.create", ObjectID: "agency:new", BodyHash: bodyHash, IssuedAt: now, NotBefore: now, ExpiresAt: now + 300}

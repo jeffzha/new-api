@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/agencycontract"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service/opspush"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -1987,4 +1988,39 @@ func TestRecordTaskSettledTokens(t *testing.T) {
 		recordTaskSettledTokens(task, c.result)
 		assert.Equal(t, c.settled, task.PrivateData.SettledTokens, c.name)
 	}
+}
+
+func TestRecalculateCompletedZeroDeltaPublishesOnce(t *testing.T) {
+	truncate(t)
+	seedUser(t, 112, 10000)
+	seedToken(t, 112, 112, "local-zero-delta-token", 8000)
+	task := makeTask(112, 0, 3000, 112, BillingSourceWallet, 0)
+	task.Status = model.TaskStatusSuccess
+	task.TaskID = "zero-delta-completed"
+	task.PrivateData.Execution = &model.TaskExecutionSnapshot{RequestID: "original-video-request", TaskPlugin: &model.TaskPluginSnapshot{Key: "alibaba-happywan"}}
+	task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{UsageFacts: map[string]any{"input_seconds": 0, "output_seconds": 2}}
+	require.NoError(t, model.DB.Create(task).Error)
+	RecalculateTaskQuota(context.Background(), task, 3000, "exact settlement")
+	RecalculateTaskQuota(context.Background(), task, 3000, "repeat delivery")
+	assert.Equal(t, 10000, getUserQuota(t, 112))
+	assert.Equal(t, 8000, getTokenRemainQuota(t, 112))
+	assert.EqualValues(t, 1, countLogs(t))
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Zero(t, log.Quota)
+	assert.Len(t, log.RequestId, 64)
+	var other map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+	assert.Equal(t, "settle", other["settlement_stage"])
+	assert.Equal(t, "original-video-request", other["request_id"])
+	assert.Equal(t, float64(3000), other["actual_quota"])
+	assert.Equal(t, float64(2), other["usage_facts"].(map[string]any)["seconds"])
+	var user model.User
+	require.NoError(t, model.DB.First(&user, 112).Error)
+	assert.Zero(t, user.RequestCount)
+	assert.Zero(t, user.UsedQuota)
+	event := opspush.EventV11(log, "", nil, opspush.Conversion{QuotaPerUnit: 500000, USDExchangeRate: 7.3, TopupPrice: 1})
+	require.NotNil(t, event)
+	assert.Equal(t, float64(2), event["durationSeconds"])
+	assert.Equal(t, 0, event["gatewayQuota"])
 }

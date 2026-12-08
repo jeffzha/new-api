@@ -24,6 +24,21 @@ type createAgencyRequest struct {
 	Status           string                `json:"status"`
 	ParentAgencyID   *int64                `json:"parent_agency_id,omitempty"`
 }
+
+// New operator accounts use an email login. Historical usernames and source
+// imports remain supported; only the two interactive creation paths call this.
+func (request *createAgencyRequest) validateNewOperator() error {
+	request.DisplayName = strings.TrimSpace(request.DisplayName)
+	request.OperatorUsername = strings.ToLower(strings.TrimSpace(request.OperatorUsername))
+	if request.DisplayName == "" || len([]rune(request.DisplayName)) > 191 {
+		return errors.New("代理商名称不能为空且不能超过191个字符")
+	}
+	if len(request.OperatorUsername) > 191 || common.Validate.Var(request.OperatorUsername, "required,email") != nil {
+		return errors.New("管理账号必须填写有效邮箱，且不能超过191个字符")
+	}
+	return nil
+}
+
 type updateAgencyRequest struct {
 	DisplayName     *string `json:"display_name"`
 	Reason          *string `json:"reason"`
@@ -262,6 +277,10 @@ func (a *App) createChildAgencyHTTP(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, "invalid_request", "请求格式错误", nil)
 		return
 	}
+	if err := request.validateNewOperator(); err != nil {
+		respondError(c, http.StatusUnprocessableEntity, "invalid_agency", err.Error(), nil)
+		return
+	}
 	parentID := *identity.AgencyID
 	request.ParentAgencyID = &parentID
 	parentAgency, _, parentErr := a.loadAgencyPolicy(parentID)
@@ -387,10 +406,8 @@ func (a *App) createAgencyHTTP(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, "invalid_request", "请求格式错误", nil)
 		return
 	}
-	request.DisplayName = strings.TrimSpace(request.DisplayName)
-	request.OperatorUsername = strings.TrimSpace(request.OperatorUsername)
-	if request.DisplayName == "" || len([]rune(request.DisplayName)) > 191 || request.OperatorUsername == "" {
-		respondError(c, http.StatusUnprocessableEntity, "invalid_agency", "代理商名称和账号不能为空", nil)
+	if err := request.validateNewOperator(); err != nil {
+		respondError(c, http.StatusUnprocessableEntity, "invalid_agency", err.Error(), nil)
 		return
 	}
 	if request.Pricing.SalesCapBPS == 0 {

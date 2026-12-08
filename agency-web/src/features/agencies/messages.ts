@@ -2,6 +2,7 @@ import type { Locale } from "../../lib/i18n-types";
 
 // Each row contains the English source and all six translated values.
 const rows = [
+  ["Operator login email", "管理账号邮箱", "管理帳號信箱", "E-mail de connexion de l’opérateur", "管理アカウントのログインメール", "Электронная почта для входа оператора", "Email đăng nhập quản trị"],
   ["Pricing is inherited from the parent agency and the platform policy. You can adjust the child policy after creation.", "价格系数继承自上级代理商和平台策略，创建后可调整下级策略。", "價格係數繼承自上級代理商與平台策略，建立後可調整下級策略。", "Les coefficients sont hérités de l’agence parente et de la plateforme. Vous pouvez les ajuster après création.", "価格係数は親代理店とプラットフォームポリシーを継承し、作成後に調整できます。", "Коэффициенты наследуются от родительского агентства и платформы. После создания их можно изменить.", "Hệ số được kế thừa từ đại lý cấp trên và nền tảng. Có thể điều chỉnh sau khi tạo."],
   ["Create and manage your direct child agencies. You cannot edit grandchildren or upstream agencies.", "创建并管理直属下级代理商；不能编辑孙级或上级代理商。", "建立並管理直屬下級代理商；不能編輯孫級或上級代理商。", "Créez et gérez vos agences enfants directes. Les agences petites-enfants et supérieures ne sont pas modifiables.", "直属の子代理店を管理します。孫代理店や上位代理店は編集できません。", "Создавайте прямые дочерние агентства. Внуков и вышестоящие агентства редактировать нельзя.", "Tạo và quản lý đại lý con trực tiếp. Không thể sửa đại lý cháu hoặc cấp trên."],
   [

@@ -18,7 +18,10 @@ async function openWorkspace(page: Page, root: boolean, acting = false) {
         actor_id: 1,
         agency_id: root && !acting ? undefined : 7,
         acting_agency: acting
-          ? { display_name: "Managed agency", operator_username: "managed-operator" }
+          ? {
+              display_name: "Managed agency",
+              operator_username: "managed-operator",
+            }
           : undefined,
         username: "layout-operator",
         must_change_password: false,
@@ -77,13 +80,27 @@ async function openWorkspace(page: Page, root: boolean, acting = false) {
       };
     if (path === "/customers")
       data = {
-        items: [{ user_id: 42, username: "layout-customer", effective_at_ms: "1", revision: "1" }],
+        items: [
+          {
+            user_id: 42,
+            username: "layout-customer",
+            effective_at_ms: "1",
+            revision: "1",
+          },
+        ],
         total: 1,
       };
     if (path === "/customers/42/pricing")
-      data = { default_sales_bps: 8000, default_agency_cost_bps: 7000, items: [] };
+      data = {
+        default_sales_bps: 8000,
+        default_agency_cost_bps: 7000,
+        items: [],
+      };
     if (path === "/models")
-      data = { items: ["unlisted-model"], catalog: [{ model: "unlisted-model", channels }] };
+      data = {
+        items: ["unlisted-model"],
+        catalog: [{ model: "unlisted-model", channels }],
+      };
     if (path === "/children")
       data = {
         items: [
@@ -173,7 +190,9 @@ async function verifyChannelAlignment(table: Locator) {
   }
 }
 
-test("root pricing renders configured models with null channel lists", async ({ page }) => {
+test("root pricing hides historical models with null channel lists without crashing", async ({
+  page,
+}) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await openWorkspace(page, true);
@@ -198,8 +217,9 @@ test("root pricing renders configured models with null channel lists", async ({ 
     }),
   );
   await page.getByRole("button", { name: "Pricing", exact: true }).click();
+  await expect(page.locator(".pricing-matrix tbody tr")).toHaveCount(0);
   await expect(
-    page.locator(".pricing-matrix").getByText("unavailable-model", { exact: true }),
+    page.getByText("No enabled models or channels are currently available.", { exact: true }),
   ).toBeVisible();
   expect(errors).toEqual([]);
 });
@@ -210,7 +230,10 @@ test("root pricing renders a null model list without crashing", async ({ page })
   await openWorkspace(page, true);
   await page.route("**/agency/api/v1/root/platform-pricing", (route) =>
     route.fulfill({
-      json: { success: true, data: { revision: 1, refreshed_at_ms: 1, items: null } },
+      json: {
+        success: true,
+        data: { revision: 1, refreshed_at_ms: 1, items: null },
+      },
     }),
   );
   await page.getByRole("button", { name: "Pricing", exact: true }).click();
@@ -218,21 +241,181 @@ test("root pricing renders a null model list without crashing", async ({ page })
   expect(errors).toEqual([]);
 });
 
-test("disabled channel keeps its name in the filter and shows status only in the matrix", async ({ page }) => {
+test("disabled channels stay out of the matrix, filters and search without losing published costs", async ({
+  page,
+}) => {
   await openWorkspace(page, true);
-  await page.route("**/agency/api/v1/root/platform-pricing", (route) => route.fulfill({ json: {
-    success: true,
-    data: { revision: 1, refreshed_at_ms: 1, items: [{
-      origin_model_name: "unavailable-model", channel_names: ["Yunwoke-HappyHorse"],
-      channel_costs: [{ channel_id: 18, channel_name: "Yunwoke-HappyHorse", available: false, platform_cost_bps: 5000 }],
-      agency_cost_bps: 7000, default_sales_bps: 8000,
-    }] },
-  } }));
+  await page.route("**/agency/api/v1/root/platform-pricing", (route) =>
+    route.fulfill({
+      json: {
+        success: true,
+        data: {
+          revision: 1,
+          refreshed_at_ms: 1,
+          items: [
+            {
+              origin_model_name: "active-model",
+              channel_names: ["Enabled channel", "Disabled channel"],
+              channel_costs: [
+                {
+                  channel_id: 1,
+                  channel_name: "Enabled channel",
+                  available: true,
+                  platform_cost_bps: 6000,
+                },
+                {
+                  channel_id: 2,
+                  channel_name: "Disabled channel",
+                  available: false,
+                  platform_cost_bps: 5000,
+                },
+              ],
+              agency_cost_bps: 7000,
+              default_sales_bps: 8000,
+            },
+            {
+              origin_model_name: "unavailable-model",
+              channel_names: ["Yunwoke-HappyHorse"],
+              channel_costs: [
+                {
+                  channel_id: 18,
+                  channel_name: "Yunwoke-HappyHorse",
+                  available: false,
+                  platform_cost_bps: 5000,
+                },
+              ],
+              agency_cost_bps: 7000,
+              default_sales_bps: 8000,
+            },
+            {
+              origin_model_name: "MiniMax-H3-2K",
+              vendor_name: "MiniMax",
+              channel_names: [],
+              channel_costs: [],
+              platform_cost_bps: 4500,
+              agency_cost_bps: 7100,
+              default_sales_bps: 8100,
+            },
+          ],
+        },
+      },
+    }),
+  );
   await page.getByRole("button", { name: "Pricing", exact: true }).click();
-  await expect(page.locator(".pricing-channel-cell")).toHaveText("Yunwoke-HappyHorse（Currently unavailable）");
+  await expect(page.locator(".pricing-channel-cell")).toHaveText("Enabled channel");
+  await expect(page.locator(".pricing-matrix")).not.toContainText("unavailable-model");
+  await expect(page.locator(".pricing-matrix")).not.toContainText("MiniMax-H3-2K");
+  await expect(page.getByRole("tab", { name: /MiniMax/ })).toHaveCount(0);
+  await expect(page.locator(".pricing-live-badge")).toContainText("1");
   await page.getByRole("button", { name: "All channels", exact: true }).click();
-  await expect(page.locator(".filter-menu-option").filter({ hasText: "Yunwoke-HappyHorse" })).toHaveText("Yunwoke-HappyHorse1");
-  await expect(page.locator(".filter-menu-panel")).not.toContainText("Channel unavailable");
+  await expect(page.locator(".filter-menu-panel")).toContainText("Enabled channel");
+  await expect(page.locator(".filter-menu-panel")).not.toContainText("Disabled channel");
+  await expect(page.locator(".filter-menu-panel")).not.toContainText("Yunwoke-HappyHorse");
+  await page.getByRole("button", { name: "All channels", exact: true }).click();
+  const search = page.getByRole("textbox", {
+    name: "Search models, providers, or channels",
+  });
+  await search.fill("Disabled channel");
+  await expect(page.locator(".pricing-matrix tbody tr")).toHaveCount(0);
+  await search.fill("MiniMax-H3-2K");
+  await expect(page.locator(".pricing-matrix tbody tr")).toHaveCount(0);
+  await search.fill("");
+  await page
+    .getByLabel("My cost (coefficient): active-model / Enabled channel", {
+      exact: true,
+    })
+    .fill("0.65");
+  await page.route("**/agency/api/v1/root/platform-pricing/publish", (route) =>
+    route.fulfill({
+      json: { success: true, data: { revision: 2 } },
+    }),
+  );
+  const publication = page.waitForRequest((request) =>
+    request.url().endsWith("/root/platform-pricing/publish"),
+  );
+  await page.getByRole("button", { name: "Publish platform pricing", exact: true }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Publish platform pricing", exact: true })
+    .click();
+  expect((await publication).postDataJSON().model_prices).toEqual([
+    {
+      origin_model_name: "active-model",
+      channel_costs: [
+        { channel_id: 1, platform_cost_bps: 6500 },
+        { channel_id: 2, platform_cost_bps: 5000 },
+      ],
+      agency_cost_bps: 7000,
+      default_sales_bps: 8000,
+      pricing_confirmed: true,
+      agency_cost_confirmed: true,
+    },
+    {
+      origin_model_name: "unavailable-model",
+      channel_costs: [{ channel_id: 18, platform_cost_bps: 5000 }],
+      agency_cost_bps: 7000,
+      default_sales_bps: 8000,
+      pricing_confirmed: true,
+      agency_cost_confirmed: true,
+    },
+    {
+      origin_model_name: "MiniMax-H3-2K",
+      platform_cost_bps: 4500,
+      agency_cost_bps: 7100,
+      default_sales_bps: 8100,
+      pricing_confirmed: true,
+      agency_cost_confirmed: true,
+    },
+  ]);
+});
+
+test("a catalog without channel associations is empty and refresh restores an enabled channel price", async ({
+  page,
+}) => {
+  await openWorkspace(page, true);
+  let available = false;
+  await page.route("**/agency/api/v1/root/platform-pricing", (route) =>
+    route.fulfill({
+      json: {
+        success: true,
+        data: {
+          revision: 1,
+          refreshed_at_ms: available ? 2 : 1,
+          items: [
+            {
+              origin_model_name: "restored-model",
+              channel_names: [],
+              channel_costs: available
+                ? [
+                    {
+                      channel_id: 18,
+                      channel_name: "Restored channel",
+                      available,
+                      platform_cost_bps: 5000,
+                    },
+                  ]
+                : [],
+              agency_cost_bps: 7000,
+              default_sales_bps: 8000,
+            },
+          ],
+        },
+      },
+    }),
+  );
+  await page.getByRole("button", { name: "Pricing", exact: true }).click();
+  await expect(
+    page.getByText("No enabled models or channels are currently available.", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await expect(page.locator(".pricing-matrix tbody tr")).toHaveCount(0);
+  available = true;
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(page.locator(".pricing-channel-cell")).toHaveText("Restored channel");
+  await expect(
+    page.getByLabel("My cost (coefficient): restored-model / Restored channel", { exact: true }),
+  ).toHaveValue("0.5000");
 });
 
 async function verifyAgencyPricingHidesChannels(table: Locator) {
@@ -267,25 +450,43 @@ for (const width of [1440, 1280, 960, 390]) {
     await openWorkspace(page, false);
     await page.getByRole("button", { name: "Pricing", exact: true }).click();
     await verifyAgencyPricingHidesChannels(page.locator(".pricing-matrix"));
-    await page.screenshot({ path: test.info().outputPath(`agency-${width}.png`), fullPage: true });
+    await page.screenshot({
+      path: test.info().outputPath(`agency-${width}.png`),
+      fullPage: true,
+    });
     await page.getByRole("button", { name: "Customers", exact: true }).click();
     await page.getByRole("button", { name: "Customer pricing", exact: true }).click();
     await verifyAgencyPricingHidesChannels(page.locator(".customer-pricing-matrix"));
     await page.getByLabel("Select model: unlisted-model", { exact: true }).check();
-    await page.getByRole("button", { name: "Increase/decrease sales prices", exact: true }).click();
+    await page
+      .getByRole("button", {
+        name: "Increase/decrease sales prices",
+        exact: true,
+      })
+      .click();
     const dialog = page.getByRole("dialog");
     await expect(
-      dialog.getByRole("columnheader", { name: "After adjustment", exact: true }),
+      dialog.getByRole("columnheader", {
+        name: "After adjustment",
+        exact: true,
+      }),
     ).toBeVisible();
-    const apply = dialog.getByRole("button", { name: "Apply to selected models", exact: true });
+    const apply = dialog.getByRole("button", {
+      name: "Apply to selected models",
+      exact: true,
+    });
     const dialogBox = await dialog.boundingBox();
     const applyBox = await apply.boundingBox();
-    const headingBox = await dialog.getByRole("heading", { name: "Increase/decrease sales prices" }).boundingBox();
+    const headingBox = await dialog
+      .getByRole("heading", { name: "Increase/decrease sales prices" })
+      .boundingBox();
     const toolbarBox = await dialog.locator(".toolbar").boundingBox();
     expect(applyBox!.y).toBeGreaterThanOrEqual(toolbarBox!.y);
     expect(applyBox!.y + applyBox!.height).toBeLessThanOrEqual(toolbarBox!.y + toolbarBox!.height);
     if (width > 600) expect(applyBox!.x).toBeGreaterThan(headingBox!.x);
-    expect(applyBox!.y + applyBox!.height).toBeLessThanOrEqual(Math.min(dialogBox!.y + dialogBox!.height, 900));
+    expect(applyBox!.y + applyBox!.height).toBeLessThanOrEqual(
+      Math.min(dialogBox!.y + dialogBox!.height, 900),
+    );
     await page.screenshot({
       path: test.info().outputPath(`customer-${width}.png`),
       fullPage: true,
@@ -293,43 +494,70 @@ for (const width of [1440, 1280, 960, 390]) {
   });
 }
 
-for (const viewport of [{ width: 1280, height: 720 }, { width: 960, height: 540 }, { width: 390, height: 700 }]) {
-  test(`pricing editors retain usable table height at ${viewport.width}x${viewport.height}`, async ({ page }) => {
+for (const viewport of [
+  { width: 1280, height: 720 },
+  { width: 960, height: 540 },
+  { width: 390, height: 700 },
+]) {
+  test(`pricing editors retain usable table height at ${viewport.width}x${viewport.height}`, async ({
+    page,
+  }) => {
     await page.setViewportSize(viewport);
     await openWorkspace(page, false);
-    await page.getByRole('button', { name: 'Agencies', exact: true }).click();
-    await page.getByRole('button', { name: 'Manage child pricing', exact: true }).click();
-    const dialog = page.getByRole('dialog');
-    const input = dialog.getByLabel('Child cost coefficient: unlisted-model', { exact: true });
-    await input.fill('0.7800');
-    await expect(input).toHaveValue('0.7800');
-    const matrix = dialog.locator('.child-pricing-matrix-wrap');
+    await page.getByRole("button", { name: "Agencies", exact: true }).click();
+    await page.getByRole("button", { name: "Manage child pricing", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    const input = dialog.getByLabel("Child cost coefficient: unlisted-model", {
+      exact: true,
+    });
+    await input.fill("0.7800");
+    await expect(input).toHaveValue("0.7800");
+    const matrix = dialog.locator(".child-pricing-matrix-wrap");
     expect((await matrix.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(220);
-    await page.screenshot({ path: test.info().outputPath(`child-editor-${viewport.width}.png`), fullPage: true });
-    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
-    await page.getByRole('button', { name: 'Customers', exact: true }).click();
-    await page.getByRole('button', { name: 'Customer pricing', exact: true }).click();
-    await page.getByLabel('Select model: unlisted-model', { exact: true }).check();
-    await page.getByRole('button', { name: 'Increase/decrease sales prices', exact: true }).click();
-    const preview = page.getByRole('dialog').locator('.coefficient-adjust-preview');
+    await page.screenshot({
+      path: test.info().outputPath(`child-editor-${viewport.width}.png`),
+      fullPage: true,
+    });
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await page.getByRole("button", { name: "Customers", exact: true }).click();
+    await page.getByRole("button", { name: "Customer pricing", exact: true }).click();
+    await page.getByLabel("Select model: unlisted-model", { exact: true }).check();
+    await page
+      .getByRole("button", {
+        name: "Increase/decrease sales prices",
+        exact: true,
+      })
+      .click();
+    const preview = page.getByRole("dialog").locator(".coefficient-adjust-preview");
     expect((await preview.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(200);
-    await page.screenshot({ path: test.info().outputPath(`bulk-editor-${viewport.width}.png`), fullPage: true });
-    await page.getByRole('dialog').getByRole('button', { name: 'Apply to selected models', exact: true }).click();
-    await page.screenshot({ path: test.info().outputPath(`scaled-${viewport.width}.png`), fullPage: true });
+    await page.screenshot({
+      path: test.info().outputPath(`bulk-editor-${viewport.width}.png`),
+      fullPage: true,
+    });
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: "Apply to selected models", exact: true })
+      .click();
+    await page.screenshot({
+      path: test.info().outputPath(`scaled-${viewport.width}.png`),
+      fullPage: true,
+    });
   });
 }
 
-test('directory search submits server filters and clears them on reset', async ({ page }) => {
+test("directory search submits server filters and clears them on reset", async ({ page }) => {
   await openWorkspace(page, true);
-  for (const section of ['Agencies', 'Customers']) {
-    await page.getByRole('button', { name: section, exact: true }).click();
-    const search = page.getByRole('searchbox');
-    await search.fill('matching-account');
-    const request = page.waitForRequest((request) => new URL(request.url()).searchParams.get('search') === 'matching-account');
-    await search.press('Enter');
-    expect(new URL((await request).url()).searchParams.get('cursor')).toBe('');
-    await page.getByRole('button', { name: 'Reset', exact: true }).click();
-    await expect(search).toHaveValue('');
+  for (const section of ["Agencies", "Customers"]) {
+    await page.getByRole("button", { name: section, exact: true }).click();
+    const search = page.getByRole("searchbox");
+    await search.fill("matching-account");
+    const request = page.waitForRequest(
+      (request) => new URL(request.url()).searchParams.get("search") === "matching-account",
+    );
+    await search.press("Enter");
+    expect(new URL((await request).url()).searchParams.get("cursor")).toBe("");
+    await page.getByRole("button", { name: "Reset", exact: true }).click();
+    await expect(search).toHaveValue("");
   }
 });
 
@@ -357,7 +585,9 @@ test("child pricing uses the shared search and provider tabs without dropping un
   await expect(
     dialog.getByPlaceholder("Search models or providers", { exact: true }),
   ).toBeVisible();
-  const input = dialog.getByLabel("Child cost coefficient: unlisted-model", { exact: true });
+  const input = dialog.getByLabel("Child cost coefficient: unlisted-model", {
+    exact: true,
+  });
   await expect(dialog.getByText("Minimum child cost: 0.7500", { exact: true })).toHaveCount(2);
   await input.fill("0.7800");
   await dialog.getByPlaceholder("Search models or providers", { exact: true }).fill("unlisted");
@@ -368,8 +598,15 @@ test("child pricing uses the shared search and provider tabs without dropping un
   );
   await dialog.getByRole("button", { name: "Publish child pricing", exact: true }).click();
   const confirmDialog = page.getByRole("dialog").last();
-  const confirmButton = confirmDialog.getByRole("button", { name: "Publish child pricing", exact: true });
-  await expect(confirmDialog.locator(".toolbar").getByRole("button", { name: "Publish child pricing", exact: true })).toBeVisible();
+  const confirmButton = confirmDialog.getByRole("button", {
+    name: "Publish child pricing",
+    exact: true,
+  });
+  await expect(
+    confirmDialog
+      .locator(".toolbar")
+      .getByRole("button", { name: "Publish child pricing", exact: true }),
+  ).toBeVisible();
   await confirmButton.click();
   expect((await published).postDataJSON().model_cost_overrides).toEqual([
     { origin_model_name: "unlisted-model", settlement_bps: 7800 },
@@ -381,11 +618,24 @@ test("customer bulk adjustment saves once without a separate save click", async 
   await page.getByRole("button", { name: "Customers", exact: true }).click();
   await page.getByRole("button", { name: "Customer pricing", exact: true }).click();
   await page.getByLabel("Select model: unlisted-model", { exact: true }).check();
-  await page.getByRole("button", { name: "Increase/decrease sales prices", exact: true }).click();
-  const published = page.waitForRequest((request) => request.method() === "PUT" && request.url().endsWith("/customers/42/pricing/batch"));
-  await page.getByRole("dialog").getByRole("button", { name: "Apply to selected models", exact: true }).click();
+  await page
+    .getByRole("button", {
+      name: "Increase/decrease sales prices",
+      exact: true,
+    })
+    .click();
+  const published = page.waitForRequest(
+    (request) =>
+      request.method() === "PUT" && request.url().endsWith("/customers/42/pricing/batch"),
+  );
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Apply to selected models", exact: true })
+    .click();
   const request = await published;
-  expect(request.postDataJSON().models).toEqual([{ model_name: "unlisted-model", sales_bps: 8000 }]);
+  expect(request.postDataJSON().models).toEqual([
+    { model_name: "unlisted-model", sales_bps: 8000 },
+  ]);
   await expect(page.getByRole("heading", { name: /Customer sales pricing/ })).toHaveCount(0);
 });
 
@@ -478,7 +728,10 @@ test("publishing one agency price does not submit unchanged automatic or manual 
     (request) => request.method() === "POST" && request.url().endsWith("/pricing/sales/publish"),
   );
   await page.getByRole("button", { name: "Publish sales coefficients", exact: true }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "Publish sales coefficients", exact: true }).click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "Publish sales coefficients", exact: true })
+    .click();
   const payload = (await published).postDataJSON();
   expect(payload.model_sales_overrides).toEqual([
     { origin_model_name: "manual-model", sales_bps: 9500 },
@@ -507,14 +760,21 @@ for (const width of [1440, 390]) {
     }
     await dialog.getByLabel("Child cost coefficient: second-model", { exact: true }).fill("0.7600");
     await dialog.getByLabel("Select model: unlisted-model", { exact: true }).check();
-    await dialog.getByRole("button", { name: "Increase/decrease child cost", exact: true }).click();
+    await dialog
+      .getByRole("button", {
+        name: "Increase/decrease child cost",
+        exact: true,
+      })
+      .click();
     const adjust = page.locator(".coefficient-adjust-dialog");
     await expect(adjust.getByRole("button", { name: "From my cost", exact: true })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
     await expect(adjust.locator(".coefficient-adjust-next")).toHaveText("0.8000");
-    const applyBox = await adjust.getByRole("button", { name: "Apply to selected models", exact: true }).boundingBox();
+    const applyBox = await adjust
+      .getByRole("button", { name: "Apply to selected models", exact: true })
+      .boundingBox();
     expect(applyBox!.y + applyBox!.height).toBeLessThanOrEqual(1000);
     await adjust.getByRole("button", { name: "+0.1", exact: true }).click();
     await expect(adjust.locator(".coefficient-adjust-next")).toHaveText("0.9000");
@@ -526,7 +786,9 @@ for (const width of [1440, 390]) {
     });
     await adjust.getByRole("button", { name: "Apply to selected models", exact: true }).click();
     await expect(
-      dialog.getByLabel("Child cost coefficient: unlisted-model", { exact: true }),
+      dialog.getByLabel("Child cost coefficient: unlisted-model", {
+        exact: true,
+      }),
     ).toHaveValue("0.8000");
     await expect(
       dialog.getByLabel("Child cost coefficient: second-model", { exact: true }),

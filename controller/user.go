@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -53,7 +54,21 @@ func GetPasswordEncryptionKey(c *gin.Context) {
 }
 
 func Login(c *gin.Context) {
-	if !common.PasswordLoginEnabled {
+	passwordLogin(c, false)
+}
+
+// AgencyLogin resolves credentials on the server; root accounts retain the
+// platform's shared MFA and session policy before entering through agency SSO.
+func AgencyLogin(c *gin.Context) {
+	if !sameOriginWorkbenchRequest(c.Request) {
+		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "a same-origin request is required"})
+		return
+	}
+	passwordLogin(c, true)
+}
+
+func passwordLogin(c *gin.Context, agencyEntry bool) {
+	if !agencyEntry && !common.PasswordLoginEnabled {
 		common.ApiErrorI18n(c, i18n.MsgUserPasswordLoginDisabled)
 		return
 	}
@@ -84,7 +99,35 @@ func Login(c *gin.Context) {
 		Username: username,
 		Password: password,
 	}
-	err = user.ValidateAndFill()
+	if agencyEntry {
+		if len(strings.TrimSpace(username)) > 191 || len(password) > common.MaxAccountPasswordLength*utf8.UTFMax {
+			common.ApiErrorI18n(c, i18n.MsgUserUsernameOrPasswordError)
+			return
+		}
+		err = model.DB.Where("(username = ? OR email = ?) AND role = ?", strings.TrimSpace(username), strings.TrimSpace(username), common.RoleRootUser).First(&user).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorI18n(c, i18n.MsgDatabaseError)
+			return
+		}
+		// A root name is reserved even when its password or status is invalid.
+		// Never fall through to a same-named operator after failed root login.
+		if err == nil {
+			if !common.PasswordLoginEnabled {
+				common.ApiErrorI18n(c, i18n.MsgUserPasswordLoginDisabled)
+				return
+			}
+			if !common.ValidatePasswordAndHash(password, user.Password) || user.Status != common.UserStatusEnabled {
+				common.ApiErrorI18n(c, i18n.MsgUserUsernameOrPasswordError)
+				return
+			}
+		} else {
+			agencyhub.New(model.DB, model.LOG_DB, agencyhub.LoadConfig()).PasswordLogin(c, username, password)
+			return
+		}
+		c.Set("login_method", "password")
+	} else {
+		err = user.ValidateAndFill()
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, model.ErrDatabase):

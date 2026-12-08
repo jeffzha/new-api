@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/service/opsclient"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redis/v8"
@@ -130,4 +132,109 @@ func TestFeeRecoverySharesScheduleAndResumesSameCursor(t *testing.T) {
 	require.NoError(t, db.First(&fee, "connection = ?", cfg.Connection).Error)
 	require.NotNil(t, fee.Amount)
 	assert.Equal(t, "0.001746", *fee.Amount)
+}
+
+func TestMissingReceiptRecoveryAcrossDialects(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			oldDB, oldLogDB, oldType := model.DB, model.LOG_DB, common.MainDatabaseType()
+			t.Cleanup(func() {
+				model.DB, model.LOG_DB = oldDB, oldLogDB
+				common.SetMainDatabaseType(oldType)
+				model.ConfigureOpsFees(nil)
+			})
+			db := testDB(t, dialect)
+			model.DB, model.LOG_DB = db, db
+			require.NoError(t, db.AutoMigrate(&model.Log{}, &model.Task{}, &model.User{}, &model.Token{}))
+			require.NoError(t, model.MigrateOpsFees(db))
+			// These are local isolated database fixtures, never service identities.
+			require.NoError(t, db.Where("task_id = ?", "fee-recovery-task").Delete(&model.Task{}).Error)
+			now := time.Unix(1796702400, 0)
+			expression := `tier("base", u("output_seconds") * 0.003)`
+			snapshot := &billingexpr.BillingSnapshot{ExprString: expression, ExprHash: billingexpr.ExprHashString(expression), GroupRatio: 1, QuotaPerUnit: 500000, ExprVersion: 1, TaskUsageBilling: true, UsageFacts: map[string]any{"input_seconds": 0, "output_seconds": 2, "resolution": "480P"}}
+			task := model.Task{TaskID: "fee-recovery-task", UserId: 15, Quota: 3000, Status: model.TaskStatusSuccess, Properties: model.Properties{OriginModelName: "happywan"}, Data: []byte(`{"usage":{"input_video_duration":0,"output_video_duration":2,"duration":2}}`), PrivateData: model.TaskPrivateData{Execution: &model.TaskExecutionSnapshot{RequestID: "pending-video", TaskPlugin: &model.TaskPluginSnapshot{Key: "alibaba-happywan"}}, BillingContext: &model.TaskBillingContext{TieredSnapshot: snapshot}}}
+			require.NoError(t, db.Create(&task).Error)
+			logs := []model.Log{
+				{CreatedAt: now.Unix() - 200, Type: 2, UserId: 15, ModelName: "sample", RequestId: "other-scope", Other: `{"billing_scope":"project-other"}`},
+				{CreatedAt: now.Unix() - 190, Type: 2, UserId: 15, ModelName: "happywan", RequestId: "pending-video", Quota: 3000, Other: `{"task_id":"fee-recovery-task","settlement_stage":"preconsume"}`},
+				{CreatedAt: now.Unix() - 180, Type: 2, UserId: 15, ModelName: "sample", RequestId: "refund"},
+				{CreatedAt: now.Unix() - 170, Type: 2, UserId: 15, ModelName: "sample", RequestId: "unknown"},
+				{CreatedAt: now.Unix() - 160, Type: 2, UserId: 15, ModelName: "sample", RequestId: "racing"},
+			}
+			require.NoError(t, db.Create(&logs).Error)
+			require.NoError(t, db.Create(&model.OpsFeeSync{Connection: "missing", Cursor: "normal-feed-unchanged"}).Error)
+			calls := []string{}
+			ops := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				id := strings.TrimPrefix(r.URL.Path, "/api/v1/catalog/v1/charges/")
+				calls = append(calls, id)
+				switch id {
+				case "pending-video":
+					w.Write([]byte(`{"data":{"status":"pending"}}`))
+					return
+				case "unknown":
+					w.WriteHeader(404)
+					return
+				case "racing":
+					amount := "9.99"
+					require.NoError(t, db.Create(&model.OpsFee{Connection: "missing", RequestID: id, UserID: "15", Model: "sample", Amount: &amount, Status: "available", Currency: "CNY", ChargedAt: now.UTC().Format(time.RFC3339)}).Error)
+				}
+				raw, err := common.Marshal(map[string]any{"data": map[string]any{"requestId": id, "userId": "15", "status": "charged", "logFee": map[string]any{"requestId": id, "userId": "15", "model": "sample", "opsAmount": "1.25", "stationAmount": "0", "refundAmount": "1.25", "difference": "-1.25", "chargedAt": now.Add(-time.Minute).UTC().Format(time.RFC3339)}}})
+				require.NoError(t, err)
+				w.Write(raw)
+			}))
+			defer ops.Close()
+			cfg := Config{BaseURL: ops.URL, KeyID: "test", Secret: "local-fixture-only", Connection: "missing", Timeout: time.Second, MinRequestGap: 3 * time.Second}
+			blue, green := New(db, db, cfg), New(db, db, cfg)
+			blue.Now = func() time.Time { return now }
+			green.Now = blue.Now
+			require.NoError(t, blue.RecoverMissing(context.Background()))
+			assert.Equal(t, []string{"pending-video"}, calls)
+			require.NoError(t, green.RecoverMissing(context.Background()))
+			assert.Len(t, calls, 1, "another slot cannot bypass the shared recovery schedule")
+			var evidence []model.Log
+			require.NoError(t, db.Where("request_id NOT IN ?", []string{"other-scope", "pending-video", "refund", "unknown", "racing"}).Find(&evidence).Error)
+			require.Len(t, evidence, 1)
+			assert.Zero(t, evidence[0].Quota)
+			var facts map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(evidence[0].Other, &facts))
+			assert.Equal(t, "settle", facts["settlement_stage"])
+			assert.Equal(t, float64(2), facts["usage_facts"].(map[string]any)["seconds"])
+			assert.Equal(t, "480P", facts["usage_facts"].(map[string]any)["resolution"])
+			require.NoError(t, green.recoverTaskSettlement(context.Background(), &logs[1]))
+			var count int64
+			require.NoError(t, db.Model(&model.Log{}).Where("request_id = ?", evidence[0].RequestId).Count(&count).Error)
+			assert.EqualValues(t, 1, count, "retry must not create another settlement")
+			// Never certify an estimated charge when actual native usage disagrees.
+			task.Data = []byte(`{"usage":{"input_video_duration":0,"output_video_duration":3,"duration":3,"SR":480}}`)
+			require.NoError(t, db.Model(&task).Update("data", task.Data).Error)
+			require.NoError(t, green.recoverTaskSettlement(context.Background(), &logs[1]))
+			require.NoError(t, db.Model(&model.Log{}).Count(&count).Error)
+			assert.EqualValues(t, len(logs)+1, count)
+			task.Data = []byte(`{"usage":{"input_video_duration":0,"output_video_duration":2,"duration":2,"SR":480}}`)
+			require.NoError(t, db.Model(&task).Update("data", task.Data).Error)
+
+			for range 3 {
+				now = now.Add(30 * time.Second)
+				require.NoError(t, green.RecoverMissing(context.Background()))
+			}
+			assert.Equal(t, []string{"pending-video", "refund", "unknown", "racing"}, calls)
+			var fee model.OpsFee
+			require.NoError(t, db.First(&fee, "connection = ? AND request_id = ?", "missing", "refund").Error)
+			require.NotNil(t, fee.Amount)
+			assert.Equal(t, "1.25", *fee.Amount)
+			require.NotNil(t, fee.RefundAmount)
+			assert.Equal(t, "1.25", *fee.RefundAmount)
+			fee = model.OpsFee{}
+			require.NoError(t, db.First(&fee, "connection = ? AND request_id = ?", "missing", "racing").Error)
+			assert.Equal(t, "9.99", *fee.Amount, "later feed result wins")
+			require.NoError(t, db.Model(&model.OpsFee{}).Where("request_id = ?", "unknown").Count(&count).Error)
+			assert.Zero(t, count, "unknown cost must not become zero")
+			var state model.OpsFeeSync
+			require.NoError(t, db.First(&state, "connection = ?", "missing").Error)
+			assert.Equal(t, "normal-feed-unchanged", state.Cursor)
+			var stored model.Task
+			require.NoError(t, db.First(&stored, task.ID).Error)
+			assert.Equal(t, 3000, stored.Quota)
+		})
+	}
 }

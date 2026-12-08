@@ -18,7 +18,13 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Link } from '@tanstack/react-router'
-import { Loader2, LogIn, KeyRound } from 'lucide-react'
+import {
+  ArrowRight,
+  Loader2,
+  KeyRound,
+  UserRound,
+  LockKeyhole,
+} from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -38,8 +44,13 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from '@/components/ui/input-group'
 import { Label } from '@/components/ui/label'
-import { agencyLogin, login, wechatLoginByCode } from '@/features/auth/api'
+import { login, wechatLoginByCode } from '@/features/auth/api'
 import { LegalConsent } from '@/features/auth/components/legal-consent'
 import { OAuthProviders } from '@/features/auth/components/oauth-providers'
 import { loginFormSchema } from '@/features/auth/constants'
@@ -65,6 +76,7 @@ export function UserAuthForm({
   className,
   redirectTo,
   loginMode = 'platform',
+  onPendingChange,
   ...props
 }: AuthFormProps) {
   const { t } = useTranslation()
@@ -81,6 +93,10 @@ export function UserAuthForm({
   useEffect(() => () => passkeyOperation.current?.abort(), [])
   const [isWeChatDialogOpen, setIsWeChatDialogOpen] = useState(false)
   const [isWeChatSubmitting, setIsWeChatSubmitting] = useState(false)
+  const pending = isLoading || isPasskeyLoading || isWeChatSubmitting
+  useEffect(() => {
+    onPendingChange?.(pending)
+  }, [onPendingChange, pending])
   const [turnstileWidgetKey, setTurnstileWidgetKey] = useState(0)
   const legalConsentErrorMessage = t('Please agree to the legal terms first')
   const loginFailedMessage = t('Login failed')
@@ -109,8 +125,7 @@ export function UserAuthForm({
 
   const hasUserAgreement = Boolean(status?.user_agreement_enabled)
   const hasPrivacyPolicy = Boolean(status?.privacy_policy_enabled)
-  const requiresLegalConsent =
-    loginMode === 'platform' && (hasUserAgreement || hasPrivacyPolicy)
+  const requiresLegalConsent = hasUserAgreement || hasPrivacyPolicy
   const passkeyButtonDisabled =
     isPasskeyLoading ||
     !passkeySupported ||
@@ -170,35 +185,30 @@ export function UserAuthForm({
       return
     }
 
-    if (loginMode === 'platform' && !validateTurnstile()) return
+    if (!validateTurnstile()) return
 
     const submittedTurnstileToken = turnstileToken
-    if (loginMode === 'platform' && isTurnstileEnabled) {
+    if (isTurnstileEnabled) {
       setTurnstileToken('')
       setTurnstileWidgetKey((current) => current + 1)
     }
 
     setIsLoading(true)
     try {
-      if (loginMode === 'agency') {
-        const response = await agencyLogin(data.username, data.password)
-        if (!response.success) {
-          handleServerError(createServerError(response, loginFailedMessage))
-          return
-        }
-        form.setValue('password', '')
-        window.location.assign(redirectTo || getAgencyCenterUrl())
-        return
-      }
       const res = await login({
         username: data.username,
         password: data.password,
         turnstile: submittedTurnstileToken,
         passwordEncryptionEnabled: passwordLoginEncryptionEnabled,
+        agencyEntry: loginMode === 'agency',
       })
 
       if (res.success) {
         form.setValue('password', '')
+        if (res.data && 'auth_kind' in res.data) {
+          window.location.assign(getAgencyCenterUrl())
+          return
+        }
         if (await handleLoginResult(res.data, redirectTo)) {
           toast.success(t('Welcome back!'))
         }
@@ -375,19 +385,22 @@ export function UserAuthForm({
               render={({ field }) => (
                 <FormItem>
                   <FormLabel>{t('Account')}</FormLabel>
-                  <FormControl>
-                    <Input
-                      type='text'
-                      inputMode={loginMode === 'agency' ? 'text' : 'email'}
-                      autoComplete='username'
-                      placeholder={
-                        loginMode === 'agency'
-                          ? t('Enter agency account')
-                          : t('Enter your email')
-                      }
-                      {...field}
-                    />
-                  </FormControl>
+                  <InputGroup className='h-12 rounded-md'>
+                    <InputGroupAddon className='pl-3'>
+                      <UserRound aria-hidden='true' />
+                    </InputGroupAddon>
+                    <FormControl data-slot='input-group-control'>
+                      <InputGroupInput
+                        className='h-12'
+                        type='text'
+                        inputMode='text'
+                        autoComplete='username'
+                        placeholder={t('Enter your username or email')}
+                        disabled={pending}
+                        {...field}
+                      />
+                    </FormControl>
+                  </InputGroup>
                   <FormMessage />
                 </FormItem>
               )}
@@ -402,6 +415,12 @@ export function UserAuthForm({
                   <FormLabel>{t('Password')}</FormLabel>
                   <FormControl>
                     <PasswordInput
+                      className='[&_button]:size-11 [&_input]:h-12 [&_input]:rounded-md [&_input]:ps-10 [&_input]:pe-12'
+                      leadingIcon={
+                        <LockKeyhole aria-hidden='true' className='size-4' />
+                      }
+                      disabled={pending}
+                      autoComplete='current-password'
                       placeholder={t('Enter password')}
                       {...field}
                     />
@@ -422,15 +441,19 @@ export function UserAuthForm({
             {/* Submit Button */}
             <Button
               type='submit'
-              className='mt-2 w-full justify-center gap-2'
-              disabled={isLoading || (requiresLegalConsent && !agreedToLegal)}
+              className='mt-2 h-12 w-full justify-center gap-2 rounded-md'
+              disabled={pending || (requiresLegalConsent && !agreedToLegal)}
             >
-              {isLoading ? <Loader2 className='animate-spin' /> : <LogIn />}
               {t('Sign in')}
+              {isLoading ? (
+                <Loader2 className='animate-spin' />
+              ) : (
+                <ArrowRight aria-hidden='true' />
+              )}
             </Button>
 
             {/* Turnstile */}
-            {loginMode === 'platform' && isTurnstileEnabled && (
+            {isTurnstileEnabled && (
               <div className='mt-2'>
                 <Turnstile
                   key={turnstileWidgetKey}
@@ -443,14 +466,12 @@ export function UserAuthForm({
           </>
         )}
 
-        {loginMode === 'platform' && (
-          <LegalConsent
-            status={status}
-            checked={agreedToLegal}
-            onCheckedChange={setAgreedToLegal}
-            className='mt-1'
-          />
-        )}
+        <LegalConsent
+          status={status}
+          checked={agreedToLegal}
+          onCheckedChange={setAgreedToLegal}
+          className='mt-1'
+        />
 
         {!hasAlternativeLogin && alternativeLoginMethods}
       </form>

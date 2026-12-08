@@ -13,6 +13,7 @@ import (
 )
 
 type Config struct {
+	Scope                                                             string
 	BaseURL, KeyID, Secret, Connection                                string
 	ReceiptKeyID                                                      string
 	SharedLogConnection, SharedLogScope                               string

@@ -264,7 +264,7 @@ test("root creates an agency, acknowledges delivery and the operator must change
   await page.getByRole("button", { name: "Agencies", exact: true }).click();
   await page.getByRole("button", { name: "Create agency", exact: true }).click();
   await page.getByLabel("Agency name", { exact: true }).fill("Browser Created Agency");
-  await page.getByLabel("Operator username", { exact: true }).fill("browser-created-operator");
+  await page.getByLabel("Operator login email", { exact: true }).fill("browser-created-operator@example.test");
   await expect(page.getByLabel("Default sales coefficient", { exact: true })).toHaveCount(0);
   await expect(page.getByText("Pricing is inherited from the platform pricing policy after the agency is created.", { exact: true })).toBeVisible();
   const createResponse = page.waitForResponse(
@@ -314,7 +314,7 @@ test("root creates an agency, acknowledges delivery and the operator must change
   });
   const operator = await operatorContext.newPage();
   try {
-    await operatorLogin(operator, "browser-created-operator", temporaryPassword);
+    await operatorLogin(operator, "browser-created-operator@example.test", temporaryPassword);
     await expect(
       operator.getByText("Change your temporary password before continuing.", {
         exact: true,
@@ -331,6 +331,26 @@ test("root creates an agency, acknowledges delivery and the operator must change
   } finally {
     await operatorContext.close();
   }
+});
+
+test("operator creates a child agency with a valid login email", async ({ page }) => {
+  await operatorLogin(page);
+  await page.getByRole("button", { name: "Agencies", exact: true }).click();
+  await page.getByRole("button", { name: "Create child agency", exact: true }).click();
+  const form = page.getByRole("dialog", { name: "Create child agency", exact: true });
+  await form.getByLabel("Agency name", { exact: true }).fill("Email Child Agency");
+  const email = form.getByLabel("Operator login email", { exact: true });
+  await expect(email).toHaveAttribute("type", "email");
+  await email.fill("plain-username");
+  expect(await email.evaluate((input: HTMLInputElement) => input.checkValidity())).toBe(false);
+  await form.getByRole("button", { name: "Create child agency", exact: true }).click();
+  await expect(form).toBeVisible();
+  await email.fill("email-child-operator@example.test");
+  const created = page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/api/v1/children"));
+  await form.getByRole("button", { name: "Create child agency", exact: true }).click();
+  expect((await created).status()).toBe(201);
+  const delivery = page.getByRole("dialog", { name: "Child agency login details", exact: true });
+  await expect(delivery.getByLabel("Operator username", { exact: true })).toHaveValue("email-child-operator@example.test");
 });
 
 test("root publishes platform pricing and an operator manages direct-child and customer sales pricing", async ({
@@ -434,7 +454,7 @@ test("root publishes platform pricing and an operator manages direct-child and c
     await operator.getByRole("button", { name: "Create child agency", exact: true }).click();
     const createChild = operator.getByRole("dialog", { name: "Create child agency", exact: true });
     await createChild.getByLabel("Agency name", { exact: true }).fill("Browser Child Agency");
-    await createChild.getByLabel("Operator username", { exact: true }).fill("browser-child-operator");
+    await createChild.getByLabel("Operator login email", { exact: true }).fill("browser-child-operator@example.test");
     const createdChild = operator.waitForResponse((response) =>
       response.request().method() === "POST" && response.url().endsWith("/api/v1/children"),
     );
@@ -442,7 +462,7 @@ test("root publishes platform pricing and an operator manages direct-child and c
     expect((await createdChild).status()).toBe(201);
     await expect(createChild).toHaveCount(0);
     const delivery = operator.getByRole("dialog", { name: "Child agency login details", exact: true });
-    await expect(delivery.getByLabel("Operator username", { exact: true })).toHaveValue("browser-child-operator");
+    await expect(delivery.getByLabel("Operator username", { exact: true })).toHaveValue("browser-child-operator@example.test");
     await expect(delivery.getByLabel("Temporary password", { exact: true })).not.toHaveValue("");
     await delivery.getByRole("button", { name: "Copy password", exact: true }).click();
     await expect(delivery.getByRole("status")).toHaveText("Temporary password copied.");

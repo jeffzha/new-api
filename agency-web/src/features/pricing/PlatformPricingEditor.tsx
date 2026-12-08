@@ -1,19 +1,12 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+
 import { ActionIcon } from "../../components/Heading";
 import { ErrorNotice, Loading, Pager } from "../../components/ui";
 import { useQuery } from "../../lib/client";
 import { useMutation } from "../../lib/mutations";
 import { CoefficientAdjustDialog, type AdjustmentOutcome } from "./AdjustDialog";
-import { PublishReasonDialog } from "./PublishReasonDialog";
 import { ChannelPricingRows, type ChannelFilterOption } from "./ChannelFilter";
-import { ChannelFilterMenu, VendorMark, VendorTabs } from "./VendorFilter";
-import {
-  activeVendorKey,
-  buildVendorOptions,
-  matchesPricingSearch,
-  vendorKeyOf,
-} from "./vendorOptions";
 import {
   formatCoefficient,
   parseCoefficient,
@@ -21,11 +14,24 @@ import {
   type CoefficientAdjustmentError,
   type CoefficientAdjustmentRow,
 } from "./policy";
+import { PublishReasonDialog } from "./PublishReasonDialog";
 import { normalizePlatformPricing, type PlatformPriceRow, type PlatformPricing } from "./types";
+import { ChannelFilterMenu, VendorMark, VendorTabs } from "./VendorFilter";
+import {
+  activeVendorKey,
+  buildVendorOptions,
+  matchesPricingSearch,
+  vendorKeyOf,
+} from "./vendorOptions";
 
 type PlatformDraft = Record<
   string,
-  { channelCosts: Record<string, string>; platformCost: string; agencyCost: string; defaultSales: string }
+  {
+    channelCosts: Record<string, string>;
+    platformCost: string;
+    agencyCost: string;
+    defaultSales: string;
+  }
 >;
 
 type AdjustTarget = "agencyCost" | "defaultSales";
@@ -66,7 +72,26 @@ function PlatformPricingForm(props: { data: PlatformPricing; reload: () => void 
   const [selected, setSelected] = useState<string[]>([]);
   const [adjustTarget, setAdjustTarget] = useState<AdjustTarget | null>(null);
   const [rowErrors, setRowErrors] = useState<Record<string, CoefficientAdjustmentError>>({});
-  const [bulkResult, setBulkResult] = useState<{ updated: number; failed: number } | null>(null);
+  const [bulkResult, setBulkResult] = useState<{
+    updated: number;
+    failed: number;
+  } | null>(null);
+  // Keep historical prices in the publication payload, not in the active-route editor.
+  const activeItems = useMemo(
+    () =>
+      props.data.items.flatMap((row) => {
+        const channelCosts = row.channel_costs.filter((channel) => channel.available !== false);
+        if (channelCosts.length === 0) return [];
+        return [
+          {
+            ...row,
+            channel_costs: channelCosts,
+            channel_names: channelCosts.map((channel) => channel.channel_name),
+          },
+        ];
+      }),
+    [props.data.items],
+  );
   const [draft, setDraft] = useState<PlatformDraft>(() =>
     Object.fromEntries(
       props.data.items.map((row) => {
@@ -94,22 +119,26 @@ function PlatformPricingForm(props: { data: PlatformPricing; reload: () => void 
   );
   const channelOptions = useMemo<ChannelFilterOption[]>(() => {
     const map = new Map<string, ChannelFilterOption>();
-    for (const row of props.data.items) {
+    for (const row of activeItems) {
       for (const channel of row.channel_costs) {
         const id = String(channel.channel_id);
-        const entry = map.get(id) ?? { id, name: channel.channel_name, models: 0 };
+        const entry = map.get(id) ?? {
+          id,
+          name: channel.channel_name,
+          models: 0,
+        };
         entry.models += 1;
         map.set(id, entry);
       }
     }
     return [...map.values()].sort((left, right) => left.name.localeCompare(right.name));
-  }, [props.data.items]);
+  }, [activeItems]);
   const channelRows = useMemo(() => {
-    if (!channels.length) return props.data.items;
-    return props.data.items.filter((row) =>
+    if (!channels.length) return activeItems;
+    return activeItems.filter((row) =>
       row.channel_costs.some((channel) => channels.includes(String(channel.channel_id))),
     );
-  }, [channels, props.data.items]);
+  }, [channels, activeItems]);
   const vendorOptions = useMemo(
     () => buildVendorOptions(channelRows, t("Other providers")),
     [channelRows, t],
@@ -134,8 +163,15 @@ function PlatformPricingForm(props: { data: PlatformPricing; reload: () => void 
   const allPageSelected =
     pageRows.length > 0 && pageRows.every((row) => selected.includes(row.origin_model_name));
 
-  function update(model: string, key: "platformCost" | "agencyCost" | "defaultSales", value: string) {
-    setDraft((current) => ({ ...current, [model]: { ...current[model], [key]: value } }));
+  function update(
+    model: string,
+    key: "platformCost" | "agencyCost" | "defaultSales",
+    value: string,
+  ) {
+    setDraft((current) => ({
+      ...current,
+      [model]: { ...current[model], [key]: value },
+    }));
     setRowErrors((current) => dropRowError(current, model));
     setBulkResult(null);
   }
@@ -145,7 +181,10 @@ function PlatformPricingForm(props: { data: PlatformPricing; reload: () => void 
       ...current,
       [model]: {
         ...current[model],
-        channelCosts: { ...current[model].channelCosts, [String(channelID)]: value },
+        channelCosts: {
+          ...current[model].channelCosts,
+          [String(channelID)]: value,
+        },
       },
     }));
   }
@@ -212,7 +251,10 @@ function PlatformPricingForm(props: { data: PlatformPricing; reload: () => void 
       return next;
     });
     setRowErrors(outcome.errors);
-    setBulkResult({ updated: outcome.updated, failed: Object.keys(outcome.errors).length });
+    setBulkResult({
+      updated: outcome.updated,
+      failed: Object.keys(outcome.errors).length,
+    });
     setAdjustTarget(null);
     setSelected([]);
   }
@@ -226,12 +268,16 @@ function PlatformPricingForm(props: { data: PlatformPricing; reload: () => void 
           const hasAllChannelCosts = row.channel_costs.every(
             (channel) => (value.channelCosts[String(channel.channel_id)] ?? "").trim() !== "",
           );
-          const hasPlatformCost = row.channel_costs.length > 0 ? hasAllChannelCosts : value.platformCost.trim() !== "";
+          const hasPlatformCost =
+            row.channel_costs.length > 0 ? hasAllChannelCosts : value.platformCost.trim() !== "";
           const hasAgencyCost = value.agencyCost.trim() !== "";
           const confirmed = hasPlatformCost && hasAgencyCost;
-          const defaultSales = value.defaultSales.trim() === "" ? 10000 : parseCoefficient(value.defaultSales);
+          const defaultSales =
+            value.defaultSales.trim() === "" ? 10000 : parseCoefficient(value.defaultSales);
           if (row.channel_costs.length === 0) {
-            const platformCost = value.platformCost.trim() ? parseCoefficient(value.platformCost) : 0;
+            const platformCost = value.platformCost.trim()
+              ? parseCoefficient(value.platformCost)
+              : 0;
             const agencyCost = hasAgencyCost ? parseCoefficient(value.agencyCost) : 0;
             if (confirmed && defaultSales < agencyCost) {
               throw new Error(
@@ -280,8 +326,15 @@ function PlatformPricingForm(props: { data: PlatformPricing; reload: () => void 
         });
       await mutation.mutate(
         "/root/platform-pricing/publish",
-        { expected_revision: props.data.revision, model_prices: modelPrices, reason },
-        { action: "pricing.platform.publish", objectId: "platform_pricing:current" },
+        {
+          expected_revision: props.data.revision,
+          model_prices: modelPrices,
+          reason,
+        },
+        {
+          action: "pricing.platform.publish",
+          objectId: "platform_pricing:current",
+        },
       );
       setPublishOpen(false);
       props.reload();
@@ -305,7 +358,18 @@ function PlatformPricingForm(props: { data: PlatformPricing; reload: () => void 
           <ActionIcon name="refresh" />
           {t("Refresh")}
         </button>
-        <button className="button-icon" type="button" disabled={mutation.pending} onClick={() => { setError(null); setPublishOpen(true); }}><ActionIcon name="save" />{t("Publish platform pricing")}</button>
+        <button
+          className="button-icon"
+          type="button"
+          disabled={mutation.pending}
+          onClick={() => {
+            setError(null);
+            setPublishOpen(true);
+          }}
+        >
+          <ActionIcon name="save" />
+          {t("Publish platform pricing")}
+        </button>
       </div>
       <div className="pricing-search">
         <label className="search-field">
@@ -422,13 +486,21 @@ function PlatformPricingForm(props: { data: PlatformPricing; reload: () => void 
           onReset={() => setPage(0)}
         />
       )}
-      {props.data.items.length === 0 && (
+      {activeItems.length === 0 && (
         <p className="empty">{t("No enabled models or channels are currently available.")}</p>
       )}
-      {props.data.items.length > 0 && visible.length === 0 && (
+      {activeItems.length > 0 && visible.length === 0 && (
         <p className="empty">{t("No models match the current filters.")}</p>
       )}
-      {publishOpen && <PublishReasonDialog title={t("Publish platform pricing")} busy={mutation.pending} error={error} onClose={() => setPublishOpen(false)} onConfirm={(reason) => void publish(reason)} />}
+      {publishOpen && (
+        <PublishReasonDialog
+          title={t("Publish platform pricing")}
+          busy={mutation.pending}
+          error={error}
+          onClose={() => setPublishOpen(false)}
+          onConfirm={(reason) => void publish(reason)}
+        />
+      )}
       <ErrorNotice error={error} />
       {adjustTarget && (
         <CoefficientAdjustDialog
@@ -468,12 +540,21 @@ function PlatformPricingRow(props: {
   value: PlatformDraft[string];
   selected: boolean;
   toggle: (model: string) => void;
-  update: (model: string, key: "platformCost" | "agencyCost" | "defaultSales", value: string) => void;
+  update: (
+    model: string,
+    key: "platformCost" | "agencyCost" | "defaultSales",
+    value: string,
+  ) => void;
   updateChannelCost: (model: string, channelID: number, value: string) => void;
   pending: boolean;
 }) {
   const { t } = useTranslation();
-  const value = props.value ?? { channelCosts: {}, platformCost: "", agencyCost: "", defaultSales: "" };
+  const value = props.value ?? {
+    channelCosts: {},
+    platformCost: "",
+    agencyCost: "",
+    defaultSales: "",
+  };
   return (
     <ChannelPricingRows
       className={props.hasError ? "customer-pricing-row-error" : undefined}
@@ -491,12 +572,14 @@ function PlatformPricingRow(props: {
             name={props.row.vendor_name?.trim() || t("Other providers")}
           />
           <strong>{props.row.origin_model_name}</strong>
-          {props.pending && <span className="pricing-pending-badge">{t("Pending confirmation")}</span>}
+          {props.pending && (
+            <span className="pricing-pending-badge">{t("Pending confirmation")}</span>
+          )}
         </div>,
       ]}
       channels={props.row.channel_costs.map((channel) => ({
         id: channel.channel_id,
-        name: channel.available !== false ? channel.channel_name : `${channel.channel_name}（${t("Currently unavailable")}）`,
+        name: channel.channel_name,
         cost: (
           <input
             aria-label={`${t("My cost (coefficient)")}: ${props.row.origin_model_name} / ${channel.channel_name}`}
@@ -519,7 +602,9 @@ function PlatformPricingRow(props: {
           inputMode="decimal"
           placeholder="1.0000"
           value={value.platformCost}
-          onChange={(event) => props.update(props.row.origin_model_name, "platformCost", event.target.value)}
+          onChange={(event) =>
+            props.update(props.row.origin_model_name, "platformCost", event.target.value)
+          }
         />
       }
       trailing={[

@@ -64,7 +64,7 @@ export async function login(payload: LoginPayload): Promise<LoginResponse> {
       passwordFields = { password: payload.password }
     }
     const res = await api.post<LoginResponse>(
-      `/api/user/login?turnstile=${turnstile}`,
+      `/api/user/${payload.agencyEntry ? 'agency-login' : 'login'}?turnstile=${turnstile}`,
       {
         username: payload.username,
         ...passwordFields,

@@ -206,11 +206,68 @@ const catalog = {
   ],
 } as const
 
+const localizedCatalog = {
+  happywan: [
+    'Video generation · Standard',
+    ['Video', 'Multimodal', 'Standard'],
+    [
+      'Text and image to video',
+      'Multimodal references',
+      'Marketing and short films',
+    ],
+  ],
+  'happywan-prime': [
+    'Video generation · Fast',
+    ['Video', 'Multimodal', 'High speed generation'],
+    [
+      'Text and image to video',
+      'Multimodal references',
+      'Video drafts and iteration',
+    ],
+  ],
+  'fun-asr-flash-2026-06-15': [
+    'Audio · Speech recognition',
+    ['Audio', 'Transcription', 'High speed generation'],
+    ['Speech to text', 'Meeting transcripts', 'Subtitle preparation'],
+  ],
+  'qwen3-rerank': [
+    'Retrieval · Reranking',
+    ['Reranking', 'Relevance', 'RAG'],
+    ['Search result reranking', 'Knowledge retrieval', 'Relevance ranking'],
+  ],
+  'qwen3.7-text-embedding-flash': [
+    'Retrieval · Text embeddings',
+    ['Embeddings', 'Semantic search', 'Knowledge bases'],
+    ['Semantic search', 'Text similarity', 'Knowledge retrieval'],
+  ],
+  'doubao-seedream-5-0-lite': [
+    'Image generation · Lightweight',
+    ['Image', 'Seedream', 'Lightweight'],
+    ['Text to image', 'Creative assets', 'Product visuals'],
+  ],
+} as const
+
+const catalogAliases: Record<string, keyof typeof catalog> = {
+  'deepseek-v4-1-flash-1017': 'deepseek-v4.1-flash',
+  'deepseek-v4.1-flash-unit': 'deepseek-v4.1-flash',
+}
+
 export function getModelCatalogMetadata(
-  modelName?: string
+  modelName?: string,
+  translate: (key: string) => string = (key) => key
 ): ModelCatalogMetadata | undefined {
   if (!modelName) return undefined
-  const item = catalog[modelName as keyof typeof catalog]
+  const localized = localizedCatalog[modelName as keyof typeof localizedCatalog]
+  if (localized) {
+    const [category, tags, strengths] = localized
+    return {
+      category: translate(category),
+      tags: tags.map((tag) => translate(tag)),
+      strengths: strengths.map((strength) => translate(strength)),
+    }
+  }
+  const name = catalogAliases[modelName] ?? modelName
+  const item = catalog[name as keyof typeof catalog]
   if (!item) return undefined
   const [category, tags, strengths] = item
   return { category, tags: [...tags], strengths: [...strengths] }
@@ -221,9 +278,10 @@ export function getAllModelCatalogMetadata(): Record<
   ModelCatalogMetadata
 > {
   return Object.fromEntries(
-    Object.keys(catalog).map((modelName) => [
-      modelName,
-      getModelCatalogMetadata(modelName),
-    ])
+    [
+      ...Object.keys(catalog),
+      ...Object.keys(localizedCatalog),
+      ...Object.keys(catalogAliases),
+    ].map((modelName) => [modelName, getModelCatalogMetadata(modelName)])
   ) as Record<string, ModelCatalogMetadata>
 }

@@ -106,6 +106,11 @@ const MODEL_PROVIDER_RULES: readonly ModelProviderRule[] = [
   },
   { name: 'DeepSeek', icon: 'DeepSeek.Color', keywords: ['deepseek'] },
   {
+    name: 'Alibaba',
+    icon: 'AlibabaCloud.Color',
+    pattern: /(?:^|[/.:])happywan(?:$|[-_.:])/,
+  },
+  {
     name: 'Qwen',
     icon: 'Qwen.Color',
     keywords: ['qwen', 'qwq-', 'qvq-', 'tongyi', 'gte-'],

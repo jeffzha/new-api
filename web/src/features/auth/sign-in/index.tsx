@@ -17,10 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link, useSearch } from '@tanstack/react-router'
+import { Building2, ShieldCheck } from 'lucide-react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Button } from '@/components/ui/button'
 import { useStatus } from '@/hooks/use-status'
 import { getAgencyCenterUrl } from '@/lib/agency-center'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { AuthLayout } from '../auth-layout'
 import { TermsFooter } from '../components/terms-footer'
@@ -30,42 +34,73 @@ export function SignIn() {
   const { t } = useTranslation()
   const { redirect, mode } = useSearch({ from: '/(auth)/sign-in' })
   const { status } = useStatus()
+  const user = useAuthStore((state) => state.auth.user)
+  const [pending, setPending] = useState(false)
+  const agencyEntry = mode === 'agency'
+  const loginMode = agencyEntry ? 'agency' : 'platform'
+  let destination = redirect
+  if (agencyEntry) {
+    destination = '/agency/?platform_login=1'
+  }
 
   return (
-    <AuthLayout>
-      <div className='w-full space-y-8'>
-        <div className='space-y-2'>
-          <h2 className='text-center text-2xl font-semibold tracking-tight sm:text-left'>
-            {mode === 'agency' ? t('Agency Center') : t('Sign in')}
-          </h2>
-          {mode !== 'agency' &&
-            !status?.self_use_mode_enabled &&
-            status?.register_enabled !== false && (
-              <p className='text-muted-foreground text-left text-sm sm:text-base'>
-                {t("Don't have an account?")}{' '}
-                <Link
-                  to='/sign-up'
-                  className='hover:text-primary font-medium underline underline-offset-4'
-                >
-                  {t('Sign up')}
-                </Link>
-                .
-              </p>
+    <AuthLayout variant='sign-in'>
+      <div className='w-full space-y-6'>
+        <div className='space-y-5 pb-2'>
+          <span className='bg-primary/10 text-primary inline-flex size-12 shrink-0 items-center justify-center rounded-lg'>
+            {agencyEntry ? (
+              <Building2 aria-hidden='true' className='size-6' />
+            ) : (
+              <ShieldCheck aria-hidden='true' className='size-6' />
             )}
+          </span>
+          <div className='min-w-0 space-y-1.5'>
+            <h1 className='text-[28px] font-semibold tracking-normal'>
+              {agencyEntry ? t('Agency Center') : t('Sign in')}
+            </h1>
+            <p className='text-muted-foreground text-sm'>
+              {t('Welcome back!')}
+            </p>
+          </div>
         </div>
 
+        {agencyEntry && user?.role === 100 && (
+          <Button
+            variant='outline'
+            disabled={pending}
+            className='h-11 w-full gap-2'
+            onClick={() => window.location.assign(getAgencyCenterUrl(true))}
+          >
+            <ShieldCheck aria-hidden='true' />
+            {t('Continue with platform session')}
+          </Button>
+        )}
         <UserAuthForm
-          loginMode={mode === 'agency' ? 'agency' : 'platform'}
-          redirectTo={mode === 'agency' ? getAgencyCenterUrl() : redirect}
+          key={loginMode}
+          loginMode={loginMode}
+          redirectTo={destination}
+          onPendingChange={setPending}
         />
 
-        {mode !== 'agency' && (
-          <TermsFooter
-            variant='sign-in'
-            status={status}
-            className='text-center'
-          />
-        )}
+        {!agencyEntry &&
+          !status?.self_use_mode_enabled &&
+          status?.register_enabled !== false && (
+            <p className='text-muted-foreground border-t pt-5 text-center text-sm'>
+              {t("Don't have an account?")}{' '}
+              <Link
+                to='/sign-up'
+                className='text-primary font-medium underline-offset-4 hover:underline'
+              >
+                {t('Sign up')}
+              </Link>
+            </p>
+          )}
+
+        <TermsFooter
+          variant='sign-in'
+          status={status}
+          className='text-center'
+        />
       </div>
     </AuthLayout>
   )

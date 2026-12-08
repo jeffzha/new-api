@@ -361,6 +361,15 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	if adjustment.QuotaDelta == 0 {
 		logger.LogInfo(ctx, fmt.Sprintf("任务 %s 预扣费准确（%s，%s）",
 			task.TaskID, logger.LogQuota(adjustment.AppliedQuota), reason))
+		if task.Status == model.TaskStatusSuccess && !adjustment.TokenUnavailable {
+			other := taskBillingOther(task)
+			other.SetPublic("settlement_stage", "settle")
+			other.SetPublic("pre_consumed_quota", adjustment.AppliedQuota)
+			other.SetPublic("actual_quota", adjustment.AppliedQuota)
+			if err := model.RecordTaskSettlementEvidence(ctx, task, other); err != nil {
+				logger.LogError(ctx, "task settlement evidence failed: "+err.Error())
+			}
+		}
 		return
 	}
 	if adjustment.QuotaDelta < 0 && !adjustment.AgencyRefundCommitted {

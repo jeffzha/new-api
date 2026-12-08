@@ -99,6 +99,10 @@ const providers = [
   },
   { category: 'DeepSeek', models: ['deepseek-chat', 'deepseek'] },
   {
+    category: 'Alibaba',
+    models: ['happywan', 'happywan-prime', 'alibaba/happywan-prime', ' HappyWan '],
+  },
+  {
     category: 'Qwen',
     models: [
       'qwen3',
@@ -277,6 +281,7 @@ it.each([
   'wan',
   'aqa-extra',
   't2v-02',
+  'unhappywan-prime',
 ])('keeps unknown model %s in Other with the dot fallback', (model) => {
   expect(getModelCategory(model)).toBe('Other')
   const { container } = render(<ModelBadge modelName={model} />)

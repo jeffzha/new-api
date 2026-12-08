@@ -75,7 +75,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
   const isTokenBased = isTokenBasedModel(props.model)
   const tokenUnitLabel = tokenUnit === 'K' ? '1K' : '1M'
   const tags = parseTags(props.model.tags)
-  const catalogMetadata = getModelCatalogMetadata(props.model.model_name)
+  const catalogMetadata = getModelCatalogMetadata(props.model.model_name, t)
   const groups = props.model.enable_groups || []
   const endpoints = props.model.supported_endpoint_types || []
   const modelIconKey = props.model.icon || props.model.vendor_icon
@@ -348,12 +348,6 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
         </div>
       </div>
 
-      {/* Description */}
-      {(props.model.description || !catalogMetadata) && (
-        <p className='text-muted-foreground mt-2 line-clamp-1 flex-1 text-[13px] leading-relaxed sm:mt-4 sm:line-clamp-2 sm:min-h-[2.5rem]'>
-          {props.model.description || t('No description available.')}
-        </p>
-      )}
       {catalogMetadata && (
         <div className='mt-2 space-y-1.5 sm:mt-4'>
           <p className='text-primary/80 text-xs font-semibold'>
@@ -370,7 +364,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
               </Badge>
             ))}
           </div>
-          <p className='text-muted-foreground line-clamp-1 text-xs'>
+          <p className='text-muted-foreground text-xs leading-relaxed break-words'>
             {t('Best for')}: {catalogMetadata.strengths.join(' · ')}
           </p>
         </div>
@@ -412,7 +406,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
               {endpoints.length > 2 && <span>+{endpoints.length - 2}</span>}
             </div>
           )}
-          {tags.length > 0 && (
+          {!catalogMetadata && tags.length > 0 && (
             <div
               role='group'
               aria-label={t('Tags')}

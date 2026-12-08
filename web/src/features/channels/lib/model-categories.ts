@@ -73,6 +73,7 @@ const MODEL_CATEGORY_RULES: readonly ModelCategoryRule[] = [
   },
   { name: 'xAI', keywords: ['x-ai/', 'xai/', 'xai-', 'grok'] },
   { name: 'DeepSeek', keywords: ['deepseek'] },
+  { name: 'Alibaba', pattern: /(?:^|[/.:])happywan(?:$|[-_.:])/ },
   {
     name: 'Qwen',
     keywords: ['qwen', 'qwq-', 'qvq-', 'tongyi', 'gte-'],

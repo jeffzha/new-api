@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -538,6 +539,69 @@ type RecordTaskBillingLogParams struct {
 	Group     string
 	Other     *LogOther
 	NodeName  string // 任务发起节点；为空时回退当前节点
+}
+
+// RecordTaskSettlementEvidence publishes a successful zero-delta settlement.
+// The stable request identity and task lock make retries safe across slots.
+// It records facts only: no wallet, token, request count or quota is changed.
+func RecordTaskSettlementEvidence(ctx context.Context, task *Task, other *LogOther) error {
+	if task == nil || task.ID <= 0 || task.Status != TaskStatusSuccess || task.CNBillingKey != "" || task.PrivateData.OPSReservationGateway != "" || other == nil {
+		return nil
+	}
+	if DB == nil || LOG_DB == nil {
+		return errors.New("task settlement database is not initialized")
+	}
+	if scope := opsFeeScope(); scope != "" {
+		other.SetPublic("billing_scope", scope)
+	}
+	if execution := task.PrivateData.Execution; execution != nil && execution.RequestID != "" {
+		other.SetPublic("request_id", execution.RequestID)
+	}
+	identity := sha256.Sum256([]byte(fmt.Sprintf("%d:%s", task.ID, task.TaskID)))
+	log := &Log{RequestId: fmt.Sprintf("%x", identity), UserId: task.UserId,
+		Type: LogTypeConsume, ModelName: task.Properties.OriginModelName,
+		ChannelId: task.ChannelId, TokenId: task.PrivateData.TokenId, Group: task.Group,
+		CreatedAt: common.GetTimestamp(), Other: other.JSONString()}
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.OriginModelName != "" {
+		log.ModelName = bc.OriginModelName
+	}
+	log.Username, _ = GetUsernameById(task.UserId, false)
+	if token, err := GetTokenById(task.PrivateData.TokenId); err == nil {
+		log.TokenName = token.Name
+	}
+	inserted := false
+	err := DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// A write first also serializes SQLite, which has no FOR UPDATE.
+		if err := tx.Model(&Task{}).Where("id = ? AND user_id = ? AND status = ? AND quota = ?", task.ID, task.UserId, TaskStatusSuccess, task.Quota).
+			Update("quota", gorm.Expr("quota + 0")).Error; err != nil {
+			return err
+		}
+		var current Task
+		if err := lockForUpdate(tx).Select("id,quota,status,user_id,cn_billing_key").First(&current, task.ID).Error; err != nil {
+			return err
+		}
+		if current.Status != TaskStatusSuccess || current.Quota != task.Quota || current.UserId != task.UserId || current.CNBillingKey != "" {
+			return errors.New("task settlement changed")
+		}
+		logs := LOG_DB.WithContext(ctx)
+		if DB == LOG_DB {
+			logs = tx
+		}
+		var count int64
+		if err := logs.Model(&Log{}).Where("request_id = ?", log.RequestId).Count(&count).Error; err != nil || count > 0 {
+			return err
+		}
+		if err := logs.Create(log).Error; err != nil {
+			return err
+		}
+		inserted = true
+		return nil
+	})
+	if err == nil && inserted {
+		opsnotify.UsageCommitted(log.Id)
+		NotifyOpsFees()
+	}
+	return err
 }
 
 func RecordTaskBillingLog(params RecordTaskBillingLogParams) {

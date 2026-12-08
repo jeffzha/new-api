@@ -29,6 +29,7 @@ type Sender struct {
 	Client            *http.Client
 	Now               func() time.Time
 	Owner             string
+	FlushStats        bool
 }
 
 func New(db *gorm.DB, base, gateway, key string) (*Sender, error) {
@@ -38,7 +39,13 @@ func New(db *gorm.DB, base, gateway, key string) (*Sender, error) {
 		gateway == "" || key == "" || strings.ContainsAny(gateway+key, "\r\n") {
 		return nil, errors.New("invalid distributor delivery configuration")
 	}
-	return &Sender{DB: db, URL: strings.TrimRight(base, "/"), Gateway: gateway, Key: key, Now: time.Now, Owner: common.NewRequestId(),
+	flushStats := db.Migrator().HasTable(&model.AgencyOpsStatCheckpoint{})
+	if os.Getenv("OPS_DISTRIBUTOR_STATS_COALESCE") == "true" {
+		if err := model.ValidateAgencyOpsStatIndex(db); err != nil {
+			return nil, err
+		}
+	}
+	return &Sender{DB: db, URL: strings.TrimRight(base, "/"), Gateway: gateway, Key: key, Now: time.Now, Owner: common.NewRequestId(), FlushStats: flushStats,
 		Client: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			MaxConnsPerHost: 1, MaxIdleConnsPerHost: 1, IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: time.Second,
@@ -130,28 +137,63 @@ func (s *Sender) Run(ctx context.Context) {
 	}
 }
 
+func (s *Sender) claimLease(tx *gorm.DB, now int64) (bool, error) {
+	lease := model.AgencyOpsSenderLease{ID: 1}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&lease).Error; err != nil {
+		return false, err
+	}
+	claim := tx.Model(&model.AgencyOpsSenderLease{}).Where("id = ? AND (until_ms <= ? OR owner = ?)", 1, now, s.Owner).
+		Updates(map[string]any{"owner": s.Owner, "until_ms": now + 10000})
+	if claim.Error != nil || claim.RowsAffected == 1 {
+		return claim.RowsAffected == 1, claim.Error
+	}
+	// MySQL reports zero changed rows when the same owner renews at the
+	// same millisecond. Verify ownership instead of treating it as a loss.
+	err := tx.Where("id = ? AND owner = ? AND until_ms > ?", 1, s.Owner, now).First(&lease).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // Step uses short claim/ack transactions; all HTTP is between them. Each event
 // retains its ID on retry, including after a successful receive with a lost ACK.
 func (s *Sender) Step(ctx context.Context) (time.Duration, error) {
 	now := s.Now().UnixMilli()
+	if s.FlushStats {
+		var owner bool
+		err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var err error
+			owner, err = s.claimLease(tx, now)
+			return err
+		})
+		if err != nil {
+			return 30 * time.Second, err
+		}
+		if !owner {
+			return time.Second, nil
+		}
+		// The lease is durable, but its row lock is released before taking
+		// statistic locks. Each snapshot commits separately, so corrections
+		// involving multiple buckets cannot deadlock with a whole flush page.
+		statsCtx, cancel := context.WithTimeout(ctx, time.Second)
+		_, err = model.FlushAgencyOpsStats(s.DB.WithContext(statsCtx), now, false)
+		cancel()
+		if err != nil {
+			common.SysError("distributor daily-stat flush unavailable; checkpoints retained")
+		}
+	}
 	var leased []model.AgencyOpsEvent
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		lease := model.AgencyOpsSenderLease{ID: 1}
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&lease).Error; err != nil {
+		owner, err := s.claimLease(tx, now)
+		if err != nil {
 			return err
 		}
-		// Release after the HTTP request. Another producer with a new commit
-		// need not wait for an idle process's 30-second recovery check.
-		claim := tx.Model(&model.AgencyOpsSenderLease{}).Where("id = ? AND (until_ms <= ? OR owner = ?)", 1, now, s.Owner).
-			Updates(map[string]any{"owner": s.Owner, "until_ms": now + 10000})
-		if claim.Error != nil {
-			return claim.Error
-		}
-		if claim.RowsAffected != 1 {
+		if !owner {
 			return nil
 		}
 		var expired model.AgencyOpsEvent
-		err := tx.Where("status = ? AND lease_until <= ?", "leased", now).Order("lease_until").First(&expired).Error
+		err = tx.Where("status = ? AND lease_until <= ?", "leased", now).Order("lease_until").First(&expired).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}

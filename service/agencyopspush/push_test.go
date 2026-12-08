@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -155,7 +156,7 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			var driver gorm.Dialector
 			switch dialect {
 			case "sqlite":
-				driver = sqlite.Open("file:distributor-events?mode=memory&cache=shared")
+				driver = sqlite.Open(filepath.Join(t.TempDir(), "events.sqlite3") + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_txlock=immediate")
 			case "mysql":
 				dsn := os.Getenv("AGENCY_HUB_TEST_MYSQL_DSN")
 				if dsn == "" || os.Getenv("AGENCY_HUB_RUN_EXTERNAL_DB_TESTS") != "1" {
@@ -174,6 +175,9 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			pool, err := db.DB()
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = pool.Close() })
+			previousDatabase := common.MainDatabaseType()
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			t.Cleanup(func() { common.SetMainDatabaseType(previousDatabase) })
 			pool.SetMaxOpenConns(2)
 			t.Setenv("OPS_DISTRIBUTOR_EVENTS_ENABLED", "false")
 			require.NoError(t, db.Migrator().DropTable(model.AgencyModels()...))
@@ -187,10 +191,10 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			// Start with the released business schema and an existing fact, then
 			// upgrade twice without rewriting history or generating a full scan.
 			// The released schema uses these unchanged business models; only the
-			// three new event tables are excluded from the upgrade fixture.
+			// event/checkpoint tables are excluded from the upgrade fixture.
 			for _, table := range model.AgencyModels() {
 				switch table.(type) {
-				case *model.AgencyOpsEvent, *model.AgencyOpsObjectRevision, *model.AgencyOpsSenderLease:
+				case *model.AgencyOpsEvent, *model.AgencyOpsObjectRevision, *model.AgencyOpsSenderLease, *model.AgencyOpsStatCheckpoint:
 					continue
 				}
 				require.NoError(t, db.AutoMigrate(table), "released model %s", reflect.TypeOf(table))
@@ -529,6 +533,157 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			require.NoError(t, db.Where("payload LIKE ?", `%"kind":"source_credential"%`).Find(&credentialChanges).Error)
 			require.Len(t, credentialChanges, 1)
 			assert.NotContains(t, credentialChanges[0].Payload, operator.PasswordHash)
+			// Daily totals may coalesce, but individual usage/refunds remain facts.
+			require.NoError(t, db.Where("id > ?", 0).Delete(&model.AgencyOpsEvent{}).Error)
+			t.Setenv("OPS_DISTRIBUTOR_STATS_COALESCE", "false")
+			stat := model.AgencyDailyStat{StatDate: "2026-12-08", AgencyID: agency, ModelKey: "model", CurrencyCode: "CNY", BillingSource: "wallet", Calls: 1, ChargedQuota: 100, Revision: 1}
+			require.NoError(t, db.Create(&stat).Error)
+			require.NoError(t, db.Model(&model.AgencyOpsEvent{}).Count(&count).Error)
+			assert.EqualValues(t, 1, count, "default preserves immediate snapshots")
+			require.NoError(t, db.Where("id > ?", 0).Delete(&model.AgencyOpsEvent{}).Error)
+			t.Setenv("OPS_DISTRIBUTOR_STATS_COALESCE", "true")
+			require.NoError(t, db.Model(&stat).Updates(map[string]any{"calls": 2, "charged_quota": 200, "commission_micros": 20, "revision": 2}).Error)
+			var marker model.AgencyOpsStatCheckpoint
+			require.NoError(t, db.First(&marker, "stat_id = ?", stat.ID).Error)
+			deadline := marker.DueAtMS
+			require.NoError(t, db.Model(&stat).Updates(map[string]any{"calls": 3, "charged_quota": 250, "commission_micros": 25, "reversal_micros": 5, "revision": 3}).Error)
+			require.NoError(t, db.First(&marker, "stat_id = ?", stat.ID).Error)
+			assert.Equal(t, deadline, marker.DueAtMS, "sustained activity never moves the first deadline")
+			require.NoError(t, db.Model(&model.AgencyOpsEvent{}).Count(&count).Error)
+			assert.Zero(t, count)
+			rollback := errors.New("rollback fixture")
+			err = db.Transaction(func(tx *gorm.DB) error {
+				if err := tx.Model(&stat).Updates(map[string]any{"calls": 99, "revision": 99}).Error; err != nil {
+					return err
+				}
+				return rollback
+			})
+			require.ErrorIs(t, err, rollback)
+			emitted, err := model.FlushAgencyOpsStats(db, deadline-1, false)
+			require.NoError(t, err)
+			assert.Zero(t, emitted)
+			err = db.Transaction(func(tx *gorm.DB) error {
+				_, err := model.FlushAgencyOpsStats(tx, deadline, false)
+				if err != nil {
+					return err
+				}
+				return rollback
+			})
+			require.ErrorIs(t, err, rollback)
+			require.NoError(t, db.First(&marker, "stat_id = ?", stat.ID).Error)
+			t.Setenv("OPS_DISTRIBUTOR_EVENTS_ENABLED", "false")
+			_, err = model.FlushAgencyOpsStats(db, deadline, false)
+			require.Error(t, err, "a disabled capture cannot delete pending checkpoints")
+			t.Setenv("OPS_DISTRIBUTOR_EVENTS_ENABLED", "true")
+			// New sender object models restart; the marker alone recovers the work.
+			snapshots := map[string]string{}
+			requests := 0
+			server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var batch struct {
+					Events []map[string]any `json:"events"`
+				}
+				require.NoError(t, common.DecodeJson(r.Body, &batch))
+				var ids []string
+				for _, event := range batch.Events {
+					id := event["eventId"].(string)
+					encoded, err := common.Marshal(event)
+					require.NoError(t, err)
+					if old, exists := snapshots[id]; exists {
+						assert.Equal(t, old, string(encoded), "lost ACK retries must not rewrite an event")
+					}
+					snapshots[id] = string(encoded)
+					ids = append(ids, id)
+				}
+				requests++
+				if requests == 1 {
+					require.Len(t, batch.Events, 1)
+					record := batch.Events[0]["record"].(map[string]any)
+					assert.Equal(t, float64(3), record["calls"])
+					assert.Equal(t, float64(250), record["charged_quota"])
+					assert.Equal(t, float64(25), record["commission_micros"])
+					assert.Equal(t, float64(5), record["reversal_micros"])
+					require.NoError(t, db.Model(&stat).Updates(map[string]any{"calls": 4, "charged_quota": 300, "revision": 4}).Error)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				encoded, err := common.Marshal(map[string]any{"data": map[string]any{"accepted": ids, "durable": true}})
+				require.NoError(t, err)
+				_, _ = w.Write(encoded)
+			})
+			restarted := *sender
+			now = time.UnixMilli(deadline)
+			require.NoError(t, db.Model(&model.AgencyOpsSenderLease{}).Where("id = ?", 1).Updates(map[string]any{"owner": "another-instance", "until_ms": deadline + 10000}).Error)
+			_, err = restarted.Step(t.Context())
+			require.NoError(t, err)
+			assert.Empty(t, snapshots, "only the current lease owner may flush or send")
+			require.NoError(t, db.First(&marker, "stat_id = ?", stat.ID).Error)
+			require.NoError(t, db.Model(&model.AgencyOpsSenderLease{}).Where("id = ?", 1).Update("until_ms", 0).Error)
+			_, err = restarted.Step(t.Context())
+			require.NoError(t, err)
+			now = now.Add(3 * time.Second)
+			require.NoError(t, db.Model(&model.AgencyOpsStatCheckpoint{}).Where("stat_id = ?", stat.ID).Update("due_at_ms", now.UnixMilli()).Error)
+			_, err = restarted.Step(t.Context())
+			require.NoError(t, err)
+			assert.Len(t, snapshots, 2, "coalescing keeps the latest state after a concurrent change")
+			require.NoError(t, db.First(&stat, stat.ID).Error)
+			assert.EqualValues(t, 4, stat.Calls)
+			assert.EqualValues(t, 300, stat.ChargedQuota)
+			assert.EqualValues(t, 5, stat.ReversalMicros)
+			// Closing the feature still drains retained work with the new sender.
+			require.NoError(t, db.Model(&stat).Updates(map[string]any{"calls": 5, "revision": 5}).Error)
+			t.Setenv("OPS_DISTRIBUTOR_STATS_COALESCE", "false")
+			emitted, err = model.FlushAgencyOpsStats(db, time.Now().UnixMilli(), true)
+			require.NoError(t, err)
+			assert.Equal(t, 1, emitted)
+			emitted, err = model.FlushAgencyOpsStats(db, time.Now().UnixMilli(), true)
+			require.NoError(t, err)
+			assert.Zero(t, emitted)
+			// Independent flushers must publish the same dirty aggregate once.
+			t.Setenv("OPS_DISTRIBUTOR_STATS_COALESCE", "true")
+			require.NoError(t, db.Model(&stat).Updates(map[string]any{"calls": 6, "revision": 6}).Error)
+			start := make(chan struct{})
+			results := make(chan int, 2)
+			errors := make(chan error, 2)
+			var workers sync.WaitGroup
+			if dialect != "sqlite" {
+				pool.SetMaxOpenConns(2)
+			}
+			for range 2 {
+				workers.Go(func() {
+					<-start
+					n, err := model.FlushAgencyOpsStats(db.Session(&gorm.Session{NewDB: true}), now.UnixMilli(), true)
+					results <- n
+					errors <- err
+				})
+			}
+			close(start)
+			workers.Wait()
+			pool.SetMaxOpenConns(1)
+			require.NoError(t, <-errors)
+			require.NoError(t, <-errors)
+			assert.Equal(t, 1, (<-results)+(<-results))
+			// A broken derived-stat marker cannot hold unrelated facts hostage.
+			require.NoError(t, db.Create(&model.AgencyOpsStatCheckpoint{StatID: stat.ID + 999, DueAtMS: 1}).Error)
+			beforeRequests := requests
+			require.NoError(t, db.Model(&fact).Update("charged_quota", 80).Error)
+			_, err = restarted.Step(t.Context())
+			require.NoError(t, err)
+			assert.Greater(t, requests, beforeRequests)
+			require.NoError(t, db.Model(&model.AgencyOpsStatCheckpoint{}).Where("stat_id = ?", stat.ID+999).Count(&count).Error)
+			assert.EqualValues(t, 1, count, "failed snapshot is retained for repair")
+			require.NoError(t, db.Delete(&model.AgencyOpsStatCheckpoint{}, "stat_id = ?", stat.ID+999).Error)
+			require.NoError(t, model.ValidateAgencyOpsStatIndex(db))
+			require.NoError(t, db.Migrator().DropIndex(&model.AgencyOpsStatCheckpoint{}, "idx_agency_ops_stat_due"))
+			require.NoError(t, db.Exec("CREATE INDEX idx_agency_ops_stat_due ON agency_hub_ops_stat_checkpoints(stat_id)").Error)
+			require.Error(t, model.MigrateAgency(db), "conflicting indexes block preparation")
+			require.NoError(t, db.Migrator().DropIndex(&model.AgencyOpsStatCheckpoint{}, "idx_agency_ops_stat_due"))
+			if dialect != "mysql" {
+				require.NoError(t, db.Exec("CREATE INDEX idx_agency_ops_stat_due ON agency_hub_ops_stat_checkpoints(due_at_ms,stat_id) WHERE due_at_ms > 0").Error)
+				require.Error(t, model.MigrateAgency(db), "a partial index cannot cover every dirty marker")
+				require.NoError(t, db.Migrator().DropIndex(&model.AgencyOpsStatCheckpoint{}, "idx_agency_ops_stat_due"))
+			}
+			require.NoError(t, model.MigrateAgency(db))
+			require.NoError(t, model.MigrateAgency(db))
 			var version string
 			if dialect == "sqlite" {
 				require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)

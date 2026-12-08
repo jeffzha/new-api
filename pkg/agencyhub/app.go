@@ -344,6 +344,11 @@ func (a *App) agencySchemaStatus() (gin.H, error) {
 		!a.db.Migrator().HasIndex(&model.AgencyReconciliationIssue{}, "uidx_agency_reconcile_active") {
 		missingIndexes = append(missingIndexes, "uidx_agency_reconcile_active")
 	}
+	if a.db.Migrator().HasTable(&model.AgencyOpsStatCheckpoint{}) {
+		if err := model.ValidateAgencyOpsStatIndex(a.db); err != nil {
+			missingIndexes = append(missingIndexes, "idx_agency_ops_stat_due")
+		}
+	}
 	for _, spec := range []struct {
 		item  any
 		index string

@@ -216,6 +216,9 @@ func agencyOpsSafeAudit(value any) any {
 // CaptureAgencyOpsRecordTx accepts only the explicit fact types below. It does
 // not commit, contact OPS, or change any existing financial writer.
 func CaptureAgencyOpsRecordTx(tx *gorm.DB, value any) error {
+	if stat, ok := value.(*AgencyDailyStat); ok && os.Getenv("OPS_DISTRIBUTOR_EVENTS_ENABLED") == "true" {
+		return captureAgencyOpsStatTx(tx, stat)
+	}
 	return captureAgencyOpsRecordTx(tx, value, nil, false)
 }
 

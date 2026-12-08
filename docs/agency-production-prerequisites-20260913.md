@@ -1,5 +1,21 @@
 # 代理商正式发布前置修复与演练记录
 
+## 每日累计统计合并发送（2026-12-08，本地开发，未上线）
+
+`OPS_DISTRIBUTOR_STATS_COALESCE=true` 才启用，默认保持原来逐次快照。仅合并 `dailyStats` 的累计统计事件；逐笔 usage、退款、资金分摊、佣金和提现事实不变。每个统计行在业务事务内登记一个持久待发送标记，第一次更新后 30 秒到期，后续更新不推迟原期限。发送时从数据库读取最新完整累计值，写入原不可变事件队列后才删除标记；标记、统计及 outbox 的事务回滚/重启恢复均受保护。已发送或待重试事件不会被改写。
+
+发送租约 owner 每次最多整理 10 行，HTTP 仍在事务外。兼容发送器在关闭合并开关后继续排空已有标记。单条统计整理失败保留标记并记录脱敏错误，不阻塞原逐笔事件的发送；需人工检查持续失败原因，不自动丢弃。30 秒是合并窗口，并非交付时限：恢复轮询、队列积压和既有 CPU 保护会进一步延迟汇总；关系、价格、逐笔费用的原同步逻辑不改。
+
+部署准备须确认同区域 Agency 数据库，并通过原 `agency-hub migrate` 显式准备新表及下列索引，普通 HTTP 启动不建表。先升级该区域全部统计 writer/发送器和桥接，确认 Hub readiness、索引定义、原逐笔发送正常，最后按区域启用开关；不得让未升级程序无法识别待发送标记。此流程未在生产执行。
+
+回退旧程序前先关闭合并但保留 `OPS_DISTRIBUTOR_EVENTS_ENABLED=true` 和兼容发送器。本机桥接 stdin 分页执行 `action=events-stats-flush, statsForce=true`，每页最多 10 条，直到 `emitted=0`；复核标记数量为零、原 outbox 正常送达及 OPS 累计值一致，再回退。默认 `statsForce=false` 只处理到期标记。桥接输入为 JSON、无公网入口，不新增账号，不修改钱包。
+
+本地三库专项覆盖新库/代表性旧库升级、连续准备、错误索引拒绝、业务与 outbox 回滚、重启恢复、多连接并发、丢失 ACK 重试及关闭后排空。OPS 真实 PostgreSQL 使用本版本 Gateway 桥接验证累计字段、信封版本递增、记录内部 revision 跳号、新版先到旧版后到、幂等和财务流水不变。生产数据量、汇总延迟和节省比例尚未测定，不把这项结果等同整个同步精简计划完成。
+
+发送器先在独立短事务取得持久租约，释放租约行锁后逐条提交统计；每次自动整理另有 1 秒上下文上限，失败标记保留，正常逐笔队列继续处理。避免一个整理页同时持有多个统计桶锁；不持锁等待 HTTP。MySQL 同 owner 同毫秒续租的零 changed-rows 另核对实际 ownership，防止误判丢租。最终三库均重测通过，包含非 owner 不整理/不发送。
+
+最终基线已刷新至产品远程 `f682183642bc18d3d2c7d8c2ab462f13ee08ffee`，并保留其充值来源迁移与索引校验；OPS 基线为 `49ec202baaacbdd8b6ad66a6756a61c1e0f7b769`。合并后重跑真实 SQLite 3.50.4、MySQL 8.4.6、PostgreSQL 16.16 的 `service/agencyopspush`、聚合 `pkg/agencyhub` 和 OPS `internal/agencysource ./internal/agency ./internal/agencymig`（含真实桥接）均通过；两后端 `go build ./...`、受影响包 `go vet` 与索引规则源码检查通过。测试使用隔离夹具、没有生产连接。证据保存于本机 `D:/DevCache/product-sync-stats-20261208-verification/`；本节仅源码/本地验证，不是发布回执。
+
 ## 产品同步正文归档（2026-12-07，尚未上线）
 
 此节覆盖新增的本地桥接动作 `events-retention-read`、`events-retention-compact`、`events-retention-restore`，不改变下方历史发布记录。产品聚合和产品 OPS 使用同批兼容读取版本；未在联通/项目分支交付，也未整理线上数据。

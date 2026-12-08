@@ -20,6 +20,7 @@ import (
 )
 
 type request struct {
+	StatsForce        bool                                 `json:"statsForce"`
 	RetentionBeforeMS int64                                `json:"retentionBeforeMs"`
 	RetentionAfterID  int64                                `json:"retentionAfterId"`
 	RetentionApply    bool                                 `json:"retentionApply"`
@@ -70,7 +71,7 @@ func run() error {
 	if err := common.DecodeJson(io.LimitReader(os.Stdin, 2<<20), &input); err != nil {
 		return err
 	}
-	review := input.Action == "events-retention-restore" || input.Action == "events-retention-read" || input.Action == "events-retention-compact" || input.Action == "events-review" || input.Action == "events-review-ack" || input.Action == "withdrawal-create" || input.Action == "withdrawal-action" || input.Action == "identity" || input.Action == "reconciliation-read" || input.Action == "platform-read" || input.Action == "platform-apply"
+	review := input.Action == "events-stats-flush" || input.Action == "events-retention-restore" || input.Action == "events-retention-read" || input.Action == "events-retention-compact" || input.Action == "events-review" || input.Action == "events-review-ack" || input.Action == "withdrawal-create" || input.Action == "withdrawal-action" || input.Action == "identity" || input.Action == "reconciliation-read" || input.Action == "platform-read" || input.Action == "platform-apply"
 	many := input.Action == "read-many" || input.Action == "directory-read" || input.Action == "customers-read" || input.Action == "payout-read" || input.Action == "distributor-provision" || input.Action == "credential-apply" || review
 	if (input.AgencyID <= 0 && !many) || (!review && input.Action != "read" && input.Action != "read-many" && input.Action != "apply" && input.Action != "directory-read" && input.Action != "directory-apply" && input.Action != "customers-read" && input.Action != "customer-transfer" && input.Action != "payout-read" && input.Action != "payout-apply" && input.Action != "customer-provision" && input.Action != "distributor-provision" && input.Action != "credential-apply") || len(input.Customers) > 1000 || len(input.Children) > 1000 {
 		return fmt.Errorf("invalid bounded bridge request")
@@ -119,6 +120,10 @@ func run() error {
 			result, e = agencyhub.ReadOpsReconciliation(tx, input.RootUserID, input.IssueID, input.BeforeID)
 			return e
 		}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	} else if input.Action == "events-stats-flush" {
+		var count int
+		count, err = model.FlushAgencyOpsStats(model.DB.WithContext(ctx), time.Now().UnixMilli(), input.StatsForce)
+		result = map[string]any{"emitted": count}
 	} else if input.Action == "events-retention-restore" {
 		var count int
 		var next int64

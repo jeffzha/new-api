@@ -20,6 +20,11 @@ func MigrateAgency(db *gorm.DB) error {
 	if db == nil {
 		return errors.New("agency migration: nil database")
 	}
+	if db.Migrator().HasIndex(&AgencyOpsStatCheckpoint{}, "idx_agency_ops_stat_due") {
+		if err := ValidateAgencyOpsStatIndex(db); err != nil {
+			return err
+		}
+	}
 	models := AgencyModels()
 	if db.Migrator().HasTable(&AgencyRechargeProvenance{}) {
 		if err := validateRechargeProvenanceIndexes(db, false); err != nil {
@@ -42,6 +47,9 @@ func MigrateAgency(db *gorm.DB) error {
 		return fmt.Errorf("agency migration: %w", err)
 	}
 	if err := validateRechargeProvenanceIndexes(db, true); err != nil {
+		return err
+	}
+	if err := ValidateAgencyOpsStatIndex(db); err != nil {
 		return err
 	}
 	if err := MigrateAgencyConsumerPrefix(db); err != nil {

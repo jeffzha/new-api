@@ -38,12 +38,13 @@ type page struct {
 }
 
 type Worker struct {
-	Config      Config
-	DB, LogDB   *gorm.DB
-	Client      *opsclient.Client
-	Owner       string
-	Now         func() time.Time
-	nextRequest time.Time
+	Config         Config
+	DB, LogDB      *gorm.DB
+	Client         *opsclient.Client
+	recoveryClient *opsclient.Client
+	Owner          string
+	Now            func() time.Time
+	nextRequest    time.Time
 }
 
 // Optional bindings attach in-process receipt readers without coupling the fee
@@ -66,12 +67,16 @@ func StartConfigured(ctx context.Context, bindings ...func(Config, *model.OpsFee
 	if err := w.Client.EnableReadBudget(); err != nil {
 		return err
 	}
+	if err := w.recoveryClient.EnableReadBudget(); err != nil {
+		return err
+	}
 	sharePush.Store(nil)
 	runtime := &model.OpsFeeRuntime{Connection: c.Connection, Since: c.Since, SharedLogConnection: c.SharedLogConnection, SharedLogScope: c.SharedLogScope}
 	runtime.ShareResults = shareResults(ctx, c)
 	for _, bind := range bindings {
 		bind(c, runtime)
 	}
+	w.Config.Scope = runtime.Scope
 	model.ConfigureOpsFees(runtime)
 	receiptConfig.Store(&c)
 	go w.Run(ctx)
@@ -91,10 +96,25 @@ func New(db, logDB *gorm.DB, c Config) *Worker {
 	if _, e := rand.Read(owner); e != nil {
 		panic(e)
 	}
-	return &Worker{Config: c, DB: db, LogDB: logDB, Owner: hex.EncodeToString(owner), Now: time.Now, Client: opsclient.New(c.BaseURL, c.KeyID, c.Secret, c.Timeout)}
+	return &Worker{Config: c, DB: db, LogDB: logDB, Owner: hex.EncodeToString(owner), Now: time.Now, Client: opsclient.New(c.BaseURL, c.KeyID, c.Secret, c.Timeout), recoveryClient: opsclient.New(c.BaseURL, c.KeyID, c.Secret, c.Timeout)}
 }
 
 func (w *Worker) Run(ctx context.Context) {
+	// Recovery must not delay the normal five-second incremental fee reader.
+	go func() {
+		timer := time.NewTicker(30 * time.Second)
+		defer timer.Stop()
+		for {
+			if err := w.RecoverMissing(ctx); err != nil && ctx.Err() == nil {
+				common.SysError("OPS missing fee recovery unavailable")
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+		}
+	}()
 	for ctx.Err() == nil {
 		wait, err := w.Step(ctx)
 		if err != nil {

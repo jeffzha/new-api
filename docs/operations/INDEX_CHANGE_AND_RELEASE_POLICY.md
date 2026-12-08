@@ -2,6 +2,8 @@
 
 ## 每日统计待发送标记（2026-12-08，产品独立开发分支，未部署）
 
+- `cmd/agency-stats-prepare` 是本版本独立准备入口：只处理标记表及其缺失索引，校验已有定义，PostgreSQL 使用事务级维护锁和 500ms 锁超时；不迁移其他业务表、不启动后台服务。缺失才创建，连续运行校验并跳过。正式发布仍需保存目标目录核验回执。
+
 - 归属：聚合同区域 Agency 数据库；SQLite、MySQL、PostgreSQL。日志库及 OPS 数据库不适用。`model/agency_ops_stats.go` 的 ORM 模型创建 `agency_hub_ops_stat_checkpoints`，主键 `stat_id`；非唯一索引 `idx_agency_ops_stat_due(due_at_ms,stat_id)`，无过滤条件，用于每批最多 10 条到期标记的有序读取。
 - 通过显式 `MigrateAgency` 准备，已有同名错误定义立即失败，正确索引只校验并跳过，不 DROP/CREATE。`ValidateAgencyOpsStatIndex` 校验列顺序及唯一性；PostgreSQL 直接核对真实目录的 valid/ready、表达式和谓词。Hub readiness 与启用合并的发送器均接入检查；原健康服务不因准备失败下线。
 - 本地验证：SQLite 3.50.4、MySQL 8.4.6、PostgreSQL 16.16，`go test ./service/agencyopspush -count=1 -v`，外部连接显式指向隔离测试库。覆盖新建、升级、重复准备、冲突阻断及并发正确性。仅本地数据库实际创建/删除夹具索引；线上未执行，无线上 ready 回执。发布时仍须记录目标库标识、源码/定义哈希、检查时间、新建/跳过和复核结果，不能使用本地结果替代。

@@ -63,12 +63,16 @@ describe('authentication redirect validation', () => {
     expect(sanitizeAuthRedirect('/dashboard', 'file:///tmp/app')).toBe(null)
   })
 
-  test('reloads the document only for the agency account authorization bridge', () => {
+  test('reloads the document for the agency application and authorization bridge', () => {
     expect(
       requiresDocumentAuthRedirect(
         '/api/agency/sso?mode=link&origin=https%3A%2F%2Fhub.example'
       )
     ).toBe(true)
+    expect(requiresDocumentAuthRedirect('/agency/?platform_login=1')).toBe(true)
+    expect(requiresDocumentAuthRedirect('/agency/')).toBe(true)
+    expect(requiresDocumentAuthRedirect('/agency')).toBe(true)
+    expect(requiresDocumentAuthRedirect('/agency-pricing')).toBe(false)
     expect(requiresDocumentAuthRedirect('/api/agency/sso-ticket')).toBe(false)
     expect(requiresDocumentAuthRedirect('/dashboard')).toBe(false)
   })

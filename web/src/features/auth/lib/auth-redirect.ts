@@ -80,5 +80,10 @@ export function sanitizeAuthRedirect(
 }
 
 export function requiresDocumentAuthRedirect(target: string): boolean {
-  return target === '/api/agency/sso' || target.startsWith('/api/agency/sso?')
+  const path = target.split(/[?#]/, 1)[0]
+  return (
+    path === '/api/agency/sso' ||
+    path === '/agency' ||
+    path.startsWith('/agency/')
+  )
 }

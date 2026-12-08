@@ -47,16 +47,29 @@ func (a *App) login(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, "invalid_request", "invalid login request", nil)
 		return
 	}
+	a.passwordLogin(c, request, true)
+}
+
+// PasswordLogin is the gateway entry after its same-origin, Turnstile and rate
+// checks. Direct sidecar login still requires its cookie-bound nonce. Neither
+// path can create a platform/root session.
+func (a *App) PasswordLogin(c *gin.Context, username, password string) {
+	a.passwordLogin(c, loginRequest{Username: username, Password: password}, false)
+}
+
+func (a *App) passwordLogin(c *gin.Context, request loginRequest, requireNonce bool) {
 	request.Username = strings.TrimSpace(request.Username)
 	if request.Username == "" || len(request.Password) < 1 || len(request.Password) > 256 {
 		respondError(c, http.StatusUnauthorized, "invalid_credentials", "用户名或密码错误", nil)
 		return
 	}
-	if nonce, err := c.Cookie("agency_login_nonce"); err != nil || nonce == "" || subtle.ConstantTimeCompare([]byte(nonce), []byte(request.Nonce)) != 1 {
-		respondError(c, http.StatusUnauthorized, "invalid_nonce", "登录请求已失效", nil)
-		return
+	if requireNonce {
+		if nonce, err := c.Cookie("agency_login_nonce"); err != nil || nonce == "" || subtle.ConstantTimeCompare([]byte(nonce), []byte(request.Nonce)) != 1 {
+			respondError(c, http.StatusUnauthorized, "invalid_nonce", "登录请求已失效", nil)
+			return
+		}
+		c.SetCookie("agency_login_nonce", "", -1, a.config.BasePath, "", a.config.CookieSecure, true)
 	}
-	c.SetCookie("agency_login_nonce", "", -1, a.config.BasePath, "", a.config.CookieSecure, true)
 	normalized := strings.ToLower(request.Username)
 	var account model.AgencyOperatorAccount
 	err := a.db.Where("normalized_username = ?", normalized).First(&account).Error
@@ -110,7 +123,7 @@ func (a *App) login(c *gin.Context) {
 	}
 	_ = a.db.Model(&model.AgencyOperatorAccount{}).Where("id = ?", account.ID).Updates(map[string]any{"failed_count": 0, "locked_until": 0, "last_login_at": now}).Error
 	a.setSessionCookies(c, sessionToken, csrf, session.ExpiresAt)
-	respondOK(c, gin.H{"must_change_password": account.MustChangePassword, "expires_at": session.ExpiresAt})
+	respondOK(c, gin.H{"auth_kind": ActorTypeOperator, "must_change_password": account.MustChangePassword, "expires_at": session.ExpiresAt})
 }
 
 func (a *App) setSessionCookies(c *gin.Context, sessionToken, csrf string, expiresAt int64) {

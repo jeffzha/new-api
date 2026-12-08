@@ -17,18 +17,139 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link } from '@tanstack/react-router'
+import { AudioLines, Code2, Image, Video, Braces, Network } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
+import { LanguageSwitcher } from '@/components/language-switcher'
+import { ThemeSwitch } from '@/components/theme-switch'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useSystemConfig } from '@/hooks/use-system-config'
+import { getLobeIcon } from '@/lib/lobe-icon'
+
+import '@/styles/auth-entry.css'
 
 type AuthLayoutProps = {
   children: React.ReactNode
+  variant?: 'default' | 'sign-in'
 }
 
-export function AuthLayout({ children }: AuthLayoutProps) {
+export function AuthLayout({ children, variant = 'default' }: AuthLayoutProps) {
   const { t } = useTranslation()
   const { systemName, logo, loading } = useSystemConfig()
+
+  if (variant === 'sign-in') {
+    return (
+      <div className='auth-entry'>
+        <aside className='auth-entry-brand'>
+          <header className='auth-entry-brand-header'>
+            <Link
+              to='/'
+              className='flex min-w-0 items-center gap-3 transition-opacity hover:opacity-80'
+            >
+              {loading ? (
+                <Skeleton className='size-10 rounded-lg' />
+              ) : (
+                <img
+                  src={logo}
+                  alt={t('Logo')}
+                  className='size-10 shrink-0 rounded-lg object-contain'
+                />
+              )}
+              {loading ? (
+                <Skeleton className='h-6 w-28' />
+              ) : (
+                <span className='text-xl font-semibold break-all'>
+                  {systemName}
+                </span>
+              )}
+            </Link>
+          </header>
+          <div className='auth-entry-brand-body'>
+            <div className='auth-entry-wordmark'>
+              <span className='auth-entry-index'>01 / API</span>
+              <h2>{systemName}</h2>
+            </div>
+            <div className='auth-entry-network' aria-hidden='true'>
+              <div className='auth-entry-provider-row'>
+                {[
+                  ['DeepSeek.Color', 'DeepSeek'],
+                  ['Qwen.Color', 'Qwen'],
+                  ['Doubao.Color', 'Doubao'],
+                ].map(([icon, name]) => (
+                  <div className='auth-entry-provider' key={name}>
+                    {getLobeIcon(icon, 30)}
+                    <span>{name}</span>
+                  </div>
+                ))}
+              </div>
+              <div className='auth-entry-connections'>
+                <i />
+                <i />
+                <i />
+              </div>
+              <div className='auth-entry-core'>
+                <img src={logo} alt='' width={64} height={64} />
+                <span>API</span>
+              </div>
+              <div className='auth-entry-connections auth-entry-connections-bottom'>
+                <i />
+                <i />
+                <i />
+              </div>
+              <div className='auth-entry-provider-row'>
+                {[
+                  ['Zhipu.Color', 'Zhipu'],
+                  ['Kimi', 'Kimi'],
+                  ['Minimax.Color', 'MiniMax'],
+                ].map(([icon, name]) => (
+                  <div className='auth-entry-provider' key={name}>
+                    {getLobeIcon(icon, 30)}
+                    <span>{name}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className='auth-entry-capabilities' aria-hidden='true'>
+              {(
+                [
+                  ['code', Code2],
+                  ['image', Image],
+                  ['video', Video],
+                  ['audio', AudioLines],
+                  ['data', Braces],
+                  ['network', Network],
+                ] as const
+              ).map(([key, Icon]) => (
+                <span key={key}>
+                  <Icon size={19} strokeWidth={1.5} />
+                </span>
+              ))}
+            </div>
+          </div>
+          <div className='auth-entry-brand-footer'>
+            <span>NEW API</span>
+            <span>QuantumNous</span>
+          </div>
+        </aside>
+        <div className='auth-entry-main'>
+          <div className='auth-entry-tools'>
+            <LanguageSwitcher />
+            <ThemeSwitch />
+          </div>
+          <main className='auth-entry-content'>
+            <div className='auth-entry-form'>{children}</div>
+          </main>
+          <footer className='auth-entry-footer'>
+            <span>{systemName}</span>
+            <span className='mx-2' aria-hidden='true'>
+              ·
+            </span>
+            <span>Powered by New API</span>
+          </footer>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div className='relative grid h-svh max-w-none'>

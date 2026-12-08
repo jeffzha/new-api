@@ -7216,6 +7216,9 @@
     "Text similarity": "テキスト類似度",
     "Lightweight": "軽量",
     "Creative assets": "クリエイティブ素材",
-    "Product visuals": "商品ビジュアル"
+    "Product visuals": "商品ビジュアル",
+    "Continue with platform session": "ログイン済みのアカウントで続行",
+    "Show password": "パスワードを表示",
+    "Hide password": "パスワードを隠す"
   }
 }

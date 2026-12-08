@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { Loader2 } from 'lucide-react'
+import { ArrowRight, Loader2, LockKeyhole, Mail } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -37,6 +37,11 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupInput,
+} from '@/components/ui/input-group'
 import { Label } from '@/components/ui/label'
 import { register, wechatLoginByCode } from '@/features/auth/api'
 import { LegalConsent } from '@/features/auth/components/legal-consent'
@@ -264,34 +269,40 @@ export function SignUpForm({
           render={({ field }) => (
             <FormItem>
               <FormLabel>{t('Account')}</FormLabel>
-              <FormControl>
-                <div className='flex gap-2'>
-                  <Input
-                    type='email'
-                    autoComplete='email'
-                    maxLength={191}
-                    placeholder={t('Enter your email')}
-                    {...field}
-                  />
-                  {emailVerificationRequired && (
-                    <Button
-                      className='shrink-0'
-                      variant='outline'
-                      type='button'
-                      disabled={
-                        isLoading ||
-                        isSendingCode ||
-                        isActive ||
-                        !emailValue ||
-                        !turnstileReady
-                      }
-                      onClick={handleSendVerificationCode}
-                    >
-                      {verificationCodeAction}
-                    </Button>
-                  )}
-                </div>
-              </FormControl>
+              <div className='flex flex-wrap gap-2'>
+                <InputGroup className='h-12 min-w-[180px] flex-1 rounded-md'>
+                  <InputGroupAddon className='pl-3'>
+                    <Mail aria-hidden='true' />
+                  </InputGroupAddon>
+                  <FormControl data-slot='input-group-control'>
+                    <InputGroupInput
+                      className='h-12'
+                      type='email'
+                      autoComplete='email'
+                      maxLength={191}
+                      placeholder={t('Enter your email')}
+                      {...field}
+                    />
+                  </FormControl>
+                </InputGroup>
+                {emailVerificationRequired && (
+                  <Button
+                    className='h-12 shrink-0'
+                    variant='outline'
+                    type='button'
+                    disabled={
+                      isLoading ||
+                      isSendingCode ||
+                      isActive ||
+                      !emailValue ||
+                      !turnstileReady
+                    }
+                    onClick={handleSendVerificationCode}
+                  >
+                    {verificationCodeAction}
+                  </Button>
+                )}
+              </div>
               <FormMessage />
             </FormItem>
           )}
@@ -306,6 +317,11 @@ export function SignUpForm({
               <FormLabel>{t('Password')}</FormLabel>
               <FormControl>
                 <PasswordInput
+                  className='[&_button]:size-11 [&_input]:h-12 [&_input]:ps-10 [&_input]:pe-12'
+                  leadingIcon={
+                    <LockKeyhole aria-hidden='true' className='size-4' />
+                  }
+                  autoComplete='new-password'
                   placeholder={t('Enter password (8-20 characters)')}
                   {...field}
                 />
@@ -323,7 +339,15 @@ export function SignUpForm({
             <FormItem>
               <FormLabel>{t('Confirm password')}</FormLabel>
               <FormControl>
-                <PasswordInput placeholder={t('Confirm password')} {...field} />
+                <PasswordInput
+                  className='[&_button]:size-11 [&_input]:h-12 [&_input]:ps-10 [&_input]:pe-12'
+                  leadingIcon={
+                    <LockKeyhole aria-hidden='true' className='size-4' />
+                  }
+                  autoComplete='new-password'
+                  placeholder={t('Confirm password')}
+                  {...field}
+                />
               </FormControl>
               <FormMessage />
             </FormItem>
@@ -340,6 +364,7 @@ export function SignUpForm({
               </Label>
               <Input
                 id='registration-verification-code'
+                className='h-12'
                 inputMode='numeric'
                 autoComplete='one-time-code'
                 placeholder={t('Enter the verification code')}
@@ -371,15 +396,19 @@ export function SignUpForm({
         {/* Submit Button */}
         <Button
           type='submit'
-          className='mt-2 w-full justify-center gap-2'
+          className='mt-2 h-12 w-full justify-center gap-2'
           disabled={
             isLoading ||
             (requiresLegalConsent && !agreedToLegal) ||
             !turnstileReady
           }
         >
-          {isLoading ? <Loader2 className='h-4 w-4 animate-spin' /> : null}
           {t('Create account')}
+          {isLoading ? (
+            <Loader2 className='h-4 w-4 animate-spin' />
+          ) : (
+            <ArrowRight aria-hidden='true' className='size-4' />
+          )}
         </Button>
 
         {oauthRegisterEnabled && !agencyInvite && (

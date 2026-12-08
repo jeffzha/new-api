@@ -29,6 +29,7 @@ export interface LoginPayload {
   password: string
   turnstile?: string
   passwordEncryptionEnabled?: boolean
+  agencyEntry?: boolean
 }
 
 export interface TwoFAPayload {
@@ -69,7 +70,7 @@ export interface BindEmailPayload {
 export interface LoginResponse {
   success: boolean
   message: string
-  data?: LoginResult
+  data?: LoginResult | { auth_kind: 'agency_operator' }
 }
 
 export interface Login2FAResponse {
@@ -219,4 +220,5 @@ export interface CustomOAuthProviderInfo {
 export interface AuthFormProps extends React.HTMLAttributes<HTMLFormElement> {
   redirectTo?: string
   loginMode?: 'platform' | 'agency'
+  onPendingChange?: (pending: boolean) => void
 }

@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/textproto"
 	"regexp"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
+	"github.com/QuantumNous/new-api/pkg/agencyhub"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -31,6 +33,125 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestAgencyUnifiedLoginResolvesIdentityAndRetainsSecurity(t *testing.T) {
+	for _, scenario := range []string{"root", "root MFA", "root unicode password", "root email", "operator", "ordinary user", "wrong root password collision", "disabled root collision", "disabled operator", "locked operator", "unknown", "cross origin", "missing origin", "password login disabled"} {
+		t.Run(scenario, func(t *testing.T) {
+			user, _ := setupSecurityEnrollmentTest(t)
+			previous := common.PasswordLoginEnabled
+			common.PasswordLoginEnabled = scenario != "password login disabled"
+			t.Cleanup(func() { common.PasswordLoginEnabled = previous })
+			require.NoError(t, model.DB.AutoMigrate(&model.Agency{}, &model.AgencyOperatorAccount{}, &model.AgencySession{}))
+			agency := model.Agency{Code: "isolated-agency", InviteCode: "LOCALONLY", DisplayName: "Local fixture", Status: agencyhub.AgencyStatusActive}
+			require.NoError(t, model.DB.Create(&agency).Error)
+			operator := model.AgencyOperatorAccount{AgencyID: agency.ID, Username: "operator@example.invalid", NormalizedUsername: "operator@example.invalid", PasswordHash: user.Password, Status: agencyhub.OperatorStatusActive, AuthVersion: 1}
+			username, password := user.Username, "enrollment-password"
+			rootCase := strings.Contains(scenario, "root") || scenario == "password login disabled"
+			if rootCase {
+				require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+				operator.Username, operator.NormalizedUsername = user.Username, user.Username
+			}
+			switch scenario {
+			case "root unicode password":
+				password = strings.Repeat("密", common.MaxAccountPasswordLength)
+				hash, err := common.HashAccountPassword(password)
+				require.NoError(t, err)
+				require.NoError(t, model.DB.Model(user).Update("password", hash).Error)
+			case "root email":
+				username = "root@example.invalid"
+				require.NoError(t, model.DB.Model(user).Update("email", username).Error)
+			case "root MFA":
+				require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+			case "wrong root password collision":
+				password = "operator-only-password"
+				hash, err := common.Password2Hash(password)
+				require.NoError(t, err)
+				operator.PasswordHash = hash
+			case "disabled root collision":
+				require.NoError(t, model.DB.Model(user).Update("status", common.UserStatusDisabled).Error)
+			case "operator", "disabled operator", "locked operator":
+				username = operator.Username
+			case "unknown":
+				username = "missing@example.invalid"
+			}
+			if scenario == "disabled operator" {
+				operator.Status = agencyhub.OperatorStatusDisabled
+			}
+			if scenario == "locked operator" {
+				operator.LockedUntil = time.Now().Add(time.Minute).Unix()
+			}
+			require.NoError(t, model.DB.Create(&operator).Error)
+			body, err := common.Marshal(LoginRequest{Username: username, Password: password})
+			require.NoError(t, err)
+			response := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(response)
+			c.Request = httptest.NewRequest(http.MethodPost, "https://gateway.example/api/user/agency-login", strings.NewReader(string(body)))
+			c.Request.Header.Set("Origin", "https://gateway.example")
+			c.Request.Header.Set("Content-Type", "application/json")
+			if scenario == "cross origin" {
+				c.Request.Header.Set("Origin", "https://untrusted.example")
+			}
+			if scenario == "missing origin" {
+				c.Request.Header.Del("Origin")
+			}
+			AgencyLogin(c)
+			var result struct {
+				Success bool
+				Data    map[string]any
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+			expectedSuccess := scenario == "root" || scenario == "root MFA" || scenario == "root unicode password" || scenario == "root email" || scenario == "operator"
+			assert.Equal(t, expectedSuccess, result.Success, response.Body.String())
+			var agencySessions int64
+			require.NoError(t, model.DB.Model(&model.AgencySession{}).Count(&agencySessions).Error)
+			if scenario == "operator" {
+				assert.EqualValues(t, 1, agencySessions)
+				assert.Equal(t, agencyhub.ActorTypeOperator, result.Data["auth_kind"])
+				var session model.AgencySession
+				require.NoError(t, model.DB.First(&session).Error)
+				assert.Equal(t, agencyhub.ActorTypeOperator, session.ActorType)
+				assert.Equal(t, operator.ID, session.ActorID)
+				assert.Empty(t, session.SourceSID)
+				var cookie *http.Cookie
+				for _, item := range response.Result().Cookies() {
+					if item.Name == "agency_session" {
+						cookie = item
+					}
+				}
+				require.NotNil(t, cookie)
+				assert.True(t, cookie.HttpOnly)
+				assert.True(t, cookie.Secure)
+				assert.Equal(t, "/agency", cookie.Path)
+			} else {
+				assert.Zero(t, agencySessions, "root and failed logins must not issue operator sessions")
+			}
+			if scenario == "root MFA" {
+				assert.Equal(t, true, result.Data["require_verification"])
+				assert.NotEmpty(t, result.Data["flow_token"])
+				assert.NotContains(t, result.Data, "access_token")
+			}
+			if scenario == "root" {
+				assert.NotEmpty(t, result.Data["access_token"])
+				assert.EqualValues(t, common.RoleRootUser, result.Data["user"].(map[string]any)["role"])
+			}
+			if !expectedSuccess {
+				assert.Empty(t, response.Result().Cookies(), "failed authentication cannot create cookies")
+				assert.NotContains(t, result.Data, "access_token")
+			}
+		})
+	}
+	t.Run("direct operator entry still requires nonce", func(t *testing.T) {
+		setupSecurityEnrollmentTest(t)
+		router := agencyhub.New(model.DB, model.LOG_DB, agencyhub.LoadConfig()).Router()
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/agency/api/v1/auth/login", strings.NewReader(`{"username":"operator@example.invalid","password":"isolated-password"}`))
+		request.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(response, request)
+		assert.Equal(t, http.StatusUnauthorized, response.Code)
+		assert.Contains(t, response.Body.String(), "invalid_nonce")
+		assert.Empty(t, response.Result().Cookies())
+	})
+}
 
 func TestSecurityAccountDeletionRequiresScopedProof(t *testing.T) {
 	for _, scenario := range []string{"missing", "wrong scope", "expired", "consumed", "other session", "other account", "password disabled", "factor added"} {
@@ -598,6 +719,15 @@ func TestSecurityAccountEncryptedLongPasswordLogin(t *testing.T) {
 	proof, err := service.VerifySecurityInput(identity, service.VerificationInput{Method: "password", Scope: service.VerificationScopePasswordChange, PasswordEncrypted: encrypted, EncryptionKeyID: keyID})
 	require.NoError(t, err)
 	assert.NotEmpty(t, proof.ProofToken)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+	agencyResponse := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(agencyResponse)
+	c.Request = httptest.NewRequest(http.MethodPost, "https://gateway.example/api/user/agency-login", strings.NewReader(string(request)))
+	c.Request.Header.Set("Origin", "https://gateway.example")
+	c.Request.Header.Set("Content-Type", "application/json")
+	AgencyLogin(c)
+	require.NoError(t, common.Unmarshal(agencyResponse.Body.Bytes(), &result))
+	assert.True(t, result.Success, agencyResponse.Body.String())
 	ciphertext[len(ciphertext)-1] ^= 1
 	parts[3] = base64.StdEncoding.EncodeToString(ciphertext)
 	for _, invalid := range []string{strings.Join(parts, "."), "v2.bad.bad.bad", "v2." + strings.Repeat("a", 4096)} {

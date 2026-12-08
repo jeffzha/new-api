@@ -62,6 +62,173 @@ func TestTopupTraceAcrossDialects(t *testing.T) {
 	}
 }
 
+func TestOpeningRechargeProvenanceAcrossDialects(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := agencyDialectDB(t, dialect)
+			if db == nil {
+				t.Skip("isolated external test database is not configured")
+			}
+			pool, err := db.DB()
+			require.NoError(t, err)
+			pool.SetMaxOpenConns(1)
+			t.Cleanup(func() { require.NoError(t, pool.Close()) })
+			require.NoError(t, db.Migrator().DropTable(append(AgencyModels(), &TopUp{}, &User{})...))
+			require.NoError(t, db.AutoMigrate(&User{}, &TopUp{}, &InvoiceApplication{}, &InvoiceApplicationLine{}, &InvoiceApplicationEvent{}, &InvoiceApplicationDocument{}))
+			// Upgrade from the released schema, then repeat migration without losing data.
+			for _, item := range AgencyModels() {
+				if _, added := item.(*AgencyRechargeProvenance); !added {
+					require.NoError(t, db.AutoMigrate(item))
+				}
+			}
+			sentinel := User{Username: "preserved-before-upgrade", AffCode: "preserved-before-upgrade", Quota: 12345, UsedQuota: 678}
+			require.NoError(t, db.Create(&sentinel).Error)
+			for range 2 {
+				require.NoError(t, MigrateAgency(db))
+			}
+			var preserved User
+			require.NoError(t, db.First(&preserved, sentinel.Id).Error)
+			assert.Equal(t, sentinel.Quota, preserved.Quota)
+			assert.Equal(t, sentinel.UsedQuota, preserved.UsedQuota)
+			versionSQL := "SELECT VERSION()"
+			if dialect == "sqlite" {
+				versionSQL = "SELECT sqlite_version()"
+			}
+			var version string
+			require.NoError(t, db.Raw(versionSQL).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+			old := DB
+			DB = db
+			t.Cleanup(func() { DB = old })
+			for _, used := range []int64{0, 7793, 500000} {
+				t.Run(fmt.Sprint(used), func(t *testing.T) {
+					tx := db.Begin()
+					require.NoError(t, tx.Error)
+					t.Cleanup(func() { require.NoError(t, tx.Rollback().Error); DB = db })
+					DB = tx
+					root := User{Username: "provenance-reviewer", AffCode: "provenance-reviewer", Role: common.RoleRootUser, Status: common.UserStatusEnabled}
+					require.NoError(t, tx.Create(&root).Error)
+					user := User{Username: "provenance-owner", AffCode: "provenance-owner", BillingMode: AgencyDurableBillingMode, Quota: int(500000 - used), UsedQuota: int(used)}
+					require.NoError(t, tx.Create(&user).Error)
+					topup := createLegacyInvoiceTestTopUp(t, user.Id, "opening-paid", "verified-receipt", "7.3", "500000")
+					require.NoError(t, tx.Model(topup).Update("complete_time", 100).Error)
+					account := AgencyFundingAccount{UserID: int64(user.Id), NonpaidAvailable: int64(user.Quota), MoneySeq: 17, Version: 17, OpeningSnapshot: "original-opening"}
+					require.NoError(t, tx.Create(&account).Error)
+					lot := AgencyFundingLot{UserID: int64(user.Id), SourceKind: "provisioning_opening", SourceID: "opening-owner", CompletionSource: "provisioning", BonusInitial: 500000, BonusAvailable: int64(user.Quota), BonusConsumed: used, MoneySeq: 1, Version: 17, CreatedAt: 200}
+					require.NoError(t, tx.Create(&lot).Error)
+					allocation := AgencyFundingAllocation{ChargeID: "historical-call", UserID: int64(user.Id), LotID: lot.ID, NonpaidConsumed: used, Version: 2}
+					require.NoError(t, tx.Create(&allocation).Error)
+					ledger := AgencyFundingLedger{OperationID: "original-opening", UserID: int64(user.Id), LotID: &lot.ID, MoneySeq: 1, SourceKind: "provisioning_opening", NonpaidDelta: 500000, NonpaidAfter: 500000}
+					require.NoError(t, tx.Create(&ledger).Error)
+					journal := AgencyBillingJournal{ChargeID: allocation.ChargeID, UserID: int64(user.Id), Status: "finalized", ChargedTotalQuota: used, Version: 1}
+					require.NoError(t, tx.Create(&journal).Error)
+					before, err := GetTopupTrace(context.Background(), user.Id, topup.TradeNo)
+					require.NoError(t, err)
+					assert.Nil(t, before.ConsumedCents)
+					plan, err := LinkOpeningRecharge(tx, user.Id, topup.Id, lot.ID, root.Id, "approved evidence", "")
+					require.NoError(t, err)
+					assert.False(t, plan.Applied)
+					for _, bad := range []struct {
+						name   string
+						mutate func(*gorm.DB) error
+					}{
+						{"mixed_opening", func(q *gorm.DB) error { return q.Model(&lot).Update("bonus_initial", 955582).Error }},
+						{"missing_payment", func(q *gorm.DB) error { return q.Model(topup).Update("payment_snapshot", "").Error }},
+						{"wrong_reviewer", func(q *gorm.DB) error { return q.Model(&root).Update("role", common.RoleCommonUser).Error }},
+						{"wallet_changed", func(q *gorm.DB) error { return q.Model(&account).Update("version", 18).Error }},
+						{"duplicate_source", func(q *gorm.DB) error {
+							return q.Create(&AgencyFundingLot{UserID: int64(user.Id), SourceKind: "payment_self", SourceID: topup.TradeNo}).Error
+						}},
+					} {
+						t.Run(bad.name, func(t *testing.T) {
+							err := tx.Transaction(func(q *gorm.DB) error {
+								require.NoError(t, bad.mutate(q))
+								_, err := LinkOpeningRecharge(q, user.Id, topup.Id, lot.ID, root.Id, "approved evidence", plan.Hash)
+								assert.ErrorIs(t, err, ErrRechargeProvenanceConflict)
+								return ErrRechargeProvenanceConflict
+							})
+							assert.ErrorIs(t, err, ErrRechargeProvenanceConflict)
+							// Reset in-memory models changed by GORM; SQL was rolled back.
+							require.NoError(t, tx.First(&lot, lot.ID).Error)
+							require.NoError(t, tx.First(&root, root.Id).Error)
+							require.NoError(t, tx.First(&account, user.Id).Error)
+							require.NoError(t, tx.First(topup, topup.Id).Error)
+						})
+					}
+					_, err = LinkOpeningRecharge(tx, user.Id, topup.Id, lot.ID, root.Id, "approved evidence", "wrong-hash")
+					assert.ErrorIs(t, err, ErrRechargeProvenanceConflict)
+					for range 2 {
+						applied, err := LinkOpeningRecharge(tx, user.Id, topup.Id, lot.ID, root.Id, "approved evidence", plan.Hash)
+						require.NoError(t, err)
+						assert.True(t, applied.Applied)
+					}
+					var unchangedAccount AgencyFundingAccount
+					var unchangedLot AgencyFundingLot
+					var unchangedAllocation AgencyFundingAllocation
+					var unchangedLedger AgencyFundingLedger
+					var unchangedJournal AgencyBillingJournal
+					require.NoError(t, tx.First(&unchangedAccount, user.Id).Error)
+					require.NoError(t, tx.First(&unchangedLot, lot.ID).Error)
+					require.NoError(t, tx.First(&unchangedAllocation, allocation.ID).Error)
+					require.NoError(t, tx.First(&unchangedLedger, ledger.ID).Error)
+					require.NoError(t, tx.First(&unchangedJournal, journal.ID).Error)
+					assert.Equal(t, account, unchangedAccount)
+					assert.Equal(t, lot, unchangedLot)
+					assert.Equal(t, allocation, unchangedAllocation)
+					assert.Equal(t, ledger, unchangedLedger)
+					assert.Equal(t, journal, unchangedJournal)
+					var count int64
+					require.NoError(t, tx.Model(&AgencyRechargeProvenance{}).Count(&count).Error)
+					assert.EqualValues(t, 1, count)
+					require.NoError(t, tx.Model(&AgencyAuditLog{}).Where("action = ?", "link_opening_recharge").Count(&count).Error)
+					assert.EqualValues(t, 1, count)
+					after, err := GetTopupTrace(context.Background(), user.Id, topup.TradeNo)
+					require.NoError(t, err)
+					assert.EqualValues(t, 730*used/500000, *after.ConsumedCents)
+					assert.EqualValues(t, 730*(500000-used)/500000, *after.RemainingCents)
+					summary, err := GetInvoiceSummary(user.Id)
+					require.NoError(t, err)
+					assert.EqualValues(t, 730*used/500000, summary.AvailableCents)
+					if used > 0 {
+						// A real old-charge refund follows its original non-paid allocation.
+						_, err = ReleaseUserQuotaAndAgencyTx(tx, user.Id, int(used), allocation.ChargeID)
+						require.NoError(t, err)
+						after, err = GetTopupTrace(context.Background(), user.Id, topup.TradeNo)
+						require.NoError(t, err)
+						assert.Zero(t, *after.ConsumedCents)
+						assert.EqualValues(t, 730, *after.RemainingCents)
+					}
+					// New consumption and its refund continue to update the same source.
+					require.NoError(t, AdjustAgencyChargeTx(tx, user.Id, 10000, "next-call", 10000))
+					_, err = ReserveAgencyFundingTx(tx, int64(user.Id), "next-call", 10000)
+					require.NoError(t, err)
+					after, err = GetTopupTrace(context.Background(), user.Id, topup.TradeNo)
+					require.NoError(t, err)
+					assert.EqualValues(t, 14, *after.ConsumedCents)
+					for range 2 {
+						_, err = ReleaseUserQuotaAndAgencyTx(tx, user.Id, 10000, "next-call")
+						require.NoError(t, err)
+					}
+					after, err = GetTopupTrace(context.Background(), user.Id, topup.TradeNo)
+					require.NoError(t, err)
+					assert.Zero(t, *after.ConsumedCents)
+					assert.EqualValues(t, 730, *after.RemainingCents)
+					require.NoError(t, tx.Model(&AgencyBillingOutbox{}).Count(&count).Error)
+					assert.Zero(t, count, "provenance correction must not replay payments or commissions")
+				})
+			}
+			// Existing but incorrect definitions must block preparation, not be replaced.
+			require.NoError(t, db.Migrator().DropIndex(&AgencyRechargeProvenance{}, "uidx_agency_recharge_provenance_topup"))
+			require.NoError(t, db.Exec("CREATE UNIQUE INDEX uidx_agency_recharge_provenance_topup ON agency_hub_recharge_provenance (user_id)").Error)
+			assert.ErrorIs(t, PrepareRechargeProvenanceSchema(db), ErrRechargeProvenanceConflict)
+			require.NoError(t, db.Migrator().DropIndex(&AgencyRechargeProvenance{}, "uidx_agency_recharge_provenance_topup"))
+			for range 2 {
+				require.NoError(t, PrepareRechargeProvenanceSchema(db))
+			}
+		})
+	}
+}
+
 func setupInvoiceTest(t *testing.T, actualMoney string) (*User, *TopUp) {
 	t.Helper()
 	user := setupPaymentSnapshotDB(t, AgencyDurableBillingMode)

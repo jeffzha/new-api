@@ -117,6 +117,18 @@ func GetTopupTraces(ctx context.Context, userID int) ([]TopupTrace, error) {
 			}
 			remainingBySource[lot.SourceID] = struct{ initial, remaining int64 }{lot.Initial, lot.Available + lot.Reserved}
 		}
+		if user.BillingMode == AgencyDurableBillingMode {
+			linked, err := linkedRechargeFunding(tx, userID, topups)
+			if err != nil {
+				return err
+			}
+			for source, total := range linked {
+				if _, duplicate := remainingBySource[source]; duplicate {
+					return ErrInvoiceSourceUnavailable
+				}
+				remainingBySource[source] = struct{ initial, remaining int64 }{total.initial, total.remaining}
+			}
+		}
 		result = make([]TopupTrace, 0, len(topups))
 		for i := range topups {
 			topup := &topups[i]

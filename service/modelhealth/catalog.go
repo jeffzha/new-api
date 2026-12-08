@@ -125,7 +125,7 @@ func catalog(db *gorm.DB, channelID int) ([]Target, error) {
 	}
 	// Mock responses do not represent upstream model health.
 	channels = slices.DeleteFunc(channels, func(ch model.Channel) bool {
-		return strings.EqualFold(strings.TrimSpace(ch.Name), "model-mock")
+		return strings.HasPrefix(strings.ToLower(strings.TrimSpace(ch.Name)), "model-mock")
 	})
 	var pluginKeys []any
 	for _, ch := range channels {

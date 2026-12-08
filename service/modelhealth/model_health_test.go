@@ -698,10 +698,10 @@ func TestModelMockChannelIsExcludedFromHealthMonitoring(t *testing.T) {
 	migrateHealth(t, db)
 	ctx := context.Background()
 	now := time.Now().Unix()
-	for i, name := range []string{"model-mock", " MODEL-MOCK ", "model-mock-backup", "Custom fixture"} {
+	for i, name := range []string{"model-mock", " MODEL-MOCK ", "model-mock-backup", "model-mock-seedance", " MODEL-MOCK-deepseek ", "custom-model-mock", "model-moc"} {
 		channel := model.Channel{Name: name, Type: constant.ChannelTypeOpenAI, Models: "example-chat", Status: common.ChannelStatusEnabled}
 		require.NoError(t, db.Create(&channel).Error)
-		excluded := i < 2
+		excluded := i < 5
 		require.NoError(t, db.Create(&model.OpsRequestEvent{RequestID: fmt.Sprintf("mock-exclusion-%d", i), ChannelID: channel.Id, ModelName: channel.Models, UpstreamModelName: channel.Models, Method: "POST", Path: "/v1/chat/completions", OccurredAtMs: now * 1000, CompletedAtMs: now * 1000, Success: !excluded, StatusCode: 200}).Error)
 		if !excluded {
 			_, err := findTarget(db, channel.Id, channel.Models, "openai")
@@ -727,8 +727,8 @@ func TestModelMockChannelIsExcludedFromHealthMonitoring(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Rows, 2)
 	assert.Equal(t, 2, result.Total)
-	assert.Equal(t, "model-mock-backup", result.Rows[0].Channel)
-	assert.Equal(t, "Custom fixture", result.Rows[1].Channel)
+	assert.Equal(t, "custom-model-mock", result.Rows[0].Channel)
+	assert.Equal(t, "model-moc", result.Rows[1].Channel)
 	assert.Equal(t, map[string]int{"healthy": 2}, result.Counts)
 	assert.Equal(t, Outcomes{UserCount: 2, UserOK: 2}, result.Outcomes)
 }
@@ -747,7 +747,7 @@ func TestQueuedDetectionIsNotSubmittedAfterTargetIsRetired(t *testing.T) {
 			case "channel deleted":
 				require.NoError(t, db.Delete(&model.Channel{}, sel.Channel).Error)
 			case "channel excluded":
-				require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", sel.Channel).Update("name", "model-mock").Error)
+				require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", sel.Channel).Update("name", "model-mock-seedance").Error)
 			case "model disabled":
 				require.NoError(t, db.Create(&model.Model{ModelName: sel.Model, Status: 2}).Error)
 			case "model removed":

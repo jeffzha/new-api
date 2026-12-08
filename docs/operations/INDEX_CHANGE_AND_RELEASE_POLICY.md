@@ -36,6 +36,14 @@
 
 ## 自动校验与约束范围
 
+### 2026-12-08 历史充值来源关联（仅源码交付，未部署）
+
+- 国内同区域共享主库新增 `agency_hub_recharge_provenance`，只关联已核验充值和旧期初资金批次，不改余额、原资金桶、扣费流水、佣金或付款事件；日志库和 OPS 库不适用。
+- 主键 `lot_id` 保证一个批次只关联一次；唯一索引 `uidx_agency_recharge_provenance_topup(top_up_id)` 防止同一充值重复计入；普通索引 `idx_agency_recharge_provenance_user(user_id)` 服务用户账单查询。定义位于 `model/agency_recharge_provenance.go`，采用 ORM 支持 SQLite/MySQL/PostgreSQL。
+- `MigrateAgency` 及 `cmd/recharge-provenance -prepare` 校验实际索引名称、唯一性和字段，正确则保留、缺失才补建，冲突定义立即停止。部署时须记录目标库、源码与工具哈希、新建/跳过项，并在 PostgreSQL 额外核对实际索引 `indisvalid/indisready`。不得在常规 HTTP 启动中全量迁移代理商库。
+- 修复先 dry-run，再用完全相同的 evidence hash 显式执行；持有正常用户/资金行锁，拒绝混合来源、重复来源、凭据缺失和并发变更。只追加关联与审计；当前资金桶驱动后续消费、退款及开票，不冻结修复时金额，不重放历史佣金。修复前保存目标行证据，既有财务行不可覆盖。
+- 本地测试入口 `go test ./model -run TestOpeningRechargeProvenanceAcrossDialects -count=1 -v`，外部测试库使用既有 `AGENCY_HUB_RUN_EXTERNAL_DB_TESTS`、`AGENCY_HUB_TEST_MYSQL_DSN`、`AGENCY_HUB_TEST_POSTGRES_DSN`。覆盖真实 SQLite 3.50.4/MySQL 8.0.43/PostgreSQL 16.16、旧结构升级、重复迁移、部分/全部消费、幂等修复、退款与冲突拒绝。实际生产库尚未创建/执行，本次用户要求仅提交推送、不部署。
+
 - scripts/release/check_index_policy.py 验证本规则和根 AGENTS.md 均受版本管理，并检查四分支共用规则完整；OPS 还核对独立索引 SQL、工具注册和索引说明是否一一对应。
 - .github/workflows/index-policy.yml 对提交/拉取请求运行上述源码检查。远程分支保护是否要求该检查，由仓库实际配置决定；没有设置的不能声称已强制保护。
 - OPS 发布包装器会在数据库准备失败时阻断后续部署命令。它只有在发布者使用规定入口时才生效；有权限手工绕过脚本的人或智能体，不能仅靠 Markdown 从技术上绝对禁止。

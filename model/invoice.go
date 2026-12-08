@@ -297,6 +297,16 @@ func invoiceEligibleCentsByTopUp(db *gorm.DB, userID int, topUps []TopUp, lockUs
 			// from paid_debt_repaid before returned funds can be consumed again.
 			bySource[total.SourceID] = struct{ initial, consumed int64 }{total.PaidInitial, total.PaidConsumed + total.ModelDebtRepaid}
 		}
+		linked, err := linkedRechargeFunding(db, userID, topUps)
+		if err != nil {
+			return nil, err
+		}
+		for source, total := range linked {
+			if _, duplicate := bySource[source]; duplicate {
+				return nil, ErrInvoiceSourceUnavailable
+			}
+			bySource[source] = struct{ initial, consumed int64 }{total.initial, total.consumed}
+		}
 		for _, capacity := range capacities {
 			total, ok := bySource[topUpByID[capacity.TopUpID].TradeNo]
 			if !ok {

@@ -21,6 +21,11 @@ func MigrateAgency(db *gorm.DB) error {
 		return errors.New("agency migration: nil database")
 	}
 	models := AgencyModels()
+	if db.Migrator().HasTable(&AgencyRechargeProvenance{}) {
+		if err := validateRechargeProvenanceIndexes(db, false); err != nil {
+			return err
+		}
+	}
 	for _, item := range models {
 		statement := &gorm.Statement{DB: db}
 		if err := statement.Parse(item); err != nil {
@@ -35,6 +40,9 @@ func MigrateAgency(db *gorm.DB) error {
 	}
 	if err := db.AutoMigrate(models...); err != nil {
 		return fmt.Errorf("agency migration: %w", err)
+	}
+	if err := validateRechargeProvenanceIndexes(db, true); err != nil {
+		return err
 	}
 	if err := MigrateAgencyConsumerPrefix(db); err != nil {
 		return err

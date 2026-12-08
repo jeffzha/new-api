@@ -154,23 +154,77 @@ describe('model cards', () => {
       expect(screen.queryByText(expression)).not.toBeInTheDocument()
     }
   )
-  it('keeps catalog strengths and custom descriptions without stale reference prices', () => {
+  it('shows only positioning, tags and strengths without descriptions or duplicate tags', () => {
     render(
       <ModelCard
         model={pricingModel({
-          model_name: 'wan3.0-video',
+          model_name: 'deepseek-v4-flash',
           description: 'Administrator model description',
+          tags: '文本,代码,推理,高速',
         })}
         onClick={vi.fn()}
       />
     )
-    expect(screen.getByText('视频生成 · 文生/图生视频')).toBeVisible()
-    expect(screen.getByText('T2V/I2V')).toBeVisible()
-    expect(screen.getByText(/图片生成短视频/)).toBeVisible()
-    expect(screen.getByText('Administrator model description')).toBeVisible()
+    expect(screen.getByText('文本大模型 · 轻量高速')).toBeVisible()
+    for (const tag of ['文本', '代码', '推理', '高速']) {
+      expect(screen.getAllByText(tag)).toHaveLength(1)
+    }
+    expect(
+      screen.getByText('Best for: 代码、数学推理 · 通用任务 · 高性价比、低延迟')
+    ).toBeVisible()
+    expect(
+      screen.queryByText('Administrator model description')
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('group', { name: 'Tags' })
+    ).not.toBeInTheDocument()
     expect(
       screen.queryByText(/0.0822|Reference billing/)
     ).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['happywan', 'Video generation · Standard', 'Multimodal references'],
+    ['happywan-prime', 'Video generation · Fast', 'Video drafts and iteration'],
+    [
+      'fun-asr-flash-2026-06-15',
+      'Audio · Speech recognition',
+      'Speech to text',
+    ],
+    ['qwen3-rerank', 'Retrieval · Reranking', 'Search result reranking'],
+    [
+      'qwen3.7-text-embedding-flash',
+      'Retrieval · Text embeddings',
+      'Semantic search',
+    ],
+    [
+      'doubao-seedream-5-0-lite',
+      'Image generation · Lightweight',
+      'Creative assets',
+    ],
+    [
+      'deepseek-v4-1-flash-1017',
+      '文本大模型 · 轻量高速（v4.1）',
+      '代码、数学推理',
+    ],
+    [
+      'deepseek-v4.1-flash-unit',
+      '文本大模型 · 轻量高速（v4.1）',
+      '代码、数学推理',
+    ],
+  ])('shows the three-part introduction for %s', (name, category, strength) => {
+    render(
+      <ModelCard
+        model={pricingModel({
+          model_name: name,
+          description: 'Hidden description',
+        })}
+        onClick={vi.fn()}
+      />
+    )
+    expect(screen.getByText(category)).toBeVisible()
+    expect(screen.getByText(new RegExp(`Best for:.*${strength}`))).toBeVisible()
+    expect(screen.queryByText('Hidden description')).not.toBeInTheDocument()
   })
 
   it('shows separate generic and image cache prices including a free image cache', () => {
@@ -294,7 +348,9 @@ describe('model cards', () => {
         name: 'Recent success-rate samples; gray bars indicate missing data.',
       })
     ).toBeVisible()
-    expect(screen.getByText('No description available.')).toBeVisible()
+    expect(
+      screen.queryByText('No description available.')
+    ).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Details' })).toBeEnabled()
   })
 

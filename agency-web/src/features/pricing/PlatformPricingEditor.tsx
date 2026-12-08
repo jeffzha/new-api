@@ -81,7 +81,7 @@ function PlatformPricingForm(props: { data: PlatformPricing; reload: () => void 
     () =>
       props.data.items.flatMap((row) => {
         const channelCosts = row.channel_costs.filter((channel) => channel.available !== false);
-        if (row.channel_costs.length > 0 && channelCosts.length === 0) return [];
+        if (channelCosts.length === 0) return [];
         return [
           {
             ...row,

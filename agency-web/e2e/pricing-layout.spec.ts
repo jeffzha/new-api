@@ -190,7 +190,9 @@ async function verifyChannelAlignment(table: Locator) {
   }
 }
 
-test("root pricing renders configured models with null channel lists", async ({ page }) => {
+test("root pricing hides historical models with null channel lists without crashing", async ({
+  page,
+}) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await openWorkspace(page, true);
@@ -215,8 +217,9 @@ test("root pricing renders configured models with null channel lists", async ({ 
     }),
   );
   await page.getByRole("button", { name: "Pricing", exact: true }).click();
+  await expect(page.locator(".pricing-matrix tbody tr")).toHaveCount(0);
   await expect(
-    page.locator(".pricing-matrix").getByText("unavailable-model", { exact: true }),
+    page.getByText("No enabled models or channels are currently available.", { exact: true }),
   ).toBeVisible();
   expect(errors).toEqual([]);
 });
@@ -284,6 +287,15 @@ test("disabled channels stay out of the matrix, filters and search without losin
               agency_cost_bps: 7000,
               default_sales_bps: 8000,
             },
+            {
+              origin_model_name: "MiniMax-H3-2K",
+              vendor_name: "MiniMax",
+              channel_names: [],
+              channel_costs: [],
+              platform_cost_bps: 4500,
+              agency_cost_bps: 7100,
+              default_sales_bps: 8100,
+            },
           ],
         },
       },
@@ -292,6 +304,9 @@ test("disabled channels stay out of the matrix, filters and search without losin
   await page.getByRole("button", { name: "Pricing", exact: true }).click();
   await expect(page.locator(".pricing-channel-cell")).toHaveText("Enabled channel");
   await expect(page.locator(".pricing-matrix")).not.toContainText("unavailable-model");
+  await expect(page.locator(".pricing-matrix")).not.toContainText("MiniMax-H3-2K");
+  await expect(page.getByRole("tab", { name: /MiniMax/ })).toHaveCount(0);
+  await expect(page.locator(".pricing-live-badge")).toContainText("1");
   await page.getByRole("button", { name: "All channels", exact: true }).click();
   await expect(page.locator(".filter-menu-panel")).toContainText("Enabled channel");
   await expect(page.locator(".filter-menu-panel")).not.toContainText("Disabled channel");
@@ -301,6 +316,8 @@ test("disabled channels stay out of the matrix, filters and search without losin
     name: "Search models, providers, or channels",
   });
   await search.fill("Disabled channel");
+  await expect(page.locator(".pricing-matrix tbody tr")).toHaveCount(0);
+  await search.fill("MiniMax-H3-2K");
   await expect(page.locator(".pricing-matrix tbody tr")).toHaveCount(0);
   await search.fill("");
   await page
@@ -341,10 +358,18 @@ test("disabled channels stay out of the matrix, filters and search without losin
       pricing_confirmed: true,
       agency_cost_confirmed: true,
     },
+    {
+      origin_model_name: "MiniMax-H3-2K",
+      platform_cost_bps: 4500,
+      agency_cost_bps: 7100,
+      default_sales_bps: 8100,
+      pricing_confirmed: true,
+      agency_cost_confirmed: true,
+    },
   ]);
 });
 
-test("an all-disabled catalog is empty and refreshing a reenabled channel restores its price", async ({
+test("a catalog without channel associations is empty and refresh restores an enabled channel price", async ({
   page,
 }) => {
   await openWorkspace(page, true);
@@ -360,14 +385,16 @@ test("an all-disabled catalog is empty and refreshing a reenabled channel restor
             {
               origin_model_name: "restored-model",
               channel_names: [],
-              channel_costs: [
-                {
-                  channel_id: 18,
-                  channel_name: "Restored channel",
-                  available,
-                  platform_cost_bps: 5000,
-                },
-              ],
+              channel_costs: available
+                ? [
+                    {
+                      channel_id: 18,
+                      channel_name: "Restored channel",
+                      available,
+                      platform_cost_bps: 5000,
+                    },
+                  ]
+                : [],
               agency_cost_bps: 7000,
               default_sales_bps: 8000,
             },

@@ -329,6 +329,35 @@ func TestEventPluginVideoFacts(t *testing.T) {
 	assert.Equal(t, float64(2), facts["input_images"])
 	assert.Equal(t, float64(3), facts["input_video_seconds"])
 	assert.Equal(t, float64(6), event["durationSeconds"])
+
+	// HappyWan retains its frozen expression inputs while exposing the canonical
+	// station quantities. The provider total is never counted as output again.
+	for _, modelName := range []string{"happywan", "happywan-prime"} {
+		task := &model.Task{Status: model.TaskStatusSuccess, PrivateData: model.TaskPrivateData{
+			Execution: &model.TaskExecutionSnapshot{TaskPlugin: &model.TaskPluginSnapshot{Key: "alibaba-happywan"}},
+			BillingContext: &model.TaskBillingContext{TieredSnapshot: &billingexpr.BillingSnapshot{
+				UsageFacts: map[string]any{"input_seconds": 3.5, "output_seconds": 2.0, "resolution": "480P"},
+			}},
+		}}
+		logFacts := task.BillingLogFacts()
+		encoded, err := common.Marshal(logFacts)
+		require.NoError(t, err)
+		log := &model.Log{Id: 43, UserId: 9, Type: model.LogTypeConsume, ModelName: modelName, Other: string(encoded)}
+		for _, event := range []map[string]any{Event(log, ""), EventV11(log, "", nil, testConversion)} {
+			facts := extraOfEvent(t, event)["usage_facts"].(map[string]any)
+			assert.Equal(t, float64(3.5), facts["input_video_seconds"])
+			assert.Equal(t, float64(3.5), facts["input_seconds"])
+			assert.Equal(t, float64(2), event["durationSeconds"])
+		}
+		assert.NotContains(t, task.PrivateData.BillingContext.TieredSnapshot.UsageFacts, "seconds", "do not rewrite the frozen billing snapshot")
+	}
+	for _, quantity := range []any{-1, 46, "NaN", "1e999999999", "invalid"} {
+		task := &model.Task{PrivateData: model.TaskPrivateData{
+			Execution:      &model.TaskExecutionSnapshot{TaskPlugin: &model.TaskPluginSnapshot{Key: "alibaba-happywan"}},
+			BillingContext: &model.TaskBillingContext{TieredSnapshot: &billingexpr.BillingSnapshot{UsageFacts: map[string]any{"output_seconds": quantity}}},
+		}}
+		assert.NotContains(t, task.BillingLogFacts()["usage_facts"], "seconds", "invalid video duration must not reach OPS")
+	}
 }
 
 func TestBuildV11LinksTopupsAndKeepsV1Unchanged(t *testing.T) {

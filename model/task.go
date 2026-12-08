@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strconv"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -254,6 +255,20 @@ func (task *Task) BillingLogFacts() map[string]any {
 			facts["seconds"] = seconds
 		} else if _, ok := usage["seconds"]; !ok {
 			usage["seconds"] = seconds
+		}
+	}
+	// HappyWan freezes separate input/output quantities for its expression.
+	// Publish the same quantities under the station protocol's canonical names
+	// so both OPS push and pull price the generated and reference video once.
+	// Keep the original snapshot keys intact for Gateway settlement and audit.
+	if usage != nil && task.PrivateData.Execution != nil && task.PrivateData.Execution.TaskPlugin != nil && task.PrivateData.Execution.TaskPlugin.Key == "alibaba-happywan" {
+		for source, target := range map[string]string{"input_seconds": "input_video_seconds", "output_seconds": "seconds"} {
+			if value, exists := usage[source]; exists {
+				quantity, err := strconv.ParseFloat(fmt.Sprint(value), 64)
+				if err == nil && quantity >= 0 && quantity <= 45 {
+					usage[target] = value
+				}
+			}
 		}
 	}
 	if upstream.Amount != "" {

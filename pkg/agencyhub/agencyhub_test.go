@@ -2215,18 +2215,60 @@ func TestProvisioningFencingTokenPreventsStaleCommit(t *testing.T) {
 }
 
 func TestInternalMockChannelsStayHiddenFromAgencyCatalogs(t *testing.T) {
-	app := newAgencyTestApp(t)
-	require.NoError(t, app.db.AutoMigrate(&model.Channel{}, &model.Ability{}))
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			if dialect == "sqlite" {
+				runAgencyCatalogVisibility(t, newAgencyTestApp(t))
+				return
+			}
+			dsn := strings.TrimSpace(os.Getenv("AGENCY_HUB_TEST_" + strings.ToUpper(dialect) + "_DSN"))
+			if os.Getenv("AGENCY_HUB_RUN_EXTERNAL_DB_TESTS") != "1" || dsn == "" {
+				t.Skip("isolated external test database is not configured")
+			}
+			var driver gorm.Dialector = mysql.Open(dsn)
+			if dialect == "postgres" {
+				driver = postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true})
+			}
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			pool, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, pool.Close()) })
+			require.NoError(t, model.MigrateAgency(db))
+			require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{}))
+			db = db.Begin()
+			require.NoError(t, db.Error)
+			t.Cleanup(func() { require.NoError(t, db.Rollback().Error) })
+			runAgencyCatalogVisibility(t, New(db, db, Config{SalesCapBPS: 30000}))
+		})
+	}
+}
+
+func runAgencyCatalogVisibility(t *testing.T, app *App) {
+	t.Helper()
+	// External engines migrate before the rollback-only fixture transaction.
+	if app.db.Dialector.Name() == "sqlite" {
+		require.NoError(t, app.db.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{}))
+	}
 	publicChannel := model.Channel{Name: "public-deepseek", Type: 1, Key: "unused", Status: common.ChannelStatusEnabled}
 	require.NoError(t, app.db.Create(&publicChannel).Error)
 	mockChannel := model.Channel{Name: "model-mock-deepseek", Type: 1, Key: "unused", Status: common.ChannelStatusEnabled}
 	require.NoError(t, app.db.Create(&mockChannel).Error)
+	publicMock := model.Channel{Name: "  MoCk-custom", Type: 1, Key: "unused", Status: common.ChannelStatusEnabled}
+	require.NoError(t, app.db.Create(&publicMock).Error)
+	disabled := model.Channel{Name: "disabled-upstream", Type: 1, Key: "unused", Status: common.ChannelStatusManuallyDisabled}
+	require.NoError(t, app.db.Create(&disabled).Error)
 	abilities := []model.Ability{
 		{Group: "default", Model: "glm-5.3", ChannelId: publicChannel.Id, Enabled: true},
 		{Group: "default", Model: "deepseek-v4-flash", ChannelId: publicChannel.Id, Enabled: true},
 		{Group: "mock-default", Model: "deepseek-v4-flash", ChannelId: mockChannel.Id, Enabled: true},
 		{Group: "mock-default", Model: "model-mock-deepseek", ChannelId: mockChannel.Id, Enabled: true},
 		{Group: "mock-default", Model: "doubao-seedance-2-0-fast-260128", ChannelId: mockChannel.Id, Enabled: true},
+		{Group: "default", Model: "public-group-mock", ChannelId: publicMock.Id, Enabled: true},
+		{Group: "default", Model: "dated-mock", ChannelId: mockChannel.Id, Enabled: true},
+		{Group: "default", Model: "disabled-model", ChannelId: disabled.Id, Enabled: true},
+		{Group: "default", Model: "disabled-ability", ChannelId: publicChannel.Id, Enabled: false},
+		{Group: "default", Model: "deepseek-v4-flash", ChannelId: disabled.Id, Enabled: true},
 	}
 	for index := range abilities {
 		require.NoError(t, app.db.Create(&abilities[index]).Error)
@@ -2240,6 +2282,13 @@ func TestInternalMockChannelsStayHiddenFromAgencyCatalogs(t *testing.T) {
 			{OriginModelName: "doubao-seedance-2-0-fast-260128", ChannelCosts: []agencycontract.PlatformChannelCost{{ChannelID: mockChannel.Id, PlatformCostBPS: 100}}, AgencyCostBPS: 1500, DefaultSalesBPS: 9000},
 		},
 	}
+	for _, name := range []string{"public-group-mock", "dated-mock", "disabled-model", "disabled-ability", "legacy-without-route"} {
+		price := agencycontract.PlatformModelPrice{OriginModelName: name, PlatformCostBPS: 1000, AgencyCostBPS: 1500, DefaultSalesBPS: 9000}
+		if name == "disabled-model" {
+			price.ChannelCosts = []agencycontract.PlatformChannelCost{{ChannelID: disabled.Id, PlatformCostBPS: 1000}}
+		}
+		platformPolicy.ModelPrices = append(platformPolicy.ModelPrices, price)
+	}
 	require.NoError(t, agencycontract.ValidatePlatformPolicy(platformPolicy))
 	policyJSON, err := common.Marshal(platformPolicy)
 	require.NoError(t, err)
@@ -2250,7 +2299,14 @@ func TestInternalMockChannelsStayHiddenFromAgencyCatalogs(t *testing.T) {
 	require.NoError(t, err)
 	catalogModels := make([]string, 0, len(catalog.Items))
 	for _, item := range catalog.Items {
-		catalogModels = append(catalogModels, item.OriginModelName)
+		// The editor retains historical prices in its publication payload, but
+		// only live routes may become visible choices for any agency role.
+		for _, channel := range item.ChannelCosts {
+			if channel.Available {
+				catalogModels = append(catalogModels, item.OriginModelName)
+				break
+			}
+		}
 		for _, cost := range item.ChannelCosts {
 			assert.NotEqual(t, mockChannel.Id, cost.ChannelID, "mock channel costs must not leak into the catalog")
 		}
@@ -2313,6 +2369,61 @@ func TestInternalMockChannelsStayHiddenFromAgencyCatalogs(t *testing.T) {
 	assert.Contains(t, rootRecorder.Body.String(), `"channels"`)
 	assert.Contains(t, rootRecorder.Body.String(), "public-deepseek")
 	assert.NotContains(t, rootRecorder.Body.String(), "model-mock")
+	// Direct child-cost editing uses the same live offers, not saved overrides.
+	agencyPolicy.DefaultChildCostBPS = 6000
+	encoded, err := common.Marshal(agencyPolicy)
+	require.NoError(t, err)
+	parent := model.Agency{Code: "catalog-parent", InviteCode: "CATALOGP", DisplayName: "catalog parent", Status: AgencyStatusActive}
+	require.NoError(t, app.db.Create(&parent).Error)
+	parentVersion := model.AgencyPricePolicyVersion{AgencyID: parent.ID, Revision: 1, PolicyJSON: string(encoded), PolicyHash: "catalog-parent"}
+	require.NoError(t, app.db.Create(&parentVersion).Error)
+	require.NoError(t, app.db.Model(&parent).Update("current_policy_version_id", parentVersion.ID).Error)
+	child := model.Agency{Code: "catalog-child", InviteCode: "CATALOGC", DisplayName: "catalog child", ParentAgencyID: &parent.ID, Status: AgencyStatusActive}
+	require.NoError(t, app.db.Create(&child).Error)
+	childVersion := model.AgencyPricePolicyVersion{AgencyID: child.ID, Revision: 1, PolicyJSON: string(encoded), PolicyHash: "catalog-child"}
+	require.NoError(t, app.db.Create(&childVersion).Error)
+	require.NoError(t, app.db.Model(&child).Update("current_policy_version_id", childVersion.ID).Error)
+	childRecorder := httptest.NewRecorder()
+	childContext, _ := gin.CreateTestContext(childRecorder)
+	childContext.Request = httptest.NewRequest(http.MethodGet, "/agency/api/v1/children/1/pricing", nil)
+	childContext.Params = gin.Params{{Key: "id", Value: stringID(child.ID)}}
+	childContext.Set("agency_identity", &Identity{ActorType: ActorTypeOperator, ActorID: 1, AgencyID: &parent.ID})
+	app.getChildPricing(childContext)
+	require.Equal(t, http.StatusOK, childRecorder.Code, childRecorder.Body.String())
+	var childResponse struct {
+		Data struct {
+			Models []childPricingModel `json:"model_overrides"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(childRecorder.Body.Bytes(), &childResponse))
+	childModels := make([]string, 0, len(childResponse.Data.Models))
+	for _, item := range childResponse.Data.Models {
+		childModels = append(childModels, item.OriginModelName)
+	}
+	assert.Equal(t, []string{"deepseek-v4-flash", "glm-5.3"}, childModels)
+	// Toggling availability changes the offer, not its saved price or history.
+	require.NoError(t, app.db.Model(&disabled).Update("status", common.ChannelStatusEnabled).Error)
+	activeRecorder := httptest.NewRecorder()
+	activeContext, _ := gin.CreateTestContext(activeRecorder)
+	activeContext.Request = httptest.NewRequest(http.MethodGet, "/agency/api/v1/pricing/model-sales", nil)
+	app.respondModelSales(activeContext, agency, agencyPolicy, false)
+	require.Equal(t, http.StatusOK, activeRecorder.Code, activeRecorder.Body.String())
+	assert.Contains(t, activeRecorder.Body.String(), "disabled-model")
+	for _, name := range []string{"public-group-mock", "dated-mock", "disabled-model", "disabled-ability", "legacy-without-route"} {
+		assert.NotContains(t, salesRecorder.Body.String(), name)
+		assert.NotContains(t, rootRecorder.Body.String(), name)
+	}
+	require.NoError(t, app.db.Model(&mockChannel).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	catalog, err = LoadPlatformPricingCatalog(app.db)
+	require.NoError(t, err)
+	for _, item := range catalog.Items {
+		for _, channel := range item.ChannelCosts {
+			assert.NotEqual(t, mockChannel.Id, channel.ChannelID, "a disabled mock must not reappear as a historical channel cost")
+		}
+	}
+	stored, err := model.LoadAgencyPlatformPolicy(app.db)
+	require.NoError(t, err)
+	assert.Equal(t, platformPolicy, stored, "visibility must not delete or rewrite historical prices")
 }
 
 func TestPlatformPricingCatalogHidesCostForChannelRemappedToAnotherModel(t *testing.T) {

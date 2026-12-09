@@ -80,6 +80,16 @@ func (a *App) getChildPricing(c *gin.Context) {
 	}
 	models := make([]childPricingModel, 0, len(catalog.Items)+len(policy.ModelOverrides))
 	for _, catalogRow := range catalog.Items {
+		available := false
+		for _, channel := range catalogRow.ChannelCosts {
+			if channel.Available {
+				available = true
+				break
+			}
+		}
+		if !available {
+			continue
+		}
 		if (catalogRow.PricingConfirmed != nil && !*catalogRow.PricingConfirmed) || (catalogRow.AgencyCostConfirmed != nil && !*catalogRow.AgencyCostConfirmed) {
 			continue
 		}

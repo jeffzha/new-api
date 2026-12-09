@@ -154,12 +154,17 @@ func loadLiveModelChannels(db *gorm.DB) ([]liveModelChannel, error) {
 func publicLiveModelChannels(rows []liveModelChannel) []liveModelChannel {
 	live := make([]liveModelChannel, 0, len(rows))
 	for _, row := range rows {
-		if ratio_setting.IsInternalGroup(row.Group) {
+		if ratio_setting.IsInternalGroup(row.Group) || isCustomMockChannel(row.ChannelName) {
 			continue
 		}
 		live = append(live, row)
 	}
 	return live
+}
+
+func isCustomMockChannel(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(name, "mock") || strings.HasPrefix(name, "model-mock")
 }
 
 // internalChannelIDs lists channels whose enabled abilities all belong to
@@ -169,6 +174,10 @@ func internalChannelIDs(rows []liveModelChannel) map[int]struct{} {
 	internal := make(map[int]struct{})
 	public := make(map[int]struct{})
 	for _, row := range rows {
+		if isCustomMockChannel(row.ChannelName) {
+			internal[row.ChannelID] = struct{}{}
+			continue
+		}
 		if ratio_setting.IsInternalGroup(row.Group) {
 			internal[row.ChannelID] = struct{}{}
 			continue
@@ -270,6 +279,9 @@ func LoadPlatformPricingCatalog(db *gorm.DB) (*PlatformPricingCatalog, error) {
 		}
 		for _, identity := range identities {
 			channelNames[identity.ID] = identity.Name
+			if isCustomMockChannel(identity.Name) {
+				internalChannels[identity.ID] = struct{}{}
+			}
 		}
 	}
 	byModel := make(map[string]*PlatformPricingCatalogRow)

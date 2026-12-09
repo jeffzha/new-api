@@ -641,6 +641,7 @@ type comprehensiveInvoiceSheet struct {
 	row, count       int
 	styles           map[string]int
 	current          bool
+	voided           bool
 	allocated, total decimal.Decimal
 	sourceCount      int
 	issue            string
@@ -659,7 +660,7 @@ func newComprehensiveInvoiceSheet(f *excelize.File, ctx context.Context, params 
 	if err != nil {
 		return nil, err
 	}
-	sheet := &comprehensiveInvoiceSheet{stream: sw, ctx: ctx, directory: directory, row: 1, styles: make(map[string]int), widths: []float64{14, 12, 12, 12, 12, 12, 3, 27}}
+	sheet := &comprehensiveInvoiceSheet{stream: sw, ctx: ctx, directory: directory, row: 1, styles: make(map[string]int), widths: []float64{2, 15, 12, 12, 14, 15, 16, 3, 29}}
 	for _, spec := range []struct {
 		name, fill, color string
 		bold              bool
@@ -668,13 +669,13 @@ func newComprehensiveInvoiceSheet(f *excelize.File, ctx context.Context, params 
 		{"title", "FFFFFF", "172B3A", true, 14},
 		{"body", "FFFFFF", "263746", false, 10},
 		{"label", "FFFFFF", "66717D", false, 10},
-		{"rightLabel", "FFFFFF", "66717D", false, 10},
 		{"heading", "FFFFFF", "172B3A", true, 10},
+		{"section", "253E45", "FFFFFF", true, 10},
 		{"band", "F2F3F5", "54606D", true, 10},
 		{"amount", "FFFFFF", "12634C", true, 10},
-		{"amountMoney", "FFFFFF", "12634C", true, 10},
-		{"total", "F5F7F8", "263746", true, 10},
-		{"totalMoney", "F5F7F8", "263746", true, 10},
+		{"amountMoney", "EAF5F1", "12634C", true, 10},
+		{"total", "EAF5F1", "12634C", true, 10},
+		{"totalMoney", "EAF5F1", "12634C", true, 10},
 		{"bodyMoney", "FFFFFF", "263746", false, 10},
 		{"warningMoney", "FFF2DE", "8A4B0A", true, 10},
 		{"mutedMoney", "F1F2F4", "596574", true, 10},
@@ -685,15 +686,15 @@ func newComprehensiveInvoiceSheet(f *excelize.File, ctx context.Context, params 
 		if spec.name == "band" {
 			alignment.Horizontal, alignment.Indent = "center", 0
 		}
-		if spec.name == "rightLabel" {
-			alignment.Horizontal = "right"
-		}
 		numFmt := 0
 		if strings.HasSuffix(spec.name, "Money") {
 			alignment.Horizontal = "right"
 			numFmt = 2
 		}
 		style := &excelize.Style{Font: &excelize.Font{Family: "Microsoft YaHei", Size: spec.size, Bold: spec.bold, Color: spec.color}, Fill: excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{spec.fill}}, Alignment: alignment, NumFmt: numFmt}
+		if spec.name == "title" {
+			style.Border = []excelize.Border{{Type: "bottom", Color: "C8D8D7", Style: 1}}
+		}
 		if spec.name == "body" || spec.name == "bodyMoney" || spec.name == "amountMoney" || spec.name == "total" || spec.name == "totalMoney" {
 			style.Border = []excelize.Border{{Type: "bottom", Color: "E6E9ED", Style: 1}}
 		}
@@ -732,23 +733,33 @@ func newComprehensiveInvoiceSheet(f *excelize.File, ctx context.Context, params 
 		if err := f.SetSheetView(page.name, 0, &excelize.ViewOptions{ShowGridLines: &showGridLines, ZoomScale: &zoom}); err != nil {
 			return nil, err
 		}
-		if err := f.SetPanes(page.name, &excelize.Panes{Freeze: true, YSplit: 3, TopLeftCell: "A4", ActivePane: "bottomLeft"}); err != nil {
+		if err := f.SetPanes(page.name, &excelize.Panes{Freeze: true, YSplit: 4, TopLeftCell: "A5", ActivePane: "bottomLeft"}); err != nil {
 			return nil, err
 		}
 		orientation, paper, fitWidth, fitHeight := "landscape", 9, 1, 0
 		if err := f.SetPageLayout(page.name, &excelize.PageLayoutOptions{Orientation: &orientation, Size: &paper, FitToWidth: &fitWidth, FitToHeight: &fitHeight}); err != nil {
 			return nil, err
 		}
+		margin := 0.25
+		if err := f.SetPageMargins(page.name, &excelize.PageLayoutMarginsOptions{Left: &margin, Right: &margin, Top: &margin, Bottom: &margin}); err != nil {
+			return nil, err
+		}
+		if err := f.SetDefinedName(&excelize.DefinedName{Name: "_xlnm.Print_Titles", RefersTo: "'" + page.name + "'!$1:$4", Scope: page.name}); err != nil {
+			return nil, err
+		}
+	}
+	if err := sheet.writeRow(14); err != nil {
+		return nil, err
 	}
 	for _, row := range []struct {
 		text, style string
 		height      float64
 	}{
-		{"开票记录", "title", 30},
-		{comprehensivePeriod(params), "label", 26},
-		{"单位：人民币元。来源充值的“本次开票”合计等于发票金额，不再扣款。完整流水见“支付凭据”页相同编号。", "label", 24},
+		{"开票记录", "title", 28},
+		{comprehensivePeriod(params), "label", 20},
+		{"“用于本次开票”是来源充值的一部分，不会再扣款。完整交易号见“支付凭据”页相同来源编号。单位：人民币元。", "label", 20},
 	} {
-		if err := sheet.writeRow(row.height, invoiceSheetCell{1, 8, row.text, row.style}); err != nil {
+		if err := sheet.writeRow(row.height, invoiceSheetCell{2, 9, row.text, row.style}); err != nil {
 			return nil, err
 		}
 	}
@@ -768,7 +779,7 @@ func (s *comprehensiveInvoiceSheet) writeRow(height float64, fields ...invoiceSh
 	if err := checkComprehensiveSheetRow(s.ctx, s.directory, s.row); err != nil {
 		return err
 	}
-	cells := make([]any, 8)
+	cells := make([]any, len(s.widths))
 	for _, field := range fields {
 		if len([]rune(field.value)) > excelize.TotalCellChars {
 			return errLogExportExcelCell
@@ -826,7 +837,7 @@ func (s *comprehensiveInvoiceSheet) finish() error {
 			if err := s.payments.writeRow(26, invoiceSheetCell{1, 8, "所选时间和用户没有对应的开票支付凭据", "label"}); err != nil {
 				return err
 			}
-			return s.writeRow(32, invoiceSheetCell{1, 8, "所选时间和用户没有已开出的发票记录", "muted"})
+			return s.writeRow(32, invoiceSheetCell{2, 9, "所选时间和用户没有已开出的发票记录", "muted"})
 		}
 		return nil
 	}
@@ -837,10 +848,13 @@ func (s *comprehensiveInvoiceSheet) finish() error {
 			statusStyle = "warning"
 		}
 		amountStyle := "amountMoney"
+		if s.voided {
+			amountStyle = "mutedMoney"
+		}
 		if v[23] != "" {
 			amountStyle = "warningMoney"
 		}
-		if err := s.writeRow(30, invoiceSheetCell{1, 1, reference, "body"}, invoiceSheetCell{2, 3, v[12], "body"}, invoiceSheetCell{4, 4, v[15], "body"}, invoiceSheetCell{5, 5, v[13], "bodyMoney"}, invoiceSheetCell{6, 6, v[21], amountStyle}, invoiceSheetCell{8, 8, v[22], statusStyle}); err != nil {
+		if err := s.writeRow(26, invoiceSheetCell{2, 2, reference, "body"}, invoiceSheetCell{3, 4, v[12], "body"}, invoiceSheetCell{5, 5, v[15], "body"}, invoiceSheetCell{6, 6, v[13], "bodyMoney"}, invoiceSheetCell{7, 7, v[21], amountStyle}, invoiceSheetCell{9, 9, v[22], statusStyle}); err != nil {
 			return err
 		}
 		for _, row := range []struct {
@@ -862,7 +876,7 @@ func (s *comprehensiveInvoiceSheet) finish() error {
 			}
 		}
 		if v[23] != "" {
-			if err := s.writeRow(24, invoiceSheetCell{1, 1, reference, "warning"}, invoiceSheetCell{2, 8, v[23], "warning"}); err != nil {
+			if err := s.writeRow(24, invoiceSheetCell{2, 2, reference, "warning"}, invoiceSheetCell{3, 9, v[23], "warning"}); err != nil {
 				return err
 			}
 			if err := s.payments.writeRow(24, invoiceSheetCell{1, 1, "待核对", "warning"}, invoiceSheetCell{2, 8, v[23], "warning"}); err != nil {
@@ -874,6 +888,9 @@ func (s *comprehensiveInvoiceSheet) finish() error {
 		}
 	}
 	style, note := "total", "与发票金额一致"
+	if s.voided {
+		style, note = "muted", "已作废，仅保留来源记录"
+	}
 	amount := s.allocated.Div(decimal.NewFromInt(100)).StringFixed(2)
 	if s.sourceCount == 0 {
 		style, note, amount = "warning", "缺少历史来源关联，无法核对组成", "未记录"
@@ -883,7 +900,7 @@ func (s *comprehensiveInvoiceSheet) finish() error {
 		style, note = "warning", "金额合计一致，支付凭据待核对"
 	}
 	s.current = false
-	if err := s.writeRow(26, invoiceSheetCell{1, 5, fmt.Sprintf("来源合计（%d笔充值）", s.sourceCount), style}, invoiceSheetCell{6, 6, amount, style + "Money"}, invoiceSheetCell{8, 8, note, style}); err != nil {
+	if err := s.writeRow(26, invoiceSheetCell{2, 6, fmt.Sprintf("来源合计（%d笔充值）", s.sourceCount), style}, invoiceSheetCell{7, 7, amount, style + "Money"}, invoiceSheetCell{9, 9, note, style}); err != nil {
 		return err
 	}
 	s.sources = nil
@@ -906,7 +923,8 @@ func (s *comprehensiveInvoiceSheet) appendRecord(v []string) error {
 		}
 		s.total = total.Mul(decimal.NewFromInt(100))
 		statusStyle := "amount"
-		if strings.HasPrefix(v[9], "已作废") {
+		s.voided = strings.HasPrefix(v[9], "已作废")
+		if s.voided {
 			statusStyle = "muted"
 		} else if v[9] != "已开票" {
 			statusStyle = "warning"
@@ -919,28 +937,26 @@ func (s *comprehensiveInvoiceSheet) appendRecord(v []string) error {
 		}
 		for _, row := range [][]invoiceSheetCell{
 			{},
-			{{1, 6, fmt.Sprintf("发票 F%03d", s.count), "heading"}, {7, 8, v[9], statusStyle}},
-			{{1, 3, "发票号码", "label"}, {4, 6, "开票登记时间", "label"}, {7, 8, "发票金额（" + currency + "）", "rightLabel"}},
-			{{1, 3, v[6], "heading"}, {4, 6, v[1], "heading"}, {7, 8, v[11], statusStyle + "Money"}},
-			{{1, 8, "用户：" + v[3] + "（ID：" + v[4] + "）    票面日期：" + v[2], "label"}},
-			{{1, 8, "抬头：" + v[8], "label"}},
-			{{1, 8, "申请单号：" + v[5], "label"}},
+			{{2, 5, fmt.Sprintf("发票 F%03d", s.count), "section"}, {6, 7, "发票金额（" + currency + "）", "section"}, {9, 9, v[9], statusStyle}},
+			{{2, 5, "发票号码：" + v[6], "heading"}, {6, 7, v[11], statusStyle + "Money"}, {9, 9, "票面日期：" + v[2], "label"}},
+			{{2, 5, "用户：" + v[3] + "（ID：" + v[4] + "）", "label"}, {6, 9, "开票登记：" + v[1], "label"}},
+			{{2, 5, "抬头：" + v[8], "label"}, {6, 9, "申请单号：" + v[5], "label"}},
 		} {
-			height := 23.0
+			height := 24.0
 			if len(row) == 0 {
-				height = 10
+				height = 14
 			}
 			if err := s.writeRow(height, row...); err != nil {
 				return err
 			}
 		}
 		if v[7] != "" {
-			if err := s.writeRow(23, invoiceSheetCell{1, 8, "发票代码：" + v[7], "label"}); err != nil {
+			if err := s.writeRow(23, invoiceSheetCell{2, 9, "发票代码：" + v[7], "label"}); err != nil {
 				return err
 			}
 		}
 		if v[23] != "" {
-			if err := s.writeRow(26, invoiceSheetCell{1, 8, v[23], "warning"}); err != nil {
+			if err := s.writeRow(26, invoiceSheetCell{2, 9, v[23], "warning"}); err != nil {
 				return err
 			}
 		}
@@ -958,7 +974,7 @@ func (s *comprehensiveInvoiceSheet) appendRecord(v []string) error {
 				return err
 			}
 		}
-		return s.writeRow(26, invoiceSheetCell{1, 1, "关联编号", "band"}, invoiceSheetCell{2, 3, "来源充值时间", "band"}, invoiceSheetCell{4, 4, "支付方式", "band"}, invoiceSheetCell{5, 5, "充值金额", "band"}, invoiceSheetCell{6, 6, "本次开票", "band"}, invoiceSheetCell{8, 8, "支付核验", "band"})
+		return s.writeRow(24, invoiceSheetCell{2, 2, "来源编号", "band"}, invoiceSheetCell{3, 4, "来源充值时间", "band"}, invoiceSheetCell{5, 5, "支付方式", "band"}, invoiceSheetCell{6, 6, "充值金额", "band"}, invoiceSheetCell{7, 7, "用于本次开票", "band"}, invoiceSheetCell{9, 9, "支付核验", "band"})
 	}
 	s.sourceCount++
 	if s.sourceCount > 5000 {

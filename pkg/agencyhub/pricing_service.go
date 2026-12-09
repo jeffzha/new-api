@@ -215,7 +215,6 @@ func (a *App) respondModelSales(c *gin.Context, agency model.Agency, policy agen
 		respondError(c, http.StatusInternalServerError, "database_error", "读取实时模型与渠道失败", nil)
 		return
 	}
-	internalChannels := internalChannelIDs(rows)
 	publicModels := make(map[string]struct{})
 	for _, row := range publicLiveModelChannels(rows) {
 		publicModels[row.Model] = struct{}{}
@@ -261,7 +260,9 @@ func (a *App) respondModelSales(c *gin.Context, agency model.Agency, policy agen
 	}
 	for _, price := range platform.ModelPrices {
 		_, hasPublicAbility := publicModels[price.OriginModelName]
-		if !price.IsPricingConfirmed() || !priceVisibleToAgencies(price, hasPublicAbility, internalChannels) {
+		// Historical prices remain stored for settlement and future reactivation,
+		// but are not offers when no enabled public channel serves the model.
+		if !price.IsPricingConfirmed() || !hasPublicAbility {
 			continue
 		}
 		resolved, resolveErr := agencycontract.Resolve(effective, price.OriginModelName)

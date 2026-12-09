@@ -1,4 +1,4 @@
-// agency-stats-prepare explicitly prepares the regional daily-stat checkpoint.
+// agency-stats-prepare prepares regional checkpoints or drains one snapshot page.
 // It does not migrate business tables or start HTTP/background services.
 package main
 
@@ -7,6 +7,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -16,12 +18,51 @@ import (
 
 func main() {
 	states := flag.Bool("states", false, "also prepare mutable report snapshot checkpoints")
+	flushGateway := flag.String("flush-states-for", "", "drain one due report snapshot page for the configured gateway, without migration")
 	flag.Parse()
+	flush := false
+	flag.Visit(func(f *flag.Flag) { flush = flush || f.Name == "flush-states-for" })
 	common.InitEnv()
 	common.IsMasterNode = false
+	if flag.NArg() != 0 || (*states && flush) {
+		fmt.Fprintln(os.Stderr, "choose preparation or one bounded snapshot flush")
+		os.Exit(1)
+	}
+	if flush && (*flushGateway == "" || os.Getenv("OPS_GATEWAY_ID") != *flushGateway || os.Getenv("OPS_DISTRIBUTOR_EVENTS_ENABLED") != "true") {
+		fmt.Fprintln(os.Stderr, "snapshot flush requires a matching gateway and enabled event capture")
+		os.Exit(1)
+	}
 	if os.Getenv("SQL_DSN") == "" {
 		fmt.Fprintln(os.Stderr, "explicit regional SQL_DSN required")
 		os.Exit(1)
+	}
+	stopCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if flush {
+		ctx, cancel := context.WithTimeout(stopCtx, time.Second)
+		defer cancel()
+		db, err := model.OpenCNIntegrityOperatorDB(ctx)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "snapshot checkpoint database unavailable")
+			os.Exit(1)
+		}
+		pool, err := db.DB()
+		if err != nil {
+			os.Exit(1)
+		}
+		defer pool.Close()
+		db = db.WithContext(ctx)
+		if err := model.ValidateAgencyOpsStateIndex(db); err != nil {
+			fmt.Fprintln(os.Stderr, "snapshot checkpoint index not ready")
+			os.Exit(1)
+		}
+		count, err := model.FlushAgencyOpsStates(db, time.Now().UnixMilli(), false)
+		fmt.Printf("snapshot_events_emitted=%d\n", count)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "snapshot flush incomplete; uncommitted checkpoints retained")
+			os.Exit(1)
+		}
+		return
 	}
 	if err := model.InitDB(); err != nil {
 		fmt.Fprintln(os.Stderr, "checkpoint database unavailable")
@@ -33,7 +74,7 @@ func main() {
 	}
 	defer pool.Close()
 	pool.SetMaxOpenConns(1)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(stopCtx, 15*time.Second)
 	defer cancel()
 	err = model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if tx.Dialector.Name() == "postgres" {

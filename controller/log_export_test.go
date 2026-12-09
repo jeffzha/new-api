@@ -477,11 +477,12 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 				}{
 					{0, 6, "10.00"}, {1, 1, "发票号码：001234567890123456789012"}, {3, 5, "申请单号：" + invoice.ApplicationNo},
 					{3, 1, "抬头：'=unsafe-title"}, {4, 6, "用于本次开票"}, {5, 5, "100.00"}, {5, 6, "4.00"},
-					{10, 6, "6.00"}, {14, 6, "10.00"},
+					{11, 6, "6.00"}, {15, 6, "10.00"},
 				} {
 					assert.Equal(t, cell.value, rows[start+cell.offset][cell.column])
 				}
 				assert.Contains(t, rows[start+5][2], "1970-01-01 08:01:40")
+				assert.Empty(t, rows[start+9], "recharge source groups have a blank separating row")
 				// Complete payment evidence stays directly beneath its recharge.
 				invoiceIdentityCount := 0
 				var contributions []string
@@ -508,7 +509,7 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 				assert.Equal(t, "202612041234567890123456789", rows[start+6][6])
 				assert.Equal(t, "business-order", rows[start+7][2])
 				assert.NotContains(t, fmt.Sprint(rows), "another-users-reference")
-				for _, offset := range []int{0, 4, 5, 6, 14} {
+				for _, offset := range []int{0, 4, 5, 6, 15} {
 					cell, err := excelize.CoordinatesToCellName(2, start+offset+1)
 					require.NoError(t, err)
 					styleID, err := book.GetCellStyle("开票记录", cell)

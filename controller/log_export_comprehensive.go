@@ -816,6 +816,9 @@ func (s *comprehensiveInvoiceSheet) finish() error {
 			amountStyle = "warningMoney"
 		}
 		if i > 0 {
+			if err := s.writeRow(12); err != nil {
+				return err
+			}
 			if err := s.writeRow(24, invoiceSheetCell{2, 2, "来源编号", "band"}, invoiceSheetCell{3, 4, "来源充值时间", "band"}, invoiceSheetCell{5, 5, "支付方式", "band"}, invoiceSheetCell{6, 6, "充值金额", "band"}, invoiceSheetCell{7, 7, "用于本次开票", "band"}, invoiceSheetCell{8, 9, "支付核验", "band"}); err != nil {
 				return err
 			}

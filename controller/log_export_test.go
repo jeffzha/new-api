@@ -240,7 +240,7 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			book, err := excelize.OpenReader(bytes.NewReader(output.Bytes()))
 			require.NoError(t, err)
 			assert.Equal(t, []string{"用户汇总", "充值明细", "开票记录", "字段说明"}, book.GetSheetList())
-			assert.Contains(t, mustCellValue(t, book, "开票记录", "X5"), "缺少历史开票充值关联")
+			assert.Contains(t, mustCellValue(t, book, "开票记录", "C11"), "缺少历史开票充值关联")
 			assert.Contains(t, mustCellValue(t, book, "字段说明", "B5"), "不会再扣钱包")
 			assert.Equal(t, "历史重建", mustCellValue(t, book, "充值明细", "S5"))
 			assert.Equal(t, "202612041234567890123456789", mustCellValue(t, book, "充值明细", "G5"))
@@ -460,10 +460,73 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 				defer book.Close()
 				rows, err := book.GetRows("开票记录")
 				require.NoError(t, err)
-				assert.Contains(t, rows[2][0], "1970-01-01 08:01:45 至 1970-01-01 08:02:10")
+				assert.Contains(t, rows[1][0], "1970-01-01 08:01:45 至 1970-01-01 08:02:10")
 				assert.Equal(t, "25.00", mustCellValue(t, book, "用户汇总", "E5"), "voided invoices are excluded; pending voids still count")
+				start := 0
+				for i, row := range rows {
+					if len(row) > 2 && row[0] == "开票申请单号" && row[2] == invoice.ApplicationNo {
+						start = i - 4
+					}
+				}
+				require.Positive(t, start)
+				for _, cell := range []struct {
+					offset, column int
+					value          string
+				}{
+					{1, 2, "10.00"}, {3, 2, "001234567890123456789012"}, {4, 2, invoice.ApplicationNo},
+					{5, 2, "'=unsafe-title"}, {6, 4, "本次用于开票（元）"}, {7, 2, "100.00"}, {7, 4, "4.00"},
+					{8, 4, "6.00"}, {9, 4, "10.00"}, {12, 2, "business-order"},
+					{13, 2, "450000012345678901234567890"}, {14, 2, "202612041234567890123456789"},
+				} {
+					assert.Equal(t, cell.value, rows[start+cell.offset][cell.column])
+				}
+				assert.Contains(t, rows[start+7][0], "1970-01-01 08:01:40")
+				// Only eight visible columns, and no repeated invoice identity per source.
+				invoiceIdentityCount := 0
+				var contributions []string
+				for _, row := range rows {
+					assert.LessOrEqual(t, len(row), 8)
+					for _, value := range row {
+						if value == invoice.ApplicationNo {
+							invoiceIdentityCount++
+						}
+					}
+					if len(row) > 4 && strings.HasPrefix(row[0], "充值 02") {
+						contributions = append(contributions, row[4])
+					}
+					if len(row) > 6 && row[0] == "来源合计（2笔充值）" {
+						assert.Equal(t, "10.00", row[4])
+						assert.Equal(t, "来源合计与发票金额一致", row[6])
+					}
+				}
+				assert.Equal(t, 1, invoiceIdentityCount)
+				assert.Contains(t, contributions, "6.00")
+				amountCell, err := excelize.CoordinatesToCellName(5, start+8)
+				require.NoError(t, err)
+				require.NoError(t, book.SetCellFormula("开票记录", "Z1", "SUM("+amountCell+")"))
+				summed, err := book.CalcCellValue("开票记录", "Z1")
+				require.NoError(t, err)
+				assert.Equal(t, "4", summed, "amounts remain summable while payment identifiers retain their text")
+				assert.Contains(t, fmt.Sprint(rows), "来源金额待核对")
+				assert.Contains(t, fmt.Sprint(rows), "已作废（不计期间已开票）")
+				assert.NotContains(t, fmt.Sprint(rows), "outside-invoice")
+				assert.NotContains(t, fmt.Sprint(rows), "not-issued-invoice")
+				assert.NotContains(t, fmt.Sprint(rows), "another-users-invoice")
+				assert.NotContains(t, fmt.Sprint(rows), "private-tax-number")
+				assert.NotContains(t, fmt.Sprint(rows), "private@example.invalid")
+				output.Reset()
+				require.NoError(t, streamComprehensiveCSV(context.Background(), exportParams, &output))
+				reader := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(output.Bytes(), []byte{0xef, 0xbb, 0xbf})))
+				csvRows, err := reader.ReadAll()
+				require.NoError(t, err)
+				var invoiceRows [][]string
+				for _, row := range csvRows {
+					if row[0] == "开票记录" {
+						invoiceRows = append(invoiceRows, row[31:])
+					}
+				}
 				var sourceRows [][]string
-				for _, row := range rows[4:] {
+				for _, row := range invoiceRows {
 					assert.Equal(t, owner.Username, row[3])
 					if row[5] == invoice.ApplicationNo {
 						sourceRows = append(sourceRows, row)
@@ -494,18 +557,7 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 				assert.NotContains(t, fmt.Sprint(rows), "another-users-invoice")
 				assert.NotContains(t, fmt.Sprint(rows), "private-tax-number")
 				assert.NotContains(t, fmt.Sprint(rows), "private@example.invalid")
-				output.Reset()
-				require.NoError(t, streamComprehensiveCSV(context.Background(), exportParams, &output))
-				reader := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(output.Bytes(), []byte{0xef, 0xbb, 0xbf})))
-				csvRows, err := reader.ReadAll()
-				require.NoError(t, err)
-				var invoiceRows [][]string
-				for _, row := range csvRows {
-					if row[0] == "开票记录" {
-						invoiceRows = append(invoiceRows, row[31:])
-					}
-				}
-				require.Len(t, invoiceRows, len(rows)-4)
+				require.Len(t, invoiceRows, 12)
 				assert.Equal(t, sourceRows[1][18], invoiceRows[2][18])
 				var unchanged model.TopUp
 				require.NoError(t, db.First(&unchanged, topup.Id).Error)
@@ -592,6 +644,27 @@ func TestLogExportQueryRestrictsUsernameToRoot(t *testing.T) {
 			require.Equal(t, tt.wantUserID, params.UserID)
 		})
 	}
+}
+
+func TestInvoiceSheetEmptyAndExportLimits(t *testing.T) {
+	book := excelize.NewFile()
+	defer book.Close()
+	require.NoError(t, book.SetSheetName("Sheet1", "开票记录"))
+	sheet, err := newComprehensiveInvoiceSheet(book, context.Background(), model.LogExportParams{}, t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, sheet.finish())
+	require.NoError(t, sheet.writeRow(26, invoiceSheetCell{1, 2, "92233720368547758.07", "amountMoney"}))
+	require.NoError(t, sheet.stream.Flush())
+	assert.Equal(t, "所选时间和用户没有已开出的发票记录", mustCellValue(t, book, "开票记录", "A4"))
+	assert.Equal(t, "92233720368547758.07", mustCellValue(t, book, "开票记录", "A5"), "large historical amounts must not lose cents in Excel")
+	sheet.row = excelize.TotalRows + 1
+	assert.ErrorIs(t, sheet.writeRow(26), errLogExportExcelRows)
+	sheet.row = 5
+	assert.ErrorIs(t, sheet.writeRow(26, invoiceSheetCell{1, 8, strings.Repeat("长", excelize.TotalCellChars+1), "body"}), errLogExportExcelCell)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	sheet.ctx = ctx
+	assert.ErrorIs(t, sheet.writeRow(26), context.Canceled)
 }
 
 func TestWriteLogExportRowFollowsFixedTemplateColumns(t *testing.T) {

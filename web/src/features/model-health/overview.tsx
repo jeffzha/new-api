@@ -28,6 +28,8 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { TableScrollArea } from '@/components/ui/table-scroll-area'
+import { CompactDateTimeRangePicker } from '@/features/usage-logs/components/compact-date-time-range-picker'
+import dayjs from '@/lib/dayjs'
 
 import {
   loadHealth,
@@ -43,6 +45,7 @@ import {
   type Selection,
 } from './api'
 import { HealthCharts } from './health-charts'
+import { resolveHealthTimeRange } from './lib/time-range'
 import { HealthModelName } from './model-name'
 import { DetectionRunSummary, ReconcileDialog } from './reconcile-dialog'
 import { EvidenceButton } from './records'
@@ -57,6 +60,22 @@ const filters = {
   state: '',
   range: '24',
 }
+const timePresets = [
+  {
+    labelKey: 'signal.24h',
+    range: () => {
+      const end = new Date()
+      return { start: new Date(end.getTime() - 86400000), end }
+    },
+  },
+  {
+    labelKey: 'Last 7 days',
+    range: () => {
+      const end = new Date()
+      return { start: new Date(end.getTime() - 7 * 86400000), end }
+    },
+  },
+]
 
 export function HealthOverview(props: {
   access: Access
@@ -66,7 +85,17 @@ export function HealthOverview(props: {
   const [form, setForm] = useState(filters)
   const [expanded, setExpanded] = useState(false)
   const [params, setParams] = useState(filters)
-  const [until, setUntil] = useState(() => Math.floor(Date.now() / 1000) + 1)
+  const [window, setWindow] = useState(() => {
+    const to = Math.floor(Date.now() / 1000) + 1
+    return { from: to - 86400, to }
+  })
+  const [customFrom, setCustomFrom] = useState<Date | undefined>(
+    () => new Date(window.from * 1000)
+  )
+  const [customTo, setCustomTo] = useState<Date | undefined>(
+    () => new Date(window.to * 1000)
+  )
+  const [rangeError, setRangeError] = useState('')
   const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 20 })
   const page = pagination.pageIndex + 1
   const setPage = (value: number) =>
@@ -74,17 +103,15 @@ export function HealthOverview(props: {
   const [selected, setSelected] = useState<{ row: Row; endpoint: Endpoint }>()
   const [probe, setProbe] = useState<{ row: Row; endpoint: string }>()
   const query = useQuery({
-    queryKey: ['model-health', 'overview', params, pagination, until],
+    queryKey: ['model-health', 'overview', params, pagination, window],
     queryFn: ({ signal }) => {
-      const to = until
       return loadHealth<Overview>(
         '/overview',
         {
           ...params,
           page,
           limit: pagination.pageSize,
-          from: to - Number(params.range) * 3600,
-          to,
+          ...window,
         },
         signal
       )
@@ -127,17 +154,28 @@ export function HealthOverview(props: {
       ],
     ],
     ['state', t('Health status'), ['healthy', 'abnormal', 'slow', 'waiting']],
-    ['range', t('Time range'), ['24', '168', '720']],
   ] as const
   return (
     <div className='model-health-overview flex h-full min-h-0 flex-col gap-3 pt-3'>
       <form
-        className='bg-card grid shrink-0 grid-cols-2 gap-2 rounded-xl border p-3 md:grid-cols-4 xl:grid-cols-[minmax(150px,1.5fr)_100px_repeat(5,minmax(95px,1fr))_auto_auto]'
+        className='bg-card grid shrink-0 grid-cols-2 gap-2 rounded-xl border p-3 md:grid-cols-4 xl:grid-cols-[minmax(150px,1.5fr)_100px_repeat(4,minmax(95px,1fr))_minmax(210px,1.5fr)_auto_auto]'
         onSubmit={(event) => {
           event.preventDefault()
+          const selectedRange = resolveHealthTimeRange(
+            form.range,
+            customFrom,
+            customTo
+          )
+          if (selectedRange.error !== undefined) {
+            setRangeError(selectedRange.error)
+            return
+          }
+          setRangeError('')
           setPage(1)
           setParams(form)
-          setUntil(Math.floor(Date.now() / 1000) + 1)
+          setWindow(selectedRange)
+          setCustomFrom(new Date(selectedRange.from * 1000))
+          setCustomTo(new Date(selectedRange.to * 1000))
         }}
       >
         {(
@@ -198,17 +236,42 @@ export function HealthOverview(props: {
               value={form[key]}
               onChange={(e) => setForm({ ...form, [key]: e.target.value })}
             >
-              {key !== 'range' && <option value=''>{label}</option>}
+              <option value=''>{label}</option>
               {values.map((v) => (
                 <option key={v} value={v}>
-                  {key === 'range'
-                    ? t('{{hours}} hours', { hours: v })
-                    : t(v === 'image' ? 'Image' : v)}
+                  {t(v === 'image' ? 'Image' : v)}
                 </option>
               ))}
             </NativeSelect>
           </label>
         ))}
+        <CompactDateTimeRangePicker
+          className='min-w-0 max-sm:[&_span]:truncate max-sm:[&_span]:whitespace-nowrap'
+          ariaLabel={t('Time range')}
+          triggerLabel={
+            customFrom && customTo
+              ? `${dayjs(customFrom).format('MM/DD HH:mm')} ~ ${dayjs(customTo).format('MM/DD HH:mm')}`
+              : t('Time range')
+          }
+          start={customFrom}
+          end={customTo}
+          presets={timePresets}
+          description={t('Select a time range of at most 7 days')}
+          validateRange={(range) => {
+            const result = resolveHealthTimeRange(
+              'custom',
+              range.start,
+              range.end
+            )
+            return result.error ? t(result.error) : undefined
+          }}
+          onChange={(range) => {
+            setCustomFrom(range.start)
+            setCustomTo(range.end)
+            setForm({ ...form, range: 'custom' })
+            setRangeError('')
+          }}
+        />
         <Button type='submit'>
           <Search aria-hidden='true' />
           {t('Search')}
@@ -230,17 +293,35 @@ export function HealthOverview(props: {
             setForm(filters)
             setParams(filters)
             setPage(1)
-            setUntil(Math.floor(Date.now() / 1000) + 1)
+            const to = Math.floor(Date.now() / 1000) + 1
+            setWindow({ from: to - 86400, to })
+            setCustomFrom(new Date((to - 86400) * 1000))
+            setCustomTo(new Date(to * 1000))
+            setRangeError('')
           }}
         >
           <RotateCcw aria-hidden='true' />
         </Button>
+        <div id='health-range-error' className='col-span-full empty:hidden'>
+          {rangeError && (
+            <p role='alert' className='text-destructive text-sm'>
+              {t(rangeError)}
+            </p>
+          )}
+        </div>
       </form>
       {query.isPending && <LoadingState />}
       {query.isError && <ErrorState onRetry={() => void query.refetch()} />}
       {query.data && (
         <>
-          <HealthCharts data={query.data} hours={params.range} />
+          <HealthCharts
+            data={query.data}
+            timeLabel={
+              params.range === 'custom'
+                ? `${when(window.from)} \u2013 ${when(window.to)}`
+                : t(params.range === '168' ? 'Last 7 days' : 'signal.24h')
+            }
+          />
           <div className='bg-card flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border'>
             <div className='flex shrink-0 items-center justify-between border-b px-4 py-2.5'>
               <h2 className='font-semibold'>
@@ -260,7 +341,12 @@ export function HealthOverview(props: {
               className='min-h-0 flex-1 overflow-hidden'
             >
               <TableScrollArea
-                key={JSON.stringify([page, pagination.pageSize, params, until])}
+                key={JSON.stringify([
+                  page,
+                  pagination.pageSize,
+                  params,
+                  window,
+                ])}
                 className='table-scroll-area-fill h-full max-h-none'
               >
                 <StaticDataTable

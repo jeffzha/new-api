@@ -432,8 +432,8 @@ func List(ctx context.Context, f Filter) (Overview, error) {
 	if f.From == 0 {
 		f.From = f.To - 86400
 	}
-	if f.From < 1 || f.To > now+60 || f.From >= f.To || f.To-f.From > 30*86400 {
-		return result, invalid("Select a time range of at most 30 days")
+	if f.From < 1 || f.To > now+60 || f.From >= f.To || f.To-f.From > 7*86400 {
+		return result, invalid("Select a time range of at most 7 days")
 	}
 	worker, err := readWorkerState(db)
 	if err != nil {

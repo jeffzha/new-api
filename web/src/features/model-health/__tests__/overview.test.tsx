@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, within, waitFor } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  screen,
+  within,
+  waitFor,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 
@@ -221,6 +227,99 @@ it('keeps all matching outcome totals unchanged across pages and page sizes', as
   ).toBeVisible()
   expect(screen.getByText('No completed samples')).toBeVisible()
   expect(screen.queryByText('Text fixture')).not.toBeInTheDocument()
+})
+
+it('keeps the range picker in a popover and queries only confirmed ranges up to seven days', async () => {
+  const requests: { from: number; to: number; page: number }[] = []
+  api.defaults.adapter = async (config) => {
+    requests.push(config.params)
+    return {
+      config,
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      data: { success: true, data: { rows: [], total: 0, counts: {} } },
+    }
+  }
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  clients.push(client)
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={client}>
+      <HealthOverview
+        access={{
+          probe: false,
+          rules: false,
+          notify: false,
+          export: false,
+          worker: false,
+        }}
+        onRules={vi.fn()}
+      />
+    </QueryClientProvider>
+  )
+  await screen.findByRole('region', { name: 'Health distribution' })
+  const range = screen.getByRole('button', { name: 'Time range' })
+  expect(screen.queryByLabelText('Start Time')).not.toBeInTheDocument()
+  await user.click(range)
+  expect(range).toHaveAttribute('aria-expanded', 'true')
+  expect(screen.getByLabelText('Start Time')).toBeVisible()
+  expect(
+    screen.queryByRole('button', { name: 'Current month' })
+  ).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Last 7 days' }))
+  expect(range).toHaveAttribute('aria-expanded', 'false')
+  expect(requests).toHaveLength(1)
+  await user.click(screen.getByRole('button', { name: 'Search' }))
+  await waitFor(() => {
+    const last = requests.at(-1)
+    expect(last && last.to - last.from).toBe(7 * 86400)
+  })
+  await user.click(range)
+  const start = screen.getByLabelText('Start Time')
+  const end = screen.getByLabelText('End Time')
+  fireEvent.change(start, { target: { value: '2026-10-01T12:00:00' } })
+  fireEvent.change(end, { target: { value: '2026-10-09T12:00:00' } })
+  const before = requests.length
+  await user.click(screen.getByRole('button', { name: /^Confirm$/ }))
+  expect(screen.getByRole('alert')).toHaveTextContent(
+    'Select a time range of at most 7 days'
+  )
+  expect(start).toHaveAttribute('aria-invalid', 'true')
+  expect(requests).toHaveLength(before)
+  expect(range).toHaveAttribute('aria-expanded', 'true')
+  fireEvent.change(end, { target: { value: '2026-10-02T12:00:00' } })
+  expect(start).not.toHaveAttribute('aria-invalid')
+  await user.click(screen.getByRole('button', { name: /^Confirm$/ }))
+  expect(range).toHaveAttribute('aria-expanded', 'false')
+  expect(requests).toHaveLength(before)
+  await user.click(screen.getByRole('button', { name: 'Search' }))
+  await waitFor(() => expect(requests).toHaveLength(before + 1))
+  const custom = requests.at(-1)
+  expect(custom).toBeDefined()
+  if (!custom) throw new Error('Expected a custom time-range request')
+  expect(custom.to - custom.from).toBe(86400)
+  expect(custom.page).toBe(1)
+  expect(screen.getAllByText(/\d{4}.*\u2013.*\d{4}/)).toHaveLength(2)
+  await user.click(range)
+  fireEvent.change(screen.getByLabelText('Start Time'), {
+    target: { value: '' },
+  })
+  await user.click(screen.getByRole('button', { name: /^Confirm$/ }))
+  expect(screen.getByRole('alert')).toHaveTextContent(
+    'Select both start and end times'
+  )
+  expect(requests).toHaveLength(before + 1)
+  await user.keyboard('{Escape}')
+  await user.click(screen.getByRole('button', { name: 'Reset filters' }))
+  await waitFor(() => {
+    const last = requests.at(-1)
+    expect(last && last.to - last.from).toBe(86400)
+  })
+  expect(screen.queryByLabelText('Start Time')).not.toBeInTheDocument()
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })
 
 function blockingDetectionFixture(state: string, rules = true) {

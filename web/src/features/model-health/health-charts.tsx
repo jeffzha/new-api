@@ -26,7 +26,7 @@ const healthColors = {
   waiting: 'var(--muted-foreground)',
 }
 
-export function HealthCharts(props: { data: Overview; hours: string }) {
+export function HealthCharts(props: { data: Overview; timeLabel: string }) {
   const { t } = useTranslation()
   const health = (
     Object.keys(healthColors) as (keyof typeof healthColors)[]
@@ -58,7 +58,7 @@ export function HealthCharts(props: { data: Overview; hours: string }) {
 
   return (
     <div className='shrink-0'>
-      <div className='grid min-w-0 grid-cols-2 gap-3 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]'>
+      <div className='grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]'>
         <section
           aria-label={t('Health distribution')}
           className='bg-card min-w-0 rounded-xl border px-4 py-3'
@@ -71,7 +71,7 @@ export function HealthCharts(props: { data: Overview; hours: string }) {
             {t('Health distribution')}
           </h2>
           <p className='text-muted-foreground mt-1 text-xs'>
-            {t('All matching models · {{hours}} hours', { hours: props.hours })}
+            {t('All matching models · {{range}}', { range: props.timeLabel })}
           </p>
           {props.data.total ? (
             <div className='grid min-w-0 items-center gap-4 pt-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]'>
@@ -132,7 +132,7 @@ export function HealthCharts(props: { data: Overview; hours: string }) {
             {t('Call outcomes')}
           </h2>
           <p className='text-muted-foreground mt-1 text-xs'>
-            {t('All matching models · {{hours}} hours', { hours: props.hours })}
+            {t('All matching models · {{range}}', { range: props.timeLabel })}
           </p>
           {outcomes.some((item) => item.success + item.incomplete > 0) ? (
             <>

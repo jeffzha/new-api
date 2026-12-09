@@ -632,13 +632,13 @@ func TestChannelAndEndpointEvidenceStaySeparate(t *testing.T) {
 	}
 }
 
-func TestOverviewIsReadOnlyAndThirtyDayRangeIsAccepted(t *testing.T) {
+func TestOverviewIsReadOnlyAndLimitedToSevenDays(t *testing.T) {
 	db := healthDB(t)
 	migrateHealth(t, db)
 	channel := model.Channel{Name: "Needs review", Type: constant.ChannelTypeAdvancedCustom, Models: "example-chat", Status: common.ChannelStatusEnabled, OtherSettings: "invalid json"}
 	require.NoError(t, db.Create(&channel).Error)
 	now := time.Now().Unix()
-	filter := Filter{From: now - 30*86400, To: now, Limit: 20}
+	filter := Filter{From: now - 7*86400, To: now, Limit: 20}
 	result, err := List(context.Background(), filter)
 	require.NoError(t, err)
 	require.Len(t, result.Rows, 1)
@@ -649,6 +649,21 @@ func TestOverviewIsReadOnlyAndThirtyDayRangeIsAccepted(t *testing.T) {
 	filter.From--
 	_, err = List(context.Background(), filter)
 	assert.True(t, IsValidation(err))
+	assert.EqualError(t, err, "Select a time range of at most 7 days")
+	// Historical custom ranges use the same half-open boundaries as presets.
+	channel.Type, channel.OtherSettings = constant.ChannelTypeOpenAI, ""
+	require.NoError(t, db.Save(&channel).Error)
+	from, to := now-14*86400, now-13*86400
+	for i, at := range []int64{from - 1, from, to - 1, to} {
+		require.NoError(t, db.Create(&model.OpsRequestEvent{RequestID: fmt.Sprintf("custom-range-%d", i), ChannelID: channel.Id, ModelName: channel.Models, UpstreamModelName: channel.Models, Method: "POST", Path: "/v1/chat/completions", OccurredAtMs: at * 1000, CompletedAtMs: at * 1000, Success: true}).Error)
+	}
+	result, err = List(context.Background(), Filter{From: from, To: to, Limit: 20})
+	require.NoError(t, err)
+	assert.Equal(t, 2, result.Outcomes.UserOK)
+	for _, invalidRange := range []Filter{{From: to, To: from}, {From: from, To: from}, {From: now, To: now + 3600}} {
+		_, err = List(context.Background(), invalidRange)
+		assert.True(t, IsValidation(err))
+	}
 }
 
 func TestOverviewTotalsIncludeEveryActiveTargetRegardlessOfPage(t *testing.T) {

@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { CalendarDays } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
@@ -36,6 +36,14 @@ interface CompactDateTimeRangePickerProps {
   onChange: (range: { start?: Date; end?: Date }) => void
   emptyLabel?: string
   className?: string
+  ariaLabel?: string
+  triggerLabel?: string
+  description?: string
+  presets?: readonly {
+    labelKey: string
+    range: () => { start: Date; end: Date }
+  }[]
+  validateRange?: (range: { start?: Date; end?: Date }) => string | undefined
 }
 
 function toInputValue(date?: Date): string {
@@ -54,11 +62,18 @@ export function CompactDateTimeRangePicker({
   onChange,
   emptyLabel,
   className,
+  ariaLabel,
+  triggerLabel,
+  description,
+  presets,
+  validateRange,
 }: CompactDateTimeRangePickerProps) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   const [draftStart, setDraftStart] = useState(toInputValue(start))
   const [draftEnd, setDraftEnd] = useState(toInputValue(end))
+  const [error, setError] = useState('')
+  const errorId = useId()
 
   const label = useMemo(() => {
     if (!start && !end) return emptyLabel ?? t('Date Range')
@@ -79,15 +94,22 @@ export function CompactDateTimeRangePicker({
     if (nextOpen) {
       setDraftStart(toInputValue(start))
       setDraftEnd(toInputValue(end))
+      setError('')
     }
     setOpen(nextOpen)
   }
 
   const applyDraft = () => {
-    onChange({
+    const range = {
       start: fromInputValue(draftStart),
       end: fromInputValue(draftEnd),
-    })
+    }
+    const message = validateRange?.(range)
+    if (message) {
+      setError(message)
+      return
+    }
+    onChange(range)
     setOpen(false)
   }
 
@@ -131,7 +153,8 @@ export function CompactDateTimeRangePicker({
           <Button
             type='button'
             variant='outline'
-            aria-label={label}
+            aria-label={ariaLabel ?? label}
+            title={label}
             className={cn(
               'w-full justify-start gap-2 px-2.5 text-sm leading-5 font-normal tabular-nums',
               !start && !end && 'text-muted-foreground',
@@ -141,9 +164,11 @@ export function CompactDateTimeRangePicker({
         }
       >
         <CalendarDays className='text-muted-foreground size-4 shrink-0' />
-        <span className='hidden truncate sm:block'>{label}</span>
+        <span className='hidden truncate sm:block'>
+          {triggerLabel ?? label}
+        </span>
         <span className='min-w-0 [overflow-wrap:anywhere] whitespace-normal sm:hidden'>
-          {mobileLabel}
+          {triggerLabel ?? mobileLabel}
         </span>
       </PopoverTrigger>
       <PopoverContent
@@ -161,7 +186,12 @@ export function CompactDateTimeRangePicker({
                 step={1}
                 value={draftStart}
                 aria-label={t('Start Time')}
-                onChange={(e) => setDraftStart(e.target.value)}
+                aria-invalid={error ? true : undefined}
+                aria-describedby={error ? errorId : undefined}
+                onChange={(e) => {
+                  setDraftStart(e.target.value)
+                  setError('')
+                }}
                 className='h-8 text-sm leading-5 tabular-nums'
               />
             </div>
@@ -177,62 +207,106 @@ export function CompactDateTimeRangePicker({
                 step={1}
                 value={draftEnd}
                 aria-label={t('End Time')}
-                onChange={(e) => setDraftEnd(e.target.value)}
+                aria-invalid={error ? true : undefined}
+                aria-describedby={error ? errorId : undefined}
+                onChange={(e) => {
+                  setDraftEnd(e.target.value)
+                  setError('')
+                }}
                 className='h-8 text-sm leading-5 tabular-nums'
               />
             </div>
           </div>
 
-          <div className='flex flex-wrap gap-1.5'>
-            <Button
-              type='button'
-              variant='secondary'
-              size='sm'
-              className='h-7 flex-1 px-2 text-xs'
-              onClick={() => applyPreset('today')}
-            >
-              {t('Today')}
-            </Button>
-            <Button
-              type='button'
-              variant='secondary'
-              size='sm'
-              className='h-7 flex-1 px-2 text-xs'
-              onClick={() => applyPreset('7d')}
-            >
-              {t('7 Days')}
-            </Button>
-            <Button
-              type='button'
-              variant='secondary'
-              size='sm'
-              className='h-7 flex-1 px-2 text-xs'
-              onClick={() => applyPreset('week')}
-            >
-              {t('This week')}
-            </Button>
-            <Button
-              type='button'
-              variant='secondary'
-              size='sm'
-              className='h-7 flex-1 px-2 text-xs'
-              onClick={() => applyPreset('month')}
-            >
-              {t('Current month')}
-            </Button>
-            <Button
-              type='button'
-              variant='secondary'
-              size='sm'
-              className='h-7 flex-1 px-2 text-xs'
-              onClick={() => applyPreset('last-month')}
-            >
-              {t('Last month')}
-            </Button>
-          </div>
+          {description && (
+            <p className='text-muted-foreground text-xs'>{description}</p>
+          )}
+          {error && (
+            <p id={errorId} role='alert' className='text-destructive text-xs'>
+              {error}
+            </p>
+          )}
+          {presets ? (
+            <div className='flex flex-wrap gap-1.5'>
+              {presets.map((preset) => (
+                <Button
+                  key={preset.labelKey}
+                  type='button'
+                  variant='secondary'
+                  size='sm'
+                  className='h-7 flex-1 px-2 text-xs'
+                  onClick={() => {
+                    const range = preset.range()
+                    const message = validateRange?.(range)
+                    if (message) {
+                      setError(message)
+                      return
+                    }
+                    onChange(range)
+                    setOpen(false)
+                  }}
+                >
+                  {t(preset.labelKey)}
+                </Button>
+              ))}
+            </div>
+          ) : (
+            <div className='flex flex-wrap gap-1.5'>
+              <Button
+                type='button'
+                variant='secondary'
+                size='sm'
+                className='h-7 flex-1 px-2 text-xs'
+                onClick={() => applyPreset('today')}
+              >
+                {t('Today')}
+              </Button>
+              <Button
+                type='button'
+                variant='secondary'
+                size='sm'
+                className='h-7 flex-1 px-2 text-xs'
+                onClick={() => applyPreset('7d')}
+              >
+                {t('7 Days')}
+              </Button>
+              <Button
+                type='button'
+                variant='secondary'
+                size='sm'
+                className='h-7 flex-1 px-2 text-xs'
+                onClick={() => applyPreset('week')}
+              >
+                {t('This week')}
+              </Button>
+              <Button
+                type='button'
+                variant='secondary'
+                size='sm'
+                className='h-7 flex-1 px-2 text-xs'
+                onClick={() => applyPreset('month')}
+              >
+                {t('Current month')}
+              </Button>
+              <Button
+                type='button'
+                variant='secondary'
+                size='sm'
+                className='h-7 flex-1 px-2 text-xs'
+                onClick={() => applyPreset('last-month')}
+              >
+                {t('Last month')}
+              </Button>
+            </div>
+          )}
 
           <div className='flex justify-end'>
-            <Button size='sm' className='h-8' onClick={applyDraft}>
+            <Button
+              type='button'
+              size='sm'
+              className='h-8'
+              onClick={applyDraft}
+            >
               {t('Confirm')}
             </Button>
           </div>

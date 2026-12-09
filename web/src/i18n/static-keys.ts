@@ -931,4 +931,8 @@ export const STATIC_I18N_KEYS = [
   'Text to image',
   'Creative assets',
   'Product visuals',
+  // Model-health time-range validation returned by the client and API.
+  'Select a time range of at most 7 days',
+  'Select both start and end times',
+  'Select valid times that are not in the future',
 ] as const

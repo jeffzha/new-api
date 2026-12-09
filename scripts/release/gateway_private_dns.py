@@ -51,6 +51,18 @@ def prepared(marker, node, candidate):
 
 def verify_cold_start(marker, caddy, active):
     """Check the configuration Caddy's actual start command will read."""
+    recovery = marker.get('caddyStartupRecoveryReceipt')
+    if recovery is not None:
+        from gateway_caddy_recovery import CADDY, verify_persisted
+
+        if marker['caddy'] != CADDY or not __debug__:
+            raise ValueError('Unsupported Caddy recovery receipt')
+        receipt = json.loads(Path(recovery).read_text())
+        if (receipt.get('startupWritten') is not True or
+                receipt.get('activeSha256') != marker['caddyConfigSha256']):
+            raise ValueError('Caddy startup recovery proof has not been applied to the recorded ingress')
+        verify_persisted(caddy, active, receipt)
+        return
     if caddy['Path'] != 'caddy':
         raise ValueError('Unrecognized Caddy entry point; inspect cold-start recovery')
     command = caddy['Args']
@@ -155,8 +167,11 @@ def main():
             raise ValueError('Caddy identity changed; confirm its new active configuration first')
         active = docker('exec', marker['caddy'], 'curl', '-fsS', '--max-time', '5',
                         'http://127.0.0.1:2019/config/')
-        if hashlib.sha256(active.strip()).hexdigest() != marker['caddyConfigSha256']:
-            raise ValueError('Ingress configuration changed; reconcile routing before continuing')
+        recovered_after_restart = hashlib.sha256(active.strip()).hexdigest() != marker['caddyConfigSha256']
+        if recovered_after_restart:
+            if not marker.get('caddyStartupRecoveryReceipt'):
+                raise ValueError('Ingress configuration changed; reconcile routing before continuing')
+            verify_cold_start(marker, caddy, active)
         root = Path(marker['dnsConfig'])
         if args.operation == 'status':
             print(json.dumps({'mode': marker['mode'], 'blue': marker['blue'],
@@ -166,7 +181,8 @@ def main():
         if not inspect(marker['dns'])['State']['Running']:
             raise ValueError('Private resolver is not running')
         if args.operation == 'verify-recovery' or (args.operation == 'split' and args.require_recovery):
-            verify_cold_start(marker, caddy, active)
+            if not recovered_after_restart:
+                verify_cold_start(marker, caddy, active)
             ips = verify_fixed_pool(marker)
             if args.operation == 'verify-recovery':
                 print(json.dumps({'ready': True, 'caddyColdStartMatches': True,

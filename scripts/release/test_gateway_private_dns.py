@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import gateway_private_dns as cli
+import gateway_caddy_recovery as recovery
 
 
 class ReleaseGateTests(unittest.TestCase):
@@ -140,6 +141,24 @@ class ReleaseGateTests(unittest.TestCase):
             self.invoke('verify-recovery', startup=self.cfg)
         with self.assertRaisesRegex(ValueError, 'fixed edge IPv4 address'):
             self.invoke('split', '--green-percent', '50', '--require-recovery', startup=self.cfg)
+        self.assertEqual((self.root/'dns/hosts').read_text(), self.old_hosts)
+        self.assertEqual((self.root/'dns/weights').read_text(), self.old_weights)
+
+    def test_restart_recovery_requires_an_applied_proof_and_rechecks_the_new_live_config(self):
+        self.marker['caddy'] = recovery.CADDY
+        self.nodes[recovery.CADDY] = self.nodes['edge']
+        path = self.root / 'recovered.json'
+        self.marker['caddyStartupRecoveryReceipt'] = str(path)
+        path.write_text(json.dumps({'startupWritten': False, 'activeSha256': self.marker['caddyConfigSha256']}))
+        self.cfg = b'{"recovered":true}'
+        with patch.object(recovery, 'verify_persisted') as check:
+            with self.assertRaisesRegex(ValueError, 'has not been applied'):
+                self.invoke('rollback')
+            check.assert_not_called()
+            path.write_text(json.dumps({'startupWritten': True, 'activeSha256': self.marker['caddyConfigSha256']}))
+            check.side_effect = ValueError('Live ingress differs')
+            with self.assertRaisesRegex(ValueError, 'Live ingress differs'):
+                self.invoke('rollback')
         self.assertEqual((self.root/'dns/hosts').read_text(), self.old_hosts)
         self.assertEqual((self.root/'dns/weights').read_text(), self.old_weights)
 

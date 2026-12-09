@@ -38,7 +38,10 @@ import {
 import { CachedPriceCell } from '../components/cached-price-cell'
 import { ModelCard } from '../components/model-card'
 import { ModelCardGrid } from '../components/model-card-grid'
+import { ModelDetailsContent } from '../components/model-details'
 import type { PricingModel } from '../types'
+
+vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
 
 function pricingModel(overrides: Partial<PricingModel> = {}): PricingModel {
   return {
@@ -226,6 +229,63 @@ describe('model cards', () => {
     expect(screen.getByText(new RegExp(`Best for:.*${strength}`))).toBeVisible()
     expect(screen.queryByText('Hidden description')).not.toBeInTheDocument()
   })
+
+  it.each([
+    {
+      name: 'doubao-seedance-2.0-pro',
+      category: '视频生成 · Seedance 2.0',
+      strengths: ['通用视频生成', '文生/图生视频', '商业短片'],
+    },
+    {
+      name: 'doubao-seedance-2.5-pro',
+      category: '视频生成 · Seedance 2.5',
+      strengths: [
+        '文生视频 / 图生视频',
+        '运动一致性与镜头稳定性',
+        '电商、广告、短剧素材',
+      ],
+    },
+  ])(
+    'shows the video positioning, tags and strengths for $name in cards and details',
+    ({ name, category, strengths }) => {
+      const model = pricingModel({ model_name: name })
+      const card = render(<ModelCard model={model} onClick={vi.fn()} />)
+      expect(screen.getByRole('heading', { name })).toBeVisible()
+      expect(screen.getByText(category)).toBeVisible()
+      expect(screen.getByText('视频')).toBeVisible()
+      expect(screen.getByText('Seedance')).toBeVisible()
+      expect(
+        screen.getByText(`Best for: ${strengths.join(' · ')}`)
+      ).toBeVisible()
+      card.unmount()
+
+      queryClient.setQueryData(['perf-metrics', name], {
+        success: true,
+        data: { groups: [] },
+      })
+      render(
+        <QueryClientProvider client={queryClient}>
+          <ModelDetailsContent
+            model={model}
+            groupRatio={{ default: 1 }}
+            usableGroup={{ default: { desc: 'Default', ratio: 1 } }}
+            endpointMap={{}}
+            autoGroups={[]}
+            priceRate={1}
+            usdExchangeRate={1}
+            tokenUnit='M'
+          />
+        </QueryClientProvider>
+      )
+      expect(screen.getByRole('heading', { name })).toBeVisible()
+      expect(screen.getByText(category)).toBeVisible()
+      expect(screen.getByText('视频')).toBeVisible()
+      expect(screen.getByText('Seedance')).toBeVisible()
+      for (const strength of strengths) {
+        expect(screen.getByText(strength)).toBeVisible()
+      }
+    }
+  )
 
   it('shows separate generic and image cache prices including a free image cache', () => {
     render(

@@ -250,6 +250,8 @@ const localizedCatalog = {
 const catalogAliases: Record<string, keyof typeof catalog> = {
   'deepseek-v4-1-flash-1017': 'deepseek-v4.1-flash',
   'deepseek-v4.1-flash-unit': 'deepseek-v4.1-flash',
+  'doubao-seedance-2.0-pro': 'doubao-seedance-2.0',
+  'doubao-seedance-2.5-pro': 'doubao-seedance-2.5',
 }
 
 export function getModelCatalogMetadata(

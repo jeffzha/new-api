@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import gateway_private_dns as cli
 import gateway_caddy_recovery as recovery
+import gateway_capture_plan as capture
 
 
 class ReleaseGateTests(unittest.TestCase):
@@ -195,6 +196,37 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual((self.root/'releases'/f'gateway-routing-mode.{digest}.before.json').read_bytes(), original)
         self.assertEqual((self.root/'dns/hosts').read_bytes(), hosts)
         self.assertEqual((self.root/'dns/weights').read_text(), weights)
+
+    def test_plan_requires_both_proxies_to_resolve_through_the_fixed_live_pool(self):
+        def route(host, resolver):
+            return {'match': [{'host': [host]}], 'handle': [{'handler': 'reverse_proxy',
+                     'upstreams': [{'dial': 'new-api:3000'}, {'dial': 'new-api-green:3000'}],
+                     'transport': {'resolver': {'addresses': [resolver]}}, 'stream_close_delay': 300_000_000_000}]}
+
+        ip = '172.19.0.45'
+        routes = [route('gateway.nexus-reach.com', ip + ':53'), route('47.97.97.89', ip + ':53')]
+        config = {'apps': {'http': {'servers': {'s': {'routes': routes,
+                  'unrelatedModule': {'match': ['status', 'header']}}}}}}
+        marker = {'dns': 'resolver', 'dnsConfig': '/opt/example/dns', 'caddy': 'edge'}
+        node = {'State': {'Running': True}, 'HostConfig': {'RestartPolicy': {'Name': 'unless-stopped'}},
+                'Mounts': [{'Source': marker['dnsConfig'], 'Destination': '/config', 'RW': False, 'Type': 'bind'}],
+                'NetworkSettings': {'Networks': {capture.EDGE: {'IPAddress': ip, 'IPAMConfig': {'IPv4Address': ip}}}}}
+        reply = f'Server: {ip}\nAddress: {ip}:53\nName: new-api\nAddress: {capture.OLD[0]}\nAddress: {capture.OLD[1]}\n'
+        with patch.object(capture, 'inspect', return_value=node), patch.object(capture, 'docker', return_value=reply.encode()):
+            self.assertEqual(capture.check_fixed_resolver(marker, json.dumps(config), capture.pool(0)), ip)
+            routes[1]['handle'][0]['transport'] = {}
+            with self.assertRaisesRegex(ValueError, 'explicitly use'):
+                capture.check_fixed_resolver(marker, json.dumps(config), capture.pool(0))
+            routes[1] = route('47.97.97.89', ip + ':53')
+            node['NetworkSettings']['Networks'][capture.EDGE]['IPAMConfig'] = None
+            with self.assertRaisesRegex(ValueError, 'not a fixed'):
+                capture.check_fixed_resolver(marker, json.dumps(config), capture.pool(0))
+            node['NetworkSettings']['Networks'][capture.EDGE]['IPAMConfig'] = {'IPv4Address': ip}
+            with self.assertRaisesRegex(ValueError, 'do not match'):
+                capture.check_fixed_resolver(marker, json.dumps(config), capture.pool(100))
+        self.assertEqual(capture.pool(5), [(capture.OLD[0], 47), (capture.OLD[1], 48),
+                                          (capture.NEW[0], 3), (capture.NEW[1], 2)])
+        self.assertEqual(capture.pool(100), [(ip, 50) for ip in capture.NEW])
 
 
 if __name__=='__main__':unittest.main()

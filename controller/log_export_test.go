@@ -239,8 +239,8 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			require.NoError(t, streamComprehensiveXLSX(context.Background(), params, &output, t.TempDir()))
 			book, err := excelize.OpenReader(bytes.NewReader(output.Bytes()))
 			require.NoError(t, err)
-			assert.Equal(t, []string{"用户汇总", "充值明细", "开票记录", "字段说明"}, book.GetSheetList())
-			assert.Contains(t, mustCellValue(t, book, "开票记录", "C11"), "缺少历史开票充值关联")
+			assert.Equal(t, []string{"用户汇总", "充值明细", "开票记录", "支付凭据", "字段说明"}, book.GetSheetList())
+			assert.Contains(t, mustCellValue(t, book, "开票记录", "A11"), "缺少历史开票充值关联")
 			assert.Contains(t, mustCellValue(t, book, "字段说明", "B5"), "不会再扣钱包")
 			assert.Equal(t, "历史重建", mustCellValue(t, book, "充值明细", "S5"))
 			assert.Equal(t, "202612041234567890123456789", mustCellValue(t, book, "充值明细", "G5"))
@@ -464,8 +464,8 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 				assert.Equal(t, "25.00", mustCellValue(t, book, "用户汇总", "E5"), "voided invoices are excluded; pending voids still count")
 				start := 0
 				for i, row := range rows {
-					if len(row) > 2 && row[0] == "开票申请单号" && row[2] == invoice.ApplicationNo {
-						start = i - 4
+					if len(row) > 0 && row[0] == "申请单号："+invoice.ApplicationNo {
+						start = i - 5
 					}
 				}
 				require.Positive(t, start)
@@ -473,35 +473,52 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 					offset, column int
 					value          string
 				}{
-					{1, 2, "10.00"}, {3, 2, "001234567890123456789012"}, {4, 2, invoice.ApplicationNo},
-					{5, 2, "'=unsafe-title"}, {6, 4, "本次用于开票（元）"}, {7, 2, "100.00"}, {7, 4, "4.00"},
-					{8, 4, "6.00"}, {9, 4, "10.00"}, {12, 2, "business-order"},
-					{13, 2, "450000012345678901234567890"}, {14, 2, "202612041234567890123456789"},
+					{2, 6, "10.00"}, {2, 0, "001234567890123456789012"}, {5, 0, "申请单号：" + invoice.ApplicationNo},
+					{4, 0, "抬头：'=unsafe-title"}, {6, 5, "本次开票"}, {7, 4, "100.00"}, {7, 5, "4.00"},
+					{8, 5, "6.00"}, {9, 5, "10.00"},
 				} {
 					assert.Equal(t, cell.value, rows[start+cell.offset][cell.column])
 				}
-				assert.Contains(t, rows[start+7][0], "1970-01-01 08:01:40")
-				// Only eight visible columns, and no repeated invoice identity per source.
+				assert.Contains(t, rows[start+7][1], "1970-01-01 08:01:40")
+				// Long payment identifiers stay in the evidence sheet, joined by a
+				// source reference rather than repeated invoice identity and forms.
 				invoiceIdentityCount := 0
 				var contributions []string
 				for _, row := range rows {
 					assert.LessOrEqual(t, len(row), 8)
 					for _, value := range row {
-						if value == invoice.ApplicationNo {
+						if value == "申请单号："+invoice.ApplicationNo {
 							invoiceIdentityCount++
 						}
 					}
-					if len(row) > 4 && strings.HasPrefix(row[0], "充值 02") {
-						contributions = append(contributions, row[4])
+					if len(row) > 5 && strings.HasSuffix(row[0], "-R02") {
+						contributions = append(contributions, row[5])
 					}
-					if len(row) > 6 && row[0] == "来源合计（2笔充值）" {
-						assert.Equal(t, "10.00", row[4])
-						assert.Equal(t, "来源合计与发票金额一致", row[6])
+					if len(row) > 7 && row[0] == "来源合计（2笔充值）" {
+						assert.Equal(t, "10.00", row[5])
+						assert.Equal(t, "与发票金额一致", row[7])
 					}
 				}
 				assert.Equal(t, 1, invoiceIdentityCount)
 				assert.Contains(t, contributions, "6.00")
-				amountCell, err := excelize.CoordinatesToCellName(5, start+8)
+				paymentRows, err := book.GetRows("支付凭据")
+				require.NoError(t, err)
+				paymentStart := -1
+				for i, row := range paymentRows {
+					if len(row) > 0 && row[0] == rows[start+7][0] {
+						paymentStart = i
+					}
+				}
+				require.GreaterOrEqual(t, paymentStart, 0)
+				assert.Equal(t, "4.00", paymentRows[paymentStart][4])
+				assert.Equal(t, "450000012345678901234567890", paymentRows[paymentStart+1][1])
+				assert.Equal(t, "202612041234567890123456789", paymentRows[paymentStart+1][5])
+				assert.Equal(t, "business-order", paymentRows[paymentStart+2][1])
+				assert.NotContains(t, fmt.Sprint(rows), "450000012345678901234567890")
+				assert.NotContains(t, fmt.Sprint(paymentRows), "another-users-reference")
+				assert.NotContains(t, fmt.Sprint(paymentRows), "private-tax-number")
+				assert.NotContains(t, fmt.Sprint(paymentRows), "private@example.invalid")
+				amountCell, err := excelize.CoordinatesToCellName(6, start+8)
 				require.NoError(t, err)
 				require.NoError(t, book.SetCellFormula("开票记录", "Z1", "SUM("+amountCell+")"))
 				summed, err := book.CalcCellValue("开票记录", "Z1")
@@ -655,6 +672,7 @@ func TestInvoiceSheetEmptyAndExportLimits(t *testing.T) {
 	require.NoError(t, sheet.finish())
 	require.NoError(t, sheet.writeRow(26, invoiceSheetCell{1, 2, "92233720368547758.07", "amountMoney"}))
 	require.NoError(t, sheet.stream.Flush())
+	require.NoError(t, sheet.payments.stream.Flush())
 	assert.Equal(t, "所选时间和用户没有已开出的发票记录", mustCellValue(t, book, "开票记录", "A4"))
 	assert.Equal(t, "92233720368547758.07", mustCellValue(t, book, "开票记录", "A5"), "large historical amounts must not lose cents in Excel")
 	sheet.row = excelize.TotalRows + 1

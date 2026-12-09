@@ -162,5 +162,39 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual((self.root/'dns/hosts').read_text(), self.old_hosts)
         self.assertEqual((self.root/'dns/weights').read_text(), self.old_weights)
 
+    def test_record_recovery_only_updates_the_marker_for_its_recorded_pool(self):
+        self.marker['caddy'] = recovery.CADDY
+        self.nodes[recovery.CADDY] = self.nodes['edge']
+        self.path = self.root / 'deploy/releases/gateway-routing-mode.json'
+        self.path.parent.mkdir(parents=True)
+        (self.path.parent.parent / '.ops-blue-green.lock').touch()
+        self.path.touch(mode=0o600)
+        original = json.dumps(self.marker).encode()
+        digest = hashlib.sha256(original).hexdigest()
+        (self.root/'dns/hosts').write_text('10.0.0.1 new-api\n10.0.0.2 new-api\n10.0.0.2 new-api-green\n10.0.0.4 api-docs\n')
+        hosts = (self.root/'dns/hosts').read_bytes()
+        weights = 'new-api\n10.0.0.1 50\n10.0.0.2 50\n'
+        (self.root/'dns/weights').write_text(weights)
+        receipt = self.root/'releases/ready.json'
+        self.cfg = b'{"current":true}'
+        active_digest = hashlib.sha256(self.cfg).hexdigest()
+        receipt.write_text(json.dumps({'startupWritten': True, 'activeSha256': active_digest}))
+        receipt.chmod(0o600)
+        with patch.object(recovery, 'verify_persisted'), patch.object(recovery, 'check_headroom', return_value=10.0):
+            args = ('record-recovery', '--receipt', str(receipt), '--expect-marker-sha256', digest)
+            self.invoke(*args)
+            self.assertEqual(self.path.read_bytes(), original)
+            (self.root/'dns/weights').write_text(self.old_weights)
+            with self.assertRaisesRegex(ValueError, 'recorded old pool'):
+                self.invoke(*args, '--apply')
+            self.assertEqual(self.path.read_bytes(), original)
+            (self.root/'dns/weights').write_text(weights)
+            self.invoke(*args, '--apply')
+        expected = {**self.marker, 'caddyConfigSha256': active_digest, 'caddyStartupRecoveryReceipt': str(receipt)}
+        self.assertEqual(json.loads(self.path.read_bytes()), expected)
+        self.assertEqual((self.root/'releases'/f'gateway-routing-mode.{digest}.before.json').read_bytes(), original)
+        self.assertEqual((self.root/'dns/hosts').read_bytes(), hosts)
+        self.assertEqual((self.root/'dns/weights').read_text(), weights)
+
 
 if __name__=='__main__':unittest.main()

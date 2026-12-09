@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 
@@ -23,15 +24,23 @@ def inspect(name):
     return json.loads(docker('inspect', name))[0]
 
 
-def atomic(path, text):
+def atomic(path, text, metadata=None):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
-            os.fchmod(stream.fileno(), 0o644)
+            if metadata is not None:
+                os.fchown(stream.fileno(), metadata.st_uid, metadata.st_gid)
+            os.fchmod(stream.fileno(), stat.S_IMODE(metadata.st_mode) if metadata else 0o644)
             stream.write(text.encode())
             stream.flush()
             os.fsync(stream.fileno())
             os.replace(temporary, path)
+            if metadata is not None:
+                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -111,6 +120,64 @@ def verify_fixed_pool(marker):
     return addresses
 
 
+def record_recovery(path, marker, original, caddy, active, receipt_path, expected_marker, apply):
+    from gateway_caddy_recovery import CADDY, check_headroom, durable_write, verify_persisted
+
+    if marker['caddy'] != CADDY or not __debug__:
+        raise ValueError('Unsupported Caddy recovery receipt')
+    if hashlib.sha256(original).hexdigest() != expected_marker:
+        raise ValueError('Marker changed; inspect the current marker and retry')
+    meta = path.lstat()
+    meta_receipt = receipt_path.lstat()
+    if (path.resolve() != path or not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_mode & 0o077 or
+            receipt_path.resolve() != receipt_path or not stat.S_ISREG(meta_receipt.st_mode) or
+            meta_receipt.st_uid != meta.st_uid or meta_receipt.st_mode & 0o077 or
+            not receipt_path.is_relative_to(path.parent.parent.parent / 'releases')):
+        raise ValueError('Recovery and marker must be private regular files in the trusted deployment directories')
+    receipt = json.loads(receipt_path.read_text())
+    digest = hashlib.sha256(active.strip()).hexdigest()
+    if receipt.get('startupWritten') is not True or receipt.get('activeSha256') != digest:
+        raise ValueError('Recovery receipt is not for the current running Caddy config')
+    if not inspect(marker['dns'])['State'].get('Running'):
+        raise ValueError('Private resolver is not running')
+    root = Path(marker['dnsConfig'])
+    represented = [prepared(marker, inspect(marker[color]), marker['prepared'][color]) for color in ('blue', 'green')]
+    weights_file = root / 'weights'
+    weight_source = weights_file.read_bytes()
+    weights = weight_source.decode().strip().splitlines()
+    hosts_file = root / 'hosts'
+    host_source = hosts_file.read_bytes()
+    pool = [line.split('#', 1)[0].split() for line in host_source.decode().splitlines()]
+    addresses = [row[0] for row in pool if 'new-api' in row[1:]]
+    if set(weights[1:]) != {ip + ' 50' for ip in represented} or weights[:1] != ['new-api'] or len(weights) != 3:
+        raise ValueError('Recovery preparation requires the recorded old pool at 50/50')
+    if sorted(addresses) != sorted(represented):
+        raise ValueError('Resolver hosts do not represent the recorded 50/50 pool')
+    if inspect(marker['fallback'])['State'].get('Health', {}).get('Status') != 'healthy':
+        raise ValueError('Recorded fallback is unhealthy')
+    verify_persisted(caddy, active, receipt)
+    output = {'ready': True, 'markerWritten': False, 'changedTraffic': False, 'currentPool': represented,
+              'oldMarkerSha256': expected_marker, 'activeSha256': digest}
+    if apply:
+        output['peakCPU'] = check_headroom((str(path.parent), str(root)))
+        verify_persisted(caddy, active, receipt)
+        current = path.lstat()
+        if ((meta.st_dev, meta.st_ino) != (current.st_dev, current.st_ino) or path.read_bytes() != original or
+                hosts_file.read_bytes() != host_source or weights_file.read_bytes() != weight_source):
+            raise ValueError('Marker or DNS files changed before recording recovery')
+        backup = receipt_path.parent / ('gateway-routing-mode.' + expected_marker + '.before.json')
+        if backup.exists():
+            if backup.is_symlink() or backup.read_bytes() != original or backup.stat().st_mode & 0o077:
+                raise ValueError('Existing marker backup is not the verified original')
+        else:
+            durable_write(backup, original)
+        marker['caddyConfigSha256'] = digest
+        marker['caddyStartupRecoveryReceipt'] = str(receipt_path)
+        atomic(path, json.dumps(marker, indent=2) + '\n', metadata=meta)
+        output['markerWritten'] = True
+    return output
+
+
 def write_gateway_pool(root, addresses, alternate):
     hosts = root / 'hosts'
     weights = root / 'weights'
@@ -151,6 +218,10 @@ def main():
     operations.add_parser('status')
     operations.add_parser('verify-recovery', help='Verify candidate pool prerequisites before permanent promotion')
     operations.add_parser('rollback')
+    record = operations.add_parser('record-recovery', help='Bind the current 50/50 pool to applied Caddy recovery proof')
+    record.add_argument('--receipt', type=Path, required=True)
+    record.add_argument('--expect-marker-sha256', required=True)
+    record.add_argument('--apply', action='store_true')
     split = operations.add_parser('split')
     split.add_argument('--green-percent', type=int, choices=range(101), required=True)
     split.add_argument('--require-recovery', action='store_true',
@@ -159,7 +230,8 @@ def main():
     deploy = args.marker.parent.parent
     with (deploy / '.gateway-blue-green.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        marker = json.loads(args.marker.read_text())
+        original = args.marker.read_bytes()
+        marker = json.loads(original)
         if marker['mode'] != 'private-dns':
             raise ValueError('Environment does not use private DNS routing')
         caddy = inspect(marker['caddy'])
@@ -167,6 +239,13 @@ def main():
             raise ValueError('Caddy identity changed; confirm its new active configuration first')
         active = docker('exec', marker['caddy'], 'curl', '-fsS', '--max-time', '5',
                         'http://127.0.0.1:2019/config/')
+        if args.operation == 'record-recovery':
+            with (deploy / '.ops-blue-green.lock').open('rb') as ops_lock:
+                fcntl.flock(ops_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = record_recovery(args.marker, marker, original, caddy, active, args.receipt,
+                                         args.expect_marker_sha256, args.apply)
+            print(json.dumps(result))
+            return
         recovered_after_restart = hashlib.sha256(active.strip()).hexdigest() != marker['caddyConfigSha256']
         if recovered_after_restart:
             if not marker.get('caddyStartupRecoveryReceipt'):

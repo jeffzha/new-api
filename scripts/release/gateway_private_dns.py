@@ -49,6 +49,39 @@ def prepared(marker, node, candidate):
     return str(ipaddress.ip_address(address))
 
 
+def write_gateway_pool(root, addresses, alternate):
+    hosts = root / 'hosts'
+    weights = root / 'weights'
+    retained = []
+    managed = {'new-api', 'new-api-green'}
+    for line in hosts.read_text().splitlines():
+        content, separator, comment = line.partition('#')
+        fields = content.split()
+        if not set(fields[1:]) & managed:
+            retained.append(line)
+            continue
+        aliases = [name for name in fields[1:] if name not in managed]
+        if aliases:
+            retained.append(' '.join([fields[0], *aliases]) + (' #' + comment if separator else ''))
+        elif separator:
+            retained.append('#' + comment)
+    previous_weights = weights.read_text()
+    rows = [line.split('#', 1)[0].split() for line in previous_weights.splitlines()]
+    rows = [row for row in rows if row]
+    if not rows or rows[0] != ['new-api'] or any(len(row) != 2 for row in rows[1:]):
+        raise ValueError('Unexpected DNS weights; reconcile other resolver records before changing the pool')
+    next_hosts = ''.join(ip + ' new-api\n' for ip, _ in addresses) + alternate + ' new-api-green\n'
+    if retained:
+        next_hosts += '\n'.join(retained) + '\n'
+    next_weights = 'new-api\n' + ''.join(f'{ip} {share}\n' for ip, share in addresses)
+    atomic(weights, next_weights)
+    try:
+        atomic(hosts, next_hosts)
+    except OSError:
+        atomic(weights, previous_weights)
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--marker', type=Path, required=True)
@@ -58,12 +91,12 @@ def main():
     split = operations.add_parser('split')
     split.add_argument('--green-percent', type=int, choices=range(101), required=True)
     args = parser.parse_args()
-    marker = json.loads(args.marker.read_text())
-    if marker['mode'] != 'private-dns':
-        raise ValueError('Environment does not use private DNS routing')
     deploy = args.marker.parent.parent
     with (deploy / '.gateway-blue-green.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        marker = json.loads(args.marker.read_text())
+        if marker['mode'] != 'private-dns':
+            raise ValueError('Environment does not use private DNS routing')
         caddy = inspect(marker['caddy'])
         if caddy['Id'] != marker['caddyId']:
             raise ValueError('Caddy identity changed; confirm its new active configuration first')
@@ -84,16 +117,15 @@ def main():
             if fallback['State'].get('Health', {}).get('Status') != 'healthy':
                 raise ValueError('Recorded fallback is not healthy')
             ip = str(ipaddress.ip_address(fallback['NetworkSettings']['Networks'][marker['network']]['IPAddress']))
-            atomic(root / 'hosts', ip + ' new-api\n' + ip + ' new-api-green\n')
+            write_gateway_pool(root, [(ip, 100)], ip)
         else:
             addresses = {}
             for color, share in (('blue', 100 - args.green_percent), ('green', args.green_percent)):
                 if share:
                     addresses[color] = (prepared(marker, inspect(marker[color]), marker['prepared'][color]), share)
             # Update weights first, then atomically expose only prepared positive-weight targets.
-            atomic(root / 'weights', 'new-api\n' + ''.join(f'{ip} {share}\n' for ip, share in addresses.values()))
             alternate = addresses.get('green', addresses.get('blue'))[0]
-            atomic(root / 'hosts', ''.join(ip + ' new-api\n' for ip, _ in addresses.values()) + alternate + ' new-api-green\n')
+            write_gateway_pool(root, list(addresses.values()), alternate)
         print('Private DNS updated; public listeners and existing connections unchanged. Observe rollout gates before proceeding.')
 
 

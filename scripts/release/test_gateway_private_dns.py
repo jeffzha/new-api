@@ -17,8 +17,10 @@ class ReleaseGateTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         (self.root / 'releases').mkdir()
         (self.root / 'dns').mkdir()
-        (self.root / 'dns/hosts').write_text('old-hosts')
-        (self.root / 'dns/weights').write_text('old-weights')
+        self.old_hosts = '10.0.0.3 new-api keep-ops # shared line\n10.0.0.4 api-docs\n'
+        self.old_weights = 'new-api\n10.0.0.3 100\n'
+        (self.root / 'dns/hosts').write_text(self.old_hosts)
+        (self.root / 'dns/weights').write_text(self.old_weights)
         self.cfg = b'{"fixed":true}'
         self.nodes = {}
         self.marker = {'mode':'private-dns','network':'edge','caddy':'edge','caddyId':'edge-id',
@@ -44,31 +46,56 @@ class ReleaseGateTests(unittest.TestCase):
     def test_idle_unhealthy_slot_can_be_removed_but_not_added(self):
         self.nodes['green']['State']['Health']['Status']='unhealthy'
         with self.assertRaisesRegex(ValueError,'health check'):self.invoke('split','--green-percent','5')
-        self.assertEqual((self.root/'dns/hosts').read_text(),'old-hosts')
+        self.assertEqual((self.root/'dns/hosts').read_text(),self.old_hosts)
         self.invoke('split','--green-percent','0')
         self.assertNotIn('10.0.0.2',(self.root/'dns/hosts').read_text())
 
     def test_new_container_at_same_name_cannot_reuse_old_preparation(self):
         self.nodes['green']['Id']='replacement'
         with self.assertRaisesRegex(ValueError,'identity'):self.invoke('split','--green-percent','50')
-        self.assertEqual((self.root/'dns/hosts').read_text(),'old-hosts')
+        self.assertEqual((self.root/'dns/hosts').read_text(),self.old_hosts)
 
     def test_unready_receipt_blocks_positive_traffic(self):
         (self.root/'green.json').write_text('{"ready":false}')
         with self.assertRaisesRegex(ValueError,'not ready'):self.invoke('split','--green-percent','100')
-        self.assertEqual((self.root/'dns/hosts').read_text(),'old-hosts')
+        self.assertEqual((self.root/'dns/hosts').read_text(),self.old_hosts)
 
     def test_concurrent_ingress_change_blocks_update(self):
         self.marker['caddyConfigSha256']='wrong'
         with self.assertRaisesRegex(ValueError,'configuration changed'):self.invoke('rollback')
-        self.assertEqual((self.root/'dns/hosts').read_text(),'old-hosts')
+        self.assertEqual((self.root/'dns/hosts').read_text(),self.old_hosts)
 
     def test_both_new_slots_and_old_recovery_preserve_fixed_ingress(self):
         self.invoke('split','--green-percent','50')
         self.assertIn('10.0.0.1 new-api',(self.root/'dns/hosts').read_text())
         self.assertIn('10.0.0.2 new-api',(self.root/'dns/hosts').read_text())
+        self.assertIn('10.0.0.3 keep-ops # shared line\n10.0.0.4 api-docs\n',(self.root/'dns/hosts').read_text())
         self.invoke('rollback')
-        self.assertEqual((self.root/'dns/hosts').read_text(),'10.0.0.3 new-api\n10.0.0.3 new-api-green\n')
+        self.assertEqual((self.root/'dns/hosts').read_text(),
+                         '10.0.0.3 new-api\n10.0.0.3 new-api-green\n10.0.0.3 keep-ops # shared line\n10.0.0.4 api-docs\n')
+        self.assertEqual((self.root/'dns/weights').read_text(),self.old_weights)
+
+    def test_unrelated_weights_block_pool_replacement(self):
+        custom = self.old_weights + 'other-service\n10.0.0.4 100\n'
+        (self.root/'dns/weights').write_text(custom)
+        with self.assertRaisesRegex(ValueError,'Unexpected DNS weights'):
+            self.invoke('split','--green-percent','5')
+        self.assertEqual((self.root/'dns/hosts').read_text(),self.old_hosts)
+        self.assertEqual((self.root/'dns/weights').read_text(),custom)
+
+    def test_failed_hosts_write_restores_previous_weights(self):
+        original = cli.atomic
+
+        def fail_hosts(path, text):
+            if path.name == 'hosts':
+                raise OSError('hosts replacement failed')
+            original(path, text)
+
+        with patch.object(cli,'atomic',side_effect=fail_hosts):
+            with self.assertRaisesRegex(OSError,'hosts replacement failed'):
+                self.invoke('split','--green-percent','5')
+        self.assertEqual((self.root/'dns/hosts').read_text(),self.old_hosts)
+        self.assertEqual((self.root/'dns/weights').read_text(),self.old_weights)
 
 
 if __name__=='__main__':unittest.main()

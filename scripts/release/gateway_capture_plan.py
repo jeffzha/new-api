@@ -55,6 +55,16 @@ def gateway_proxies(config):
 
 
 def check_fixed_resolver(marker, active, addresses):
+    if startup := marker.get('fixedResolverStartupReceipt'):
+        from gateway_explicit_resolver_plan import verify_startup_resolver
+        from gateway_stage_fixed_resolver import addresses as lookup
+
+        receipt = json.loads(Path(startup).read_bytes())
+        check(receipt.get('startupWritten') is True, 'Persistent resolver startup proof was not applied')
+        resolver = verify_startup_resolver(marker, inspect(marker['caddy']), active, receipt)
+        check(set(lookup(marker['caddy'], resolver, 'new-api')) == {ip for ip, _ in addresses},
+              'Live DNS answers do not match the recorded pool')
+        return resolver
     resolver_ips = []
     dns_dir = Path(marker['dnsConfig'])
     proxies = gateway_proxies(json.loads(active))

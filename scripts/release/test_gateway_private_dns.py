@@ -197,6 +197,27 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual((self.root/'dns/hosts').read_bytes(), hosts)
         self.assertEqual((self.root/'dns/weights').read_text(), weights)
 
+    def test_applied_fixed_startup_proof_is_rechecked_after_restart(self):
+        import gateway_explicit_resolver_plan as fixed
+
+        self.marker['caddy'] = recovery.CADDY
+        self.nodes[recovery.CADDY] = self.nodes['edge']
+        path = self.root / 'fixed-recovered.json'
+        self.marker['fixedResolverStartupReceipt'] = str(path)
+        path.write_text(json.dumps({'startupWritten': False}))
+        self.cfg = b'{"recovered":true}'
+        with patch.object(fixed, 'verify_startup_resolver') as verify:
+            with self.assertRaisesRegex(ValueError, 'was not applied'):
+                self.invoke('verify-recovery')
+            verify.assert_not_called()
+            path.write_text(json.dumps({'startupWritten': True}))
+            verify.side_effect = ValueError('Persistent resolver drift')
+            with self.assertRaisesRegex(ValueError, 'Persistent resolver drift'):
+                self.invoke('verify-recovery')
+            verify.assert_called_once()
+        self.assertEqual((self.root/'dns/hosts').read_text(), self.old_hosts)
+        self.assertEqual((self.root/'dns/weights').read_text(), self.old_weights)
+
     def test_plan_requires_both_proxies_to_resolve_through_the_fixed_live_pool(self):
         def route(host, resolver):
             return {'match': [{'host': [host]}], 'handle': [{'handler': 'reverse_proxy',

@@ -60,6 +60,14 @@ def prepared(marker, node, candidate):
 
 def verify_cold_start(marker, caddy, active):
     """Check the configuration Caddy's actual start command will read."""
+    if startup := marker.get('fixedResolverStartupReceipt'):
+        from gateway_explicit_resolver_plan import verify_startup_resolver
+
+        receipt = json.loads(Path(startup).read_bytes())
+        if receipt.get('startupWritten') is not True:
+            raise ValueError('Persistent resolver startup proof was not applied')
+        verify_startup_resolver(marker, caddy, active, receipt)
+        return
     recovery = marker.get('caddyStartupRecoveryReceipt')
     if recovery is not None:
         from gateway_caddy_recovery import CADDY, verify_persisted
@@ -248,7 +256,7 @@ def main():
             return
         recovered_after_restart = hashlib.sha256(active.strip()).hexdigest() != marker['caddyConfigSha256']
         if recovered_after_restart:
-            if not marker.get('caddyStartupRecoveryReceipt'):
+            if not (marker.get('caddyStartupRecoveryReceipt') or marker.get('fixedResolverStartupReceipt')):
                 raise ValueError('Ingress configuration changed; reconcile routing before continuing')
             verify_cold_start(marker, caddy, active)
         root = Path(marker['dnsConfig'])

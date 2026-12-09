@@ -1,5 +1,13 @@
 # 索引变更与发布规则
 
+## 钱包与资金批次报告快照合并（2026-12-09，本地开发，未部署）
+
+- 归属：同区域聚合 Agency 主库，SQLite/MySQL/PostgreSQL；OPS 库及日志库不适用。`model/agency_ops_state.go` 新增 `agency_hub_ops_state_checkpoints`，复合主键 `(kind,object_id)`；非唯一 B-tree `idx_agency_ops_state_due(due_at_ms,kind,object_id)`，无表达式/过滤条件，用于每页最多10个到期报告对象。
+- `cmd/agency-stats-prepare --states` 只补齐统计/报告标记表及缺失索引；`MigrateAgency`、Hub readiness 和启用合并的 Sender 校验定义，正确则跳过、错误则阻断，不重建正确索引。候选需使用本版本工具并记录目标库真实 ready 回执。
+- `OPS_DISTRIBUTOR_STATE_COALESCE` 默认关闭，仅合并钱包/资金批次更新的报告快照；创建、逐笔资金流水、消费、退款、账务 journal、分销关系、价格和佣金保持原即时捕获。30秒是首个合并期限，发送器按最近到期唤醒，负载降载和队列延迟仍可能延后，不能承诺30秒送达。该报告副本不参与权威钱包扣款/准入，充值资金批次展示允许短暂延后。
+- 标记与原业务更新同事务，刷新原对象后以相同锁序读取标记，快照及删除标记原子提交。坏标记保留非敏感失败码/次数并延后重试，正常标记继续处理。关闭开关后新版仍能刷新待发送标记；回滚到不识别标记的旧版本前须明确排空，不能删除标记。
+- 隔离测试：真实 SQLite 3.50.4、MySQL 8.4.6、PostgreSQL 16.16，`go test ./service/agencyopspush -run TestDistributorEventsAcrossDatabases -count=1 -v` 通过（56.148秒），包含新建/旧库升级两次、坏标记及正常快照、并发刷新、丢失回执、重启、关闭开关后排空、资金流水保留及冲突索引阻断。三库实际执行准备CLI两次通过，PG错误定义拒绝、缺失补建通过；`pkg/agencyhub`、`service/opsfees`、`service/opspush` 回归、相关包vet和后端全量构建通过。构建复用既有本地前端嵌入资产，未改UI。线上未执行此结构、没有目标ready回执，开关未启用。
+
 ## 每日统计待发送标记（2026-12-08，产品独立开发分支，未部署）
 
 - `cmd/agency-stats-prepare` 是本版本独立准备入口：只处理标记表及其缺失索引，校验已有定义，PostgreSQL 使用事务级维护锁和 500ms 锁超时；不迁移其他业务表、不启动后台服务。缺失才创建，连续运行校验并跳过。正式发布仍需保存目标目录核验回执。

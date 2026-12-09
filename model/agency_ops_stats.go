@@ -2,8 +2,10 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -22,49 +24,58 @@ func (AgencyOpsStatCheckpoint) TableName() string { return AgencyTablePrefix + "
 // ValidateAgencyOpsStatIndex belongs to the explicit Agency schema preparation
 // and sender readiness checks, never ordinary customer request startup.
 func ValidateAgencyOpsStatIndex(db *gorm.DB) error {
+	return validateAgencyOpsCheckpointIndex(db, &AgencyOpsStatCheckpoint{},
+		AgencyTablePrefix+"ops_stat_checkpoints", "idx_agency_ops_stat_due", []string{"due_at_ms", "stat_id"})
+}
+
+func validateAgencyOpsCheckpointIndex(db *gorm.DB, value any, table, name string, columns []string) error {
 	if db.Dialector.Name() == "postgres" {
 		// This driver's GetIndexes reports PostgreSQL uniqueness inverted.
 		// Verify the actual catalog, including column order and readiness.
 		var ready bool
+		var conditions strings.Builder
+		args := []any{len(columns)}
+		for i, column := range columns {
+			fmt.Fprintf(&conditions, " AND pg_get_indexdef(i.indexrelid,%d,true)=?", i+1)
+			args = append(args, column)
+		}
+		args = append(args, table, name)
 		if err := db.Raw(`SELECT i.indisvalid AND i.indisready AND NOT i.indisunique AND a.amname='btree'
-            AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indnatts=2
-            AND pg_get_indexdef(i.indexrelid,1,true)='due_at_ms'
-            AND pg_get_indexdef(i.indexrelid,2,true)='stat_id'
+            AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indnatts=?`+conditions.String()+`
             FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_am a ON a.oid=c.relam
-            WHERE i.indrelid=to_regclass(?) AND c.relname=?`,
-			AgencyTablePrefix+"ops_stat_checkpoints", "idx_agency_ops_stat_due").Scan(&ready).Error; err != nil {
+            WHERE i.indrelid=to_regclass(?) AND c.relname=?`, args...).Scan(&ready).Error; err != nil {
 			return err
 		}
 		if !ready {
-			return errors.New("Ops daily-stat checkpoint index missing, conflicting or not ready")
+			return fmt.Errorf("Ops checkpoint index %s missing, conflicting or not ready", name)
 		}
 		return nil
 	}
-	indexes, err := db.Migrator().GetIndexes(&AgencyOpsStatCheckpoint{})
+	indexes, err := db.Migrator().GetIndexes(value)
 	if err != nil {
 		return err
 	}
 	for _, index := range indexes {
-		if index.Name() != "idx_agency_ops_stat_due" {
+		if index.Name() != name {
 			continue
 		}
 		unique, known := index.Unique()
-		if !known || unique || !slices.Equal(index.Columns(), []string{"due_at_ms", "stat_id"}) {
-			return errors.New("Ops daily-stat checkpoint index definition conflict")
+		if !known || unique || !slices.Equal(index.Columns(), columns) {
+			return fmt.Errorf("Ops checkpoint index %s definition conflict", name)
 		}
 		if db.Dialector.Name() == "sqlite" {
 			var partial int
 			if err := db.Raw(`SELECT partial FROM pragma_index_list(?) WHERE name=?`,
-				AgencyTablePrefix+"ops_stat_checkpoints", "idx_agency_ops_stat_due").Scan(&partial).Error; err != nil {
+				table, name).Scan(&partial).Error; err != nil {
 				return err
 			}
 			if partial != 0 {
-				return errors.New("Ops daily-stat checkpoint index must not have a predicate")
+				return fmt.Errorf("Ops checkpoint index %s must not have a predicate", name)
 			}
 		}
 		return nil
 	}
-	return errors.New("Ops daily-stat checkpoint index missing")
+	return fmt.Errorf("Ops checkpoint index %s missing", name)
 }
 
 func captureAgencyOpsStatTx(tx *gorm.DB, stat *AgencyDailyStat) error {

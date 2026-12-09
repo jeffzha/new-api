@@ -25,6 +25,11 @@ func MigrateAgency(db *gorm.DB) error {
 			return err
 		}
 	}
+	if db.Migrator().HasIndex(&AgencyOpsStateCheckpoint{}, "idx_agency_ops_state_due") {
+		if err := ValidateAgencyOpsStateIndex(db); err != nil {
+			return err
+		}
+	}
 	models := AgencyModels()
 	if db.Migrator().HasTable(&AgencyRechargeProvenance{}) {
 		if err := validateRechargeProvenanceIndexes(db, false); err != nil {
@@ -50,6 +55,9 @@ func MigrateAgency(db *gorm.DB) error {
 		return err
 	}
 	if err := ValidateAgencyOpsStatIndex(db); err != nil {
+		return err
+	}
+	if err := ValidateAgencyOpsStateIndex(db); err != nil {
 		return err
 	}
 	if err := MigrateAgencyConsumerPrefix(db); err != nil {

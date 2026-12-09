@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"os"
 	"time"
@@ -14,6 +15,8 @@ import (
 )
 
 func main() {
+	states := flag.Bool("states", false, "also prepare mutable report snapshot checkpoints")
+	flag.Parse()
 	common.InitEnv()
 	common.IsMasterNode = false
 	if os.Getenv("SQL_DSN") == "" {
@@ -55,7 +58,23 @@ func main() {
 				return err
 			}
 		}
-		return model.ValidateAgencyOpsStatIndex(tx)
+		if err := model.ValidateAgencyOpsStatIndex(tx); err != nil {
+			return err
+		}
+		if !*states {
+			return nil
+		}
+		if !tx.Migrator().HasTable(&model.AgencyOpsStateCheckpoint{}) {
+			if err := tx.AutoMigrate(&model.AgencyOpsStateCheckpoint{}); err != nil {
+				return err
+			}
+		}
+		if !tx.Migrator().HasIndex(&model.AgencyOpsStateCheckpoint{}, "idx_agency_ops_state_due") {
+			if err := tx.Migrator().CreateIndex(&model.AgencyOpsStateCheckpoint{}, "idx_agency_ops_state_due"); err != nil {
+				return err
+			}
+		}
+		return model.ValidateAgencyOpsStateIndex(tx)
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "checkpoint preparation failed; release stopped")

@@ -194,7 +194,7 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			// event/checkpoint tables are excluded from the upgrade fixture.
 			for _, table := range model.AgencyModels() {
 				switch table.(type) {
-				case *model.AgencyOpsEvent, *model.AgencyOpsObjectRevision, *model.AgencyOpsSenderLease, *model.AgencyOpsStatCheckpoint:
+				case *model.AgencyOpsEvent, *model.AgencyOpsObjectRevision, *model.AgencyOpsSenderLease, *model.AgencyOpsStatCheckpoint, *model.AgencyOpsStateCheckpoint:
 					continue
 				}
 				require.NoError(t, db.AutoMigrate(table), "released model %s", reflect.TypeOf(table))
@@ -725,6 +725,192 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 				require.Error(t, model.MigrateAgency(db), "a partial index cannot cover every dirty marker")
 				require.NoError(t, db.Migrator().DropIndex(&model.AgencyOpsStatCheckpoint{}, "idx_agency_ops_stat_due"))
 			}
+			require.NoError(t, model.MigrateAgency(db))
+			require.NoError(t, model.MigrateAgency(db))
+			// Wallet and lot creations remain immediate. Only subsequent mutable
+			// report snapshots coalesce; the local financial rows are never delayed.
+			require.NoError(t, db.Where("id > ?", 0).Delete(&model.AgencyOpsEvent{}).Error)
+			t.Setenv("OPS_DISTRIBUTOR_STATE_COALESCE", "false")
+			wallet := model.AgencyFundingAccount{UserID: 931, PaidAvailable: 1000, Version: 1}
+			lot := model.AgencyFundingLot{UserID: wallet.UserID, SourceKind: "paid", SourceID: "state-source", PaidInitial: 1000, PaidAvailable: 1000, Version: 1}
+			require.NoError(t, db.Create(&wallet).Error)
+			require.NoError(t, db.Create(&lot).Error)
+			require.NoError(t, db.Model(&wallet).Update("version", 2).Error)
+			require.NoError(t, db.Model(&lot).Update("version", 2).Error)
+			require.NoError(t, db.Model(&model.AgencyOpsEvent{}).Count(&count).Error)
+			assert.EqualValues(t, 4, count, "default behavior is unchanged")
+			require.NoError(t, db.Where("id > ?", 0).Delete(&model.AgencyOpsEvent{}).Error)
+			t.Setenv("OPS_DISTRIBUTOR_STATE_COALESCE", "true")
+			newWallet := model.AgencyFundingAccount{UserID: 932, PaidAvailable: 500, Version: 1}
+			newLot := model.AgencyFundingLot{UserID: newWallet.UserID, SourceKind: "paid", SourceID: "new-state-source", PaidInitial: 500, PaidAvailable: 500, Version: 1}
+			require.NoError(t, db.Create(&newWallet).Error)
+			require.NoError(t, db.Create(&newLot).Error)
+			require.NoError(t, db.Model(&model.AgencyOpsEvent{}).Count(&count).Error)
+			assert.EqualValues(t, 2, count, "new funding sources remain immediately available to OPS")
+			require.NoError(t, db.Model(&model.AgencyOpsStateCheckpoint{}).Count(&count).Error)
+			assert.Zero(t, count)
+			require.NoError(t, db.Where("id > ?", 0).Delete(&model.AgencyOpsEvent{}).Error)
+			for _, available := range []int64{900, 800} {
+				require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+					if err := tx.Model(&wallet).Updates(map[string]any{"paid_available": available, "version": gorm.Expr("version + 1")}).Error; err != nil {
+						return err
+					}
+					if err := tx.Model(&lot).Updates(map[string]any{"paid_available": available, "paid_consumed": 1000 - available, "version": gorm.Expr("version + 1")}).Error; err != nil {
+						return err
+					}
+					return tx.Create(&model.AgencyFundingLedger{OperationID: fmt.Sprintf("state-consume-%d", available), UserID: wallet.UserID, SourceKind: "consume", PaidDelta: -100, PaidAfter: available, CurrencyCode: "CNY"}).Error
+				}))
+			}
+			var stateMarkers []model.AgencyOpsStateCheckpoint
+			require.NoError(t, db.Order("kind,object_id").Find(&stateMarkers).Error)
+			require.Len(t, stateMarkers, 2)
+			stateDeadline := max(stateMarkers[0].DueAtMS, stateMarkers[1].DueAtMS)
+			err = db.Transaction(func(tx *gorm.DB) error {
+				if err := tx.Model(&wallet).Update("paid_available", 1).Error; err != nil {
+					return err
+				}
+				return rollback
+			})
+			require.ErrorIs(t, err, rollback)
+			emitted, err = model.FlushAgencyOpsStates(db, min(stateMarkers[0].DueAtMS, stateMarkers[1].DueAtMS)-1, false)
+			require.NoError(t, err)
+			assert.Zero(t, emitted)
+			err = db.Transaction(func(tx *gorm.DB) error {
+				if _, err := model.FlushAgencyOpsStates(tx, stateDeadline, false); err != nil {
+					return err
+				}
+				return rollback
+			})
+			require.ErrorIs(t, err, rollback)
+			var retainedMarkers []model.AgencyOpsStateCheckpoint
+			require.NoError(t, db.Order("kind,object_id").Find(&retainedMarkers).Error)
+			assert.Equal(t, stateMarkers, retainedMarkers, "rollback preserves the first deadline")
+			t.Setenv("OPS_DISTRIBUTOR_EVENTS_ENABLED", "false")
+			_, err = model.FlushAgencyOpsStates(db, stateDeadline, false)
+			require.Error(t, err)
+			t.Setenv("OPS_DISTRIBUTOR_EVENTS_ENABLED", "true")
+			var financialEvents []model.AgencyOpsEvent
+			require.NoError(t, db.Find(&financialEvents).Error)
+			require.Len(t, financialEvents, 2, "every consume ledger is still immediate")
+			for _, event := range financialEvents {
+				assert.Contains(t, string(event.Payload), `"kind":"funding"`)
+			}
+			// Independent flushers share the business-row lock and emit each dirty
+			// object once. This is also restart recovery from durable markers alone.
+			if dialect != "sqlite" {
+				pool.SetMaxOpenConns(2)
+			}
+			for range 2 {
+				workers.Go(func() {
+					n, err := model.FlushAgencyOpsStates(db.Session(&gorm.Session{NewDB: true}), stateDeadline, false)
+					results <- n
+					errors <- err
+				})
+			}
+			workers.Wait()
+			pool.SetMaxOpenConns(1)
+			require.NoError(t, <-errors)
+			require.NoError(t, <-errors)
+			assert.Equal(t, 2, (<-results)+(<-results))
+			var initialStates []model.AgencyOpsEvent
+			require.NoError(t, db.Where("payload LIKE ? OR payload LIKE ?", `%"kind":"wallets"%`, `%"kind":"fundingLots"%`).Find(&initialStates).Error)
+			require.Len(t, initialStates, 2)
+			for _, event := range initialStates {
+				var body map[string]any
+				require.NoError(t, common.Unmarshal([]byte(event.Payload), &body))
+				assert.EqualValues(t, 800, body["record"].(map[string]any)["paid_available"])
+			}
+			stateRequests := 0
+			stateDelivered := map[string]string{}
+			server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var batch struct {
+					Events []map[string]any `json:"events"`
+				}
+				require.NoError(t, common.DecodeJson(r.Body, &batch))
+				var ids []string
+				for _, event := range batch.Events {
+					id := event["eventId"].(string)
+					raw, err := common.Marshal(event)
+					require.NoError(t, err)
+					if old, exists := stateDelivered[id]; exists {
+						assert.Equal(t, old, string(raw), "a later state must not rewrite a lost-ACK event")
+					}
+					stateDelivered[id] = string(raw)
+					ids = append(ids, id)
+				}
+				stateRequests++
+				if stateRequests == 1 {
+					require.NoError(t, db.Model(&wallet).Update("paid_available", 700).Error)
+					require.NoError(t, db.Model(&lot).Updates(map[string]any{"paid_available": 700, "paid_consumed": 300}).Error)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				raw, err := common.Marshal(map[string]any{"data": map[string]any{"accepted": ids, "durable": true}})
+				require.NoError(t, err)
+				_, _ = w.Write(raw)
+			})
+			stateSender, err := New(db, server.URL, "gateway-cn", "test-key")
+			require.NoError(t, err)
+			stateSender.Now = func() time.Time { return now }
+			now = time.UnixMilli(stateDeadline)
+			require.NoError(t, db.Model(&model.AgencyOpsSenderLease{}).Where("id = ?", 1).Update("until_ms", 0).Error)
+			_, err = stateSender.Step(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, 1, stateRequests)
+			// Capture uses wall time; pin the next marker deadline after this
+			// sender's injected clock so test speed cannot make it due early.
+			require.NoError(t, db.Model(&model.AgencyOpsStateCheckpoint{}).Where("object_id IN ?", []int64{wallet.UserID, lot.ID}).Update("due_at_ms", now.Add(30*time.Second).UnixMilli()).Error)
+			now = now.Add(time.Second * 3)
+			_, err = stateSender.Step(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, 2, stateRequests)
+			assert.Len(t, stateDelivered, 4)
+			// Turning coalescing off does not abandon pending snapshots. Drain
+			// completely before rolling back to a sender predating this feature.
+			t.Setenv("OPS_DISTRIBUTOR_STATE_COALESCE", "false")
+			emitted, err = model.FlushAgencyOpsStates(db, now.UnixMilli(), true)
+			require.NoError(t, err)
+			assert.Equal(t, 2, emitted)
+			emitted, err = model.FlushAgencyOpsStates(db, now.UnixMilli(), true)
+			require.NoError(t, err)
+			assert.Zero(t, emitted)
+			require.NoError(t, db.First(&wallet, wallet.UserID).Error)
+			require.NoError(t, db.First(&lot, lot.ID).Error)
+			assert.EqualValues(t, 700, wallet.PaidAvailable)
+			assert.EqualValues(t, 700, lot.PaidAvailable)
+			assert.EqualValues(t, 300, lot.PaidConsumed)
+			// A failed report marker is retained, but never blocks a new refund fact.
+			require.NoError(t, db.Create(&model.AgencyOpsStateCheckpoint{Kind: "wallets", ObjectID: 999999, DueAtMS: 1}).Error)
+			t.Setenv("OPS_DISTRIBUTOR_STATE_COALESCE", "true")
+			require.NoError(t, db.Model(&wallet).Update("version", 5).Error)
+			emitted, err = model.FlushAgencyOpsStates(db, now.UnixMilli(), true)
+			require.Error(t, err)
+			assert.Equal(t, 1, emitted, "a poison marker cannot block later healthy snapshots")
+			var failedMarker model.AgencyOpsStateCheckpoint
+			require.NoError(t, db.First(&failedMarker, "kind = ? AND object_id = ?", "wallets", 999999).Error)
+			assert.EqualValues(t, 1, failedMarker.Attempts)
+			assert.Equal(t, "snapshot_flush_failed", failedMarker.ErrorCode)
+			assert.Greater(t, failedMarker.DueAtMS, now.UnixMilli())
+			require.NoError(t, db.Create(&model.AgencyFundingLedger{OperationID: "state-refund", UserID: wallet.UserID, SourceKind: "refund", PaidDelta: 50, PaidAfter: 750, CurrencyCode: "CNY"}).Error)
+			beforeRequests = stateRequests
+			_, err = stateSender.Step(t.Context())
+			require.NoError(t, err)
+			assert.Greater(t, stateRequests, beforeRequests)
+			require.NoError(t, db.Model(&model.AgencyOpsStateCheckpoint{}).Where("kind = ? AND object_id = ?", "wallets", 999999).Count(&count).Error)
+			assert.EqualValues(t, 1, count)
+			require.NoError(t, db.Delete(&model.AgencyOpsStateCheckpoint{}, "kind = ? AND object_id = ?", "wallets", 999999).Error)
+			require.NoError(t, model.ValidateAgencyOpsStateIndex(db))
+			require.NoError(t, db.Migrator().DropIndex(&model.AgencyOpsStateCheckpoint{}, "idx_agency_ops_state_due"))
+			require.NoError(t, db.Exec("CREATE INDEX idx_agency_ops_state_due ON agency_hub_ops_state_checkpoints(object_id)").Error)
+			require.Error(t, model.MigrateAgency(db))
+			t.Setenv("OPS_DISTRIBUTOR_STATE_COALESCE", "false")
+			_, err = New(db, server.URL, "gateway-cn", "test-key")
+			// The disabled flag permits safe drain, but enabling requires readiness.
+			require.NoError(t, err)
+			t.Setenv("OPS_DISTRIBUTOR_STATE_COALESCE", "true")
+			_, err = New(db, server.URL, "gateway-cn", "test-key")
+			require.Error(t, err)
+			require.NoError(t, db.Migrator().DropIndex(&model.AgencyOpsStateCheckpoint{}, "idx_agency_ops_state_due"))
 			require.NoError(t, model.MigrateAgency(db))
 			require.NoError(t, model.MigrateAgency(db))
 			var version string

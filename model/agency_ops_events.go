@@ -652,7 +652,22 @@ func agencyOpsAfterUpdate(tx *gorm.DB, value any) error {
 		return err
 	}
 	for i := range rows.Elem().Len() {
-		if err := CaptureAgencyOpsRecordTx(tx, rows.Elem().Index(i).Interface()); err != nil {
+		row := rows.Elem().Index(i).Interface()
+		if os.Getenv("OPS_DISTRIBUTOR_STATE_COALESCE") == "true" {
+			switch state := row.(type) {
+			case *AgencyFundingAccount:
+				if err := captureAgencyOpsStateTx(tx, "wallets", state.UserID); err != nil {
+					return err
+				}
+				continue
+			case *AgencyFundingLot:
+				if err := captureAgencyOpsStateTx(tx, "fundingLots", state.ID); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if err := CaptureAgencyOpsRecordTx(tx, row); err != nil {
 			return err
 		}
 	}

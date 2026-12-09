@@ -30,6 +30,7 @@ type Sender struct {
 	Now               func() time.Time
 	Owner             string
 	FlushStats        bool
+	FlushStates       bool
 }
 
 func New(db *gorm.DB, base, gateway, key string) (*Sender, error) {
@@ -40,12 +41,18 @@ func New(db *gorm.DB, base, gateway, key string) (*Sender, error) {
 		return nil, errors.New("invalid distributor delivery configuration")
 	}
 	flushStats := db.Migrator().HasTable(&model.AgencyOpsStatCheckpoint{})
+	flushStates := db.Migrator().HasTable(&model.AgencyOpsStateCheckpoint{})
 	if os.Getenv("OPS_DISTRIBUTOR_STATS_COALESCE") == "true" {
 		if err := model.ValidateAgencyOpsStatIndex(db); err != nil {
 			return nil, err
 		}
 	}
-	return &Sender{DB: db, URL: strings.TrimRight(base, "/"), Gateway: gateway, Key: key, Now: time.Now, Owner: common.NewRequestId(), FlushStats: flushStats,
+	if os.Getenv("OPS_DISTRIBUTOR_STATE_COALESCE") == "true" {
+		if err := model.ValidateAgencyOpsStateIndex(db); err != nil {
+			return nil, err
+		}
+	}
+	return &Sender{DB: db, URL: strings.TrimRight(base, "/"), Gateway: gateway, Key: key, Now: time.Now, Owner: common.NewRequestId(), FlushStats: flushStats, FlushStates: flushStates,
 		Client: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			MaxConnsPerHost: 1, MaxIdleConnsPerHost: 1, IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: time.Second,
@@ -160,7 +167,7 @@ func (s *Sender) claimLease(tx *gorm.DB, now int64) (bool, error) {
 // retains its ID on retry, including after a successful receive with a lost ACK.
 func (s *Sender) Step(ctx context.Context) (time.Duration, error) {
 	now := s.Now().UnixMilli()
-	if s.FlushStats {
+	if s.FlushStats || s.FlushStates {
 		var owner bool
 		err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			var err error
@@ -176,11 +183,21 @@ func (s *Sender) Step(ctx context.Context) (time.Duration, error) {
 		// The lease is durable, but its row lock is released before taking
 		// statistic locks. Each snapshot commits separately, so corrections
 		// involving multiple buckets cannot deadlock with a whole flush page.
-		statsCtx, cancel := context.WithTimeout(ctx, time.Second)
-		_, err = model.FlushAgencyOpsStats(s.DB.WithContext(statsCtx), now, false)
-		cancel()
-		if err != nil {
-			common.SysError("distributor daily-stat flush unavailable; checkpoints retained")
+		if s.FlushStats {
+			statsCtx, cancel := context.WithTimeout(ctx, time.Second)
+			_, err = model.FlushAgencyOpsStats(s.DB.WithContext(statsCtx), now, false)
+			cancel()
+			if err != nil {
+				common.SysError("distributor daily-stat flush unavailable; checkpoints retained")
+			}
+		}
+		if s.FlushStates {
+			stateCtx, cancel := context.WithTimeout(ctx, time.Second)
+			_, err = model.FlushAgencyOpsStates(s.DB.WithContext(stateCtx), now, false)
+			cancel()
+			if err != nil {
+				common.SysError("distributor report snapshot flush unavailable; checkpoints retained")
+			}
 		}
 	}
 	var leased []model.AgencyOpsEvent
@@ -275,6 +292,25 @@ func (s *Sender) Step(ctx context.Context) (time.Duration, error) {
 			}
 			if err == nil {
 				wait = min(wait, max(time.Second, time.Duration(next.NextAtMS-now)*time.Millisecond))
+			}
+		}
+		for _, checkpoint := range []struct {
+			enabled bool
+			table   string
+		}{
+			{s.FlushStats, (model.AgencyOpsStatCheckpoint{}).TableName()},
+			{s.FlushStates, (model.AgencyOpsStateCheckpoint{}).TableName()},
+		} {
+			if !checkpoint.enabled {
+				continue
+			}
+			var due struct{ DueAtMS int64 }
+			err := s.DB.WithContext(ctx).Table(checkpoint.table).Select("due_at_ms").Order("due_at_ms").Take(&due).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return 30 * time.Second, err
+			}
+			if err == nil {
+				wait = min(wait, max(time.Second, time.Duration(due.DueAtMS-now)*time.Millisecond))
 			}
 		}
 		return wait, nil

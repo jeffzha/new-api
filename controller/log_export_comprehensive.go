@@ -39,7 +39,7 @@ var comprehensiveDefinitions = [][2]string{
 	{"待核对与币种", "未知金额不当作0或估算。原因列标注充值单号和缺失记录，时间段以外的旧充值也可能影响当前未开票总额。非人民币充值不混入人民币合计。"},
 	{"额度折算", "优先按扣费时保存的额度单位和汇率换算；旧记录未保存时按导出时配置换算。"},
 	{"开票记录时间与状态", "按平台开票登记时间筛选，与用户汇总的期间已开票口径一致，不按申请时间或充值时间筛选；票面日期单列。已作废发票也保留记录，但不计入期间已开票；作废待审核仍计入。未开票的申请不在本表。"},
-	{"一张发票关联多笔充值", "开票记录页先列发票，再列用于这张发票的充值。例如50元发票由两次充值中的20元和30元组成。充值金额是整笔到账金额，本次开票只是其中一部分，不会再次扣款。同一充值可用于多张发票。完整流水在支付凭据页，按相同的关联编号对应，例如F001-R01表示第1张发票的第1笔来源充值。CSV保留逐行明细，发票金额与来源合计不能重复相加。"},
+	{"一张发票关联多笔充值", "开票记录页每张发票下面列出对应充值和完整支付订单号，不用切换表页。例如50元发票由两次充值中的20元和30元组成。充值金额是整笔到账金额，本次开票只是其中一部分，不会再次扣款。同一充值可用于多张发票。F001-R01表示第1张发票的第1笔来源充值。CSV保留逐行明细，发票金额与来源合计不能重复相加。"},
 	{"本次开票分摊与支付凭据", "分摊金额取申请时保存的逐笔充值关联，不按当前余额猜算；即使充值发生在所选日期之前也列出。已开票的分摊不再是待审核占用，不会额外扣款。缺少历史关联、金额不符或支付查询失败会单列说明，不伪造交易号或把未知金额填成0。"},
 }
 
@@ -488,9 +488,6 @@ func streamComprehensiveXLSX(ctx context.Context, params model.LogExportParams, 
 	if _, err := f.NewSheet("开票记录"); err != nil {
 		return err
 	}
-	if _, err := f.NewSheet("支付凭据"); err != nil {
-		return err
-	}
 	if _, err := f.NewSheet("字段说明"); err != nil {
 		return err
 	}
@@ -591,9 +588,6 @@ func streamComprehensiveXLSX(ctx context.Context, params model.LogExportParams, 
 	if err := invoices.stream.Flush(); err != nil {
 		return err
 	}
-	if err := invoices.payments.stream.Flush(); err != nil {
-		return err
-	}
 	for _, sw := range writers {
 		if err := sw.Flush(); err != nil {
 			return err
@@ -630,11 +624,10 @@ func checkComprehensiveSheetRow(ctx context.Context, directory string, row int) 
 	return nil
 }
 
-// Buffer one invoice's bounded sources. Keep the readable composition separate
-// from long payment identifiers; both sheets and the flat CSV stay streamed.
+// Buffer one invoice's bounded sources so each recharge and its complete
+// payment evidence stay together; the worksheet and flat CSV stay streamed.
 type comprehensiveInvoiceSheet struct {
 	stream           *excelize.StreamWriter
-	payments         *comprehensiveInvoiceSheet
 	widths           []float64
 	ctx              context.Context
 	directory        string
@@ -660,27 +653,27 @@ func newComprehensiveInvoiceSheet(f *excelize.File, ctx context.Context, params 
 	if err != nil {
 		return nil, err
 	}
-	sheet := &comprehensiveInvoiceSheet{stream: sw, ctx: ctx, directory: directory, row: 1, styles: make(map[string]int), widths: []float64{2, 15, 12, 12, 14, 15, 16, 3, 29}}
+	sheet := &comprehensiveInvoiceSheet{stream: sw, ctx: ctx, directory: directory, row: 1, styles: make(map[string]int), widths: []float64{2, 16, 13, 13, 14, 16, 17, 16, 25}}
 	for _, spec := range []struct {
-		name, fill, color string
-		bold              bool
-		size              float64
+		name, color string
+		bold        bool
+		size        float64
 	}{
-		{"title", "FFFFFF", "172B3A", true, 14},
-		{"body", "FFFFFF", "263746", false, 10},
-		{"label", "FFFFFF", "66717D", false, 10},
-		{"heading", "FFFFFF", "172B3A", true, 10},
-		{"section", "253E45", "FFFFFF", true, 10},
-		{"band", "F2F3F5", "54606D", true, 10},
-		{"amount", "FFFFFF", "12634C", true, 10},
-		{"amountMoney", "EAF5F1", "12634C", true, 10},
-		{"total", "EAF5F1", "12634C", true, 10},
-		{"totalMoney", "EAF5F1", "12634C", true, 10},
-		{"bodyMoney", "FFFFFF", "263746", false, 10},
-		{"warningMoney", "FFF2DE", "8A4B0A", true, 10},
-		{"mutedMoney", "F1F2F4", "596574", true, 10},
-		{"warning", "FFF2DE", "8A4B0A", false, 10},
-		{"muted", "F1F2F4", "596574", false, 10},
+		{"title", "172B3A", true, 14},
+		{"note", "66717D", false, 10},
+		{"body", "263746", false, 10},
+		{"label", "66717D", false, 10},
+		{"heading", "172B3A", true, 10},
+		{"band", "263746", true, 10},
+		{"amount", "263746", true, 10},
+		{"amountMoney", "263746", true, 10},
+		{"total", "263746", true, 10},
+		{"totalMoney", "263746", true, 10},
+		{"bodyMoney", "263746", false, 10},
+		{"warningMoney", "8A4B0A", true, 10},
+		{"mutedMoney", "596574", true, 10},
+		{"warning", "8A4B0A", false, 10},
+		{"muted", "596574", false, 10},
 	} {
 		alignment := &excelize.Alignment{Vertical: "center", WrapText: true, Indent: 1}
 		if spec.name == "band" {
@@ -691,12 +684,13 @@ func newComprehensiveInvoiceSheet(f *excelize.File, ctx context.Context, params 
 			alignment.Horizontal = "right"
 			numFmt = 2
 		}
-		style := &excelize.Style{Font: &excelize.Font{Family: "Microsoft YaHei", Size: spec.size, Bold: spec.bold, Color: spec.color}, Fill: excelize.Fill{Type: "pattern", Pattern: 1, Color: []string{spec.fill}}, Alignment: alignment, NumFmt: numFmt}
+		style := &excelize.Style{Font: &excelize.Font{Family: "Microsoft YaHei", Size: spec.size, Bold: spec.bold, Color: spec.color}, Alignment: alignment, NumFmt: numFmt}
 		if spec.name == "title" {
-			style.Border = []excelize.Border{{Type: "bottom", Color: "C8D8D7", Style: 1}}
-		}
-		if spec.name == "body" || spec.name == "bodyMoney" || spec.name == "amountMoney" || spec.name == "total" || spec.name == "totalMoney" {
-			style.Border = []excelize.Border{{Type: "bottom", Color: "E6E9ED", Style: 1}}
+			style.Border = []excelize.Border{{Type: "bottom", Color: "CBD2D9", Style: 1}}
+		} else if spec.name != "note" {
+			for _, edge := range []string{"left", "right", "top", "bottom"} {
+				style.Border = append(style.Border, excelize.Border{Type: edge, Color: "CBD2D9", Style: 1})
+			}
 		}
 		id, err := f.NewStyle(style)
 		if err != nil {
@@ -704,49 +698,28 @@ func newComprehensiveInvoiceSheet(f *excelize.File, ctx context.Context, params 
 		}
 		sheet.styles[spec.name] = id
 	}
-	// A separate stream retains complete payment evidence without making the
-	// invoice composition a tall form or collecting the full export in memory.
-	index, err := f.GetSheetIndex("支付凭据")
-	if err != nil {
+	for i, width := range sheet.widths {
+		if err := sw.SetColWidth(i+1, i+1, width); err != nil {
+			return nil, err
+		}
+	}
+	showGridLines, zoom := false, 100.0
+	if err := f.SetSheetView("开票记录", 0, &excelize.ViewOptions{ShowGridLines: &showGridLines, ZoomScale: &zoom}); err != nil {
 		return nil, err
 	}
-	if index == -1 {
-		if _, err := f.NewSheet("支付凭据"); err != nil {
-			return nil, err
-		}
-	}
-	paymentStream, err := f.NewStreamWriter("支付凭据")
-	if err != nil {
+	if err := f.SetPanes("开票记录", &excelize.Panes{Freeze: true, YSplit: 4, TopLeftCell: "A5", ActivePane: "bottomLeft"}); err != nil {
 		return nil, err
 	}
-	sheet.payments = &comprehensiveInvoiceSheet{stream: paymentStream, ctx: ctx, directory: directory, row: 1, styles: sheet.styles, widths: []float64{14, 24, 12, 14, 14, 3, 14, 27}}
-	for _, page := range []struct {
-		name string
-		data *comprehensiveInvoiceSheet
-	}{{"开票记录", sheet}, {"支付凭据", sheet.payments}} {
-		for i, width := range page.data.widths {
-			if err := page.data.stream.SetColWidth(i+1, i+1, width); err != nil {
-				return nil, err
-			}
-		}
-		showGridLines, zoom := false, 100.0
-		if err := f.SetSheetView(page.name, 0, &excelize.ViewOptions{ShowGridLines: &showGridLines, ZoomScale: &zoom}); err != nil {
-			return nil, err
-		}
-		if err := f.SetPanes(page.name, &excelize.Panes{Freeze: true, YSplit: 4, TopLeftCell: "A5", ActivePane: "bottomLeft"}); err != nil {
-			return nil, err
-		}
-		orientation, paper, fitWidth, fitHeight := "landscape", 9, 1, 0
-		if err := f.SetPageLayout(page.name, &excelize.PageLayoutOptions{Orientation: &orientation, Size: &paper, FitToWidth: &fitWidth, FitToHeight: &fitHeight}); err != nil {
-			return nil, err
-		}
-		margin := 0.25
-		if err := f.SetPageMargins(page.name, &excelize.PageLayoutMarginsOptions{Left: &margin, Right: &margin, Top: &margin, Bottom: &margin}); err != nil {
-			return nil, err
-		}
-		if err := f.SetDefinedName(&excelize.DefinedName{Name: "_xlnm.Print_Titles", RefersTo: "'" + page.name + "'!$1:$4", Scope: page.name}); err != nil {
-			return nil, err
-		}
+	orientation, paper, fitWidth, fitHeight := "landscape", 9, 1, 0
+	if err := f.SetPageLayout("开票记录", &excelize.PageLayoutOptions{Orientation: &orientation, Size: &paper, FitToWidth: &fitWidth, FitToHeight: &fitHeight}); err != nil {
+		return nil, err
+	}
+	margin := 0.25
+	if err := f.SetPageMargins("开票记录", &excelize.PageLayoutMarginsOptions{Left: &margin, Right: &margin, Top: &margin, Bottom: &margin}); err != nil {
+		return nil, err
+	}
+	if err := f.SetDefinedName(&excelize.DefinedName{Name: "_xlnm.Print_Titles", RefersTo: "'开票记录'!$1:$4", Scope: "开票记录"}); err != nil {
+		return nil, err
 	}
 	if err := sheet.writeRow(14); err != nil {
 		return nil, err
@@ -756,19 +729,10 @@ func newComprehensiveInvoiceSheet(f *excelize.File, ctx context.Context, params 
 		height      float64
 	}{
 		{"开票记录", "title", 28},
-		{comprehensivePeriod(params), "label", 20},
-		{"“用于本次开票”是来源充值的一部分，不会再扣款。完整交易号见“支付凭据”页相同来源编号。单位：人民币元。", "label", 20},
+		{comprehensivePeriod(params), "note", 20},
+		{"每张发票下方列出来源充值及完整支付订单号。“用于本次开票”只是充值的一部分，不会再次扣款。金额单位：人民币元。", "note", 20},
 	} {
 		if err := sheet.writeRow(row.height, invoiceSheetCell{2, 9, row.text, row.style}); err != nil {
-			return nil, err
-		}
-	}
-	for _, text := range []string{"支付凭据", comprehensivePeriod(params), "关联编号与开票记录页一一对应。保留完整原始订单号，重复出现的充值不是重复扣款。"} {
-		style, height := "label", 26.0
-		if sheet.payments.row == 1 {
-			style, height = "title", 30
-		}
-		if err := sheet.payments.writeRow(height, invoiceSheetCell{1, 8, text, style}); err != nil {
 			return nil, err
 		}
 	}
@@ -834,9 +798,6 @@ func (s *comprehensiveInvoiceSheet) writeRow(height float64, fields ...invoiceSh
 func (s *comprehensiveInvoiceSheet) finish() error {
 	if !s.current {
 		if s.count == 0 {
-			if err := s.payments.writeRow(26, invoiceSheetCell{1, 8, "所选时间和用户没有对应的开票支付凭据", "label"}); err != nil {
-				return err
-			}
 			return s.writeRow(32, invoiceSheetCell{2, 9, "所选时间和用户没有已开出的发票记录", "muted"})
 		}
 		return nil
@@ -854,24 +815,28 @@ func (s *comprehensiveInvoiceSheet) finish() error {
 		if v[23] != "" {
 			amountStyle = "warningMoney"
 		}
-		if err := s.writeRow(26, invoiceSheetCell{2, 2, reference, "body"}, invoiceSheetCell{3, 4, v[12], "body"}, invoiceSheetCell{5, 5, v[15], "body"}, invoiceSheetCell{6, 6, v[13], "bodyMoney"}, invoiceSheetCell{7, 7, v[21], amountStyle}, invoiceSheetCell{9, 9, v[22], statusStyle}); err != nil {
-			return err
-		}
-		for _, row := range []struct {
-			height float64
-			fields []invoiceSheetCell
-		}{
-			{28, []invoiceSheetCell{{1, 1, reference, "heading"}, {2, 2, v[12], "body"}, {3, 3, v[15], "body"}, {4, 4, v[13], "bodyMoney"}, {5, 5, v[21], amountStyle}, {7, 8, v[22], statusStyle}}},
-			{24, []invoiceSheetCell{{1, 1, "支付交易号", "label"}, {2, 4, v[18], "label"}, {5, 5, "商户订单号", "label"}, {6, 8, v[19], "label"}}},
-			{24, []invoiceSheetCell{{1, 1, "平台充值单号", "label"}, {2, 4, v[14], "label"}, {5, 5, "Epay订单号", "label"}, {6, 8, v[16], "label"}}},
-			{24, []invoiceSheetCell{{1, 1, "Epay商户单号", "label"}, {2, 4, v[17], "label"}}},
-		} {
-			if err := s.payments.writeRow(row.height, row.fields...); err != nil {
+		if i > 0 {
+			if err := s.writeRow(24, invoiceSheetCell{2, 2, "来源编号", "band"}, invoiceSheetCell{3, 4, "来源充值时间", "band"}, invoiceSheetCell{5, 5, "支付方式", "band"}, invoiceSheetCell{6, 6, "充值金额", "band"}, invoiceSheetCell{7, 7, "用于本次开票", "band"}, invoiceSheetCell{8, 9, "支付核验", "band"}); err != nil {
 				return err
 			}
 		}
-		if v[20] != "" && v[20] != "未记录" {
-			if err := s.payments.writeRow(24, invoiceSheetCell{1, 1, "支付商户号", "label"}, invoiceSheetCell{2, 4, v[20], "label"}); err != nil {
+		if err := s.writeRow(26, invoiceSheetCell{2, 2, reference, "heading"}, invoiceSheetCell{3, 4, v[12], "body"}, invoiceSheetCell{5, 5, v[15], "body"}, invoiceSheetCell{6, 6, v[13], "bodyMoney"}, invoiceSheetCell{7, 7, v[21], amountStyle}, invoiceSheetCell{8, 9, v[22], statusStyle}); err != nil {
+			return err
+		}
+		for _, row := range []struct {
+			left, leftValue, right, rightValue string
+		}{
+			{"支付平台交易号", v[18], "商户订单号", v[19]},
+			{"平台充值单号", v[14], "Epay订单号", v[16]},
+			{"Epay商户单号", v[17], "支付商户号", v[20]},
+		} {
+			fields := []invoiceSheetCell{{2, 2, row.left, "label"}, {3, 5, row.leftValue, "body"}}
+			if row.right == "支付商户号" && (row.rightValue == "" || row.rightValue == "未记录") {
+				fields[1].end = 9
+			} else {
+				fields = append(fields, invoiceSheetCell{6, 6, row.right, "label"}, invoiceSheetCell{7, 9, row.rightValue, "body"})
+			}
+			if err := s.writeRow(24, fields...); err != nil {
 				return err
 			}
 		}
@@ -879,12 +844,6 @@ func (s *comprehensiveInvoiceSheet) finish() error {
 			if err := s.writeRow(24, invoiceSheetCell{2, 2, reference, "warning"}, invoiceSheetCell{3, 9, v[23], "warning"}); err != nil {
 				return err
 			}
-			if err := s.payments.writeRow(24, invoiceSheetCell{1, 1, "待核对", "warning"}, invoiceSheetCell{2, 8, v[23], "warning"}); err != nil {
-				return err
-			}
-		}
-		if err := s.payments.writeRow(8); err != nil {
-			return err
 		}
 	}
 	style, note := "total", "与发票金额一致"
@@ -900,7 +859,7 @@ func (s *comprehensiveInvoiceSheet) finish() error {
 		style, note = "warning", "金额合计一致，支付凭据待核对"
 	}
 	s.current = false
-	if err := s.writeRow(26, invoiceSheetCell{2, 6, fmt.Sprintf("来源合计（%d笔充值）", s.sourceCount), style}, invoiceSheetCell{7, 7, amount, style + "Money"}, invoiceSheetCell{9, 9, note, style}); err != nil {
+	if err := s.writeRow(26, invoiceSheetCell{2, 6, fmt.Sprintf("来源合计（%d笔充值）", s.sourceCount), style}, invoiceSheetCell{7, 7, amount, style + "Money"}, invoiceSheetCell{8, 9, note, style}); err != nil {
 		return err
 	}
 	s.sources = nil
@@ -937,8 +896,8 @@ func (s *comprehensiveInvoiceSheet) appendRecord(v []string) error {
 		}
 		for _, row := range [][]invoiceSheetCell{
 			{},
-			{{2, 5, fmt.Sprintf("发票 F%03d", s.count), "section"}, {6, 7, "发票金额（" + currency + "）", "section"}, {9, 9, v[9], statusStyle}},
-			{{2, 5, "发票号码：" + v[6], "heading"}, {6, 7, v[11], statusStyle + "Money"}, {9, 9, "票面日期：" + v[2], "label"}},
+			{{2, 5, fmt.Sprintf("发票 F%03d", s.count), "heading"}, {6, 6, "发票金额（" + currency + "）", "heading"}, {7, 7, v[11], statusStyle + "Money"}, {8, 9, v[9], statusStyle}},
+			{{2, 5, "发票号码：" + v[6], "body"}, {6, 9, "票面日期：" + v[2], "label"}},
 			{{2, 5, "用户：" + v[3] + "（ID：" + v[4] + "）", "label"}, {6, 9, "开票登记：" + v[1], "label"}},
 			{{2, 5, "抬头：" + v[8], "label"}, {6, 9, "申请单号：" + v[5], "label"}},
 		} {
@@ -960,21 +919,7 @@ func (s *comprehensiveInvoiceSheet) appendRecord(v []string) error {
 				return err
 			}
 		}
-		if err := s.payments.writeRow(10); err != nil {
-			return err
-		}
-		if err := s.payments.writeRow(28, invoiceSheetCell{1, 8, fmt.Sprintf("发票 F%03d    用户：%s（ID：%s）    申请：%s", s.count, v[3], v[4], v[5]), "heading"}); err != nil {
-			return err
-		}
-		if err := s.payments.writeRow(26, invoiceSheetCell{1, 1, "关联编号", "band"}, invoiceSheetCell{2, 2, "充值时间", "band"}, invoiceSheetCell{3, 3, "支付方式", "band"}, invoiceSheetCell{4, 4, "充值金额", "band"}, invoiceSheetCell{5, 5, "本次开票", "band"}, invoiceSheetCell{7, 8, "支付核验", "band"}); err != nil {
-			return err
-		}
-		if v[23] != "" {
-			if err := s.payments.writeRow(26, invoiceSheetCell{1, 8, v[23], "warning"}); err != nil {
-				return err
-			}
-		}
-		return s.writeRow(24, invoiceSheetCell{2, 2, "来源编号", "band"}, invoiceSheetCell{3, 4, "来源充值时间", "band"}, invoiceSheetCell{5, 5, "支付方式", "band"}, invoiceSheetCell{6, 6, "充值金额", "band"}, invoiceSheetCell{7, 7, "用于本次开票", "band"}, invoiceSheetCell{9, 9, "支付核验", "band"})
+		return s.writeRow(24, invoiceSheetCell{2, 2, "来源编号", "band"}, invoiceSheetCell{3, 4, "来源充值时间", "band"}, invoiceSheetCell{5, 5, "支付方式", "band"}, invoiceSheetCell{6, 6, "充值金额", "band"}, invoiceSheetCell{7, 7, "用于本次开票", "band"}, invoiceSheetCell{8, 9, "支付核验", "band"})
 	}
 	s.sourceCount++
 	if s.sourceCount > 5000 {

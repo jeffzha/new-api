@@ -1,5 +1,11 @@
 # AGENTS.md — Project Conventions for new-api
 
+## Production CPU headroom — explicit user requirement, 2026-12-09
+
+- This applies to Gateway product/project and OPS product/new-project deployments and maintenance. Keep total host CPU below 85%; the Gateway's enabled 90% overload protection can reject new API requests. A per-container CPU quota does not guarantee the whole-host ceiling, and Docker CPU percentages are not directly comparable with host percentages. Never promise such a guarantee from a single container setting.
+- Before optional archive, index, compaction or release work, measure total host CPU and competing services, retain headroom and apply bounded concurrency, low priority and preventive stop thresholds well below 85%. Stop/cancel only the operation's own maintenance when the guard fires; keep customer APIs, streams, billing and synchronization workers running. Do not disable or raise the customer protection threshold to hide resource pressure.
+- Preserve evidence of preventive cancellation and resume only after identifying/reducing the maintenance load. Do not repeatedly raise the guard to disregard failures. Record actual peak host CPU and API observations.
+
 ## 新增模型资料完整性（用户强制要求，2026-12-08）
 
 - 每次新增、接入或上架模型，必须同时补齐模型广场的三项资料：**模型定位、能力标签、擅长场景**。不能只配置调用名、渠道和价格后就视为接入完成，也不额外增加长篇描述。

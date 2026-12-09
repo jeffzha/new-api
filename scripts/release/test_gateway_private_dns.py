@@ -23,11 +23,15 @@ class ReleaseGateTests(unittest.TestCase):
         (self.root / 'dns/weights').write_text(self.old_weights)
         self.cfg = b'{"fixed":true}'
         self.nodes = {}
+        self.startup_file = self.root / 'Caddyfile'
+        self.startup_file.write_bytes(b'fixture')
         self.marker = {'mode':'private-dns','network':'edge','caddy':'edge','caddyId':'edge-id',
                        'caddyConfigSha256':hashlib.sha256(self.cfg).hexdigest(), 'dns':'resolver',
                        'blue':'blue','green':'green','fallback':'old','dnsConfig':str(self.root/'dns'),'prepared':{}}
         self.nodes['edge'] = {'Id':'edge-id', 'Path':'caddy',
-                              'Args':['run','--config','/etc/caddy/Caddyfile']}
+                              'Args':['run','--config','/etc/caddy/Caddyfile'],
+                              'Mounts':[{'Type':'bind','Source':str(self.startup_file),
+                                         'Destination':'/etc/caddy/Caddyfile'}]}
         self.nodes['resolver'] = {'State':{'Running':True}}
         for n,ip in (('blue','10.0.0.1'),('green','10.0.0.2'),('old','10.0.0.3')):
             self.nodes[n]={'Id':n+'-id','Image':'image','State':{'Running':True,'Health':{'Status':'healthy'}},
@@ -37,9 +41,13 @@ class ReleaseGateTests(unittest.TestCase):
             self.marker['prepared'][n]={'containerId':n+'-id','imageId':'image','assetsReceipt':str(receipt),'indexesReceipt':str(receipt)}
         self.path=self.root/'releases/gateway-routing-mode.json'
 
-    def invoke(self,*args, startup=None):
+    def invoke(self,*args, startup=None, mounted=b'fixture'):
         self.path.write_text(json.dumps(self.marker))
-        responses = [self.cfg, startup] if startup is not None else [self.cfg]
+        responses = [self.cfg]
+        if startup is not None:
+            if '--resume' not in self.nodes['edge']['Args']:
+                responses.append(mounted)
+            responses.append(startup)
         with patch.object(sys,'argv',['test','--marker',str(self.path),*args]), \
              patch.object(cli,'inspect',side_effect=lambda n:self.nodes[n]), \
              patch.object(cli,'docker',side_effect=responses) as docker:
@@ -107,6 +115,9 @@ class ReleaseGateTests(unittest.TestCase):
             node['HostConfig'] = {'RestartPolicy': {'Name': 'unless-stopped'}}
             endpoint['IPAMConfig'] = {'IPv4Address': endpoint['IPAddress']}
 
+        with self.assertRaisesRegex(ValueError, 'host path and running mount differ'):
+            self.invoke('split', '--green-percent', '50', '--require-recovery',
+                        startup=self.cfg, mounted=b'older inode')
         with self.assertRaisesRegex(ValueError, 'cold-start configuration differs'):
             self.invoke('verify-recovery', startup=b'{"stale":true}')
         with self.assertRaisesRegex(ValueError, 'cold-start configuration differs'):

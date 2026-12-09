@@ -55,8 +55,20 @@ def verify_cold_start(marker, caddy, active):
         raise ValueError('Unrecognized Caddy entry point; inspect cold-start recovery')
     command = caddy['Args']
     if command == ['run', '--config', '/etc/caddy/Caddyfile']:
+        target = '/etc/caddy/Caddyfile'
+        mounts = [m for m in caddy['Mounts'] if m['Destination'] == target and m['Type'] == 'bind']
+        if len(mounts) != 1:
+            raise ValueError('Unrecognized Caddyfile mount; inspect cold-start recovery')
+        source = Path(mounts[0]['Source'])
+        # A file replacement can leave the running container pinned to the old
+        # inode, but a restart remounts the current host path.
+        body = source.read_bytes()
+        if body != docker('exec', marker['caddy'], 'cat', target):
+            raise ValueError('Caddyfile host path and running mount differ; inspect cold-start recovery')
         startup = docker('exec', marker['caddy'], 'caddy', 'adapt', '--adapter', 'caddyfile',
-                         '--config', '/etc/caddy/Caddyfile')
+                         '--config', target)
+        if source.read_bytes() != body:
+            raise ValueError('Caddyfile changed while checking cold-start recovery')
     elif command in (['run', '--resume'], ['run', '--config', '/etc/caddy/Caddyfile', '--resume']):
         # Confirm where --resume reads, rather than assuming a host path.
         env = dict(v.split('=', 1) for v in caddy['Config']['Env'] if '=' in v)

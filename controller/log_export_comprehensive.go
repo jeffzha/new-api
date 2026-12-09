@@ -661,6 +661,7 @@ func newComprehensiveInvoiceSheet(f *excelize.File, ctx context.Context, params 
 	}{
 		{"title", "172B3A", true, 14},
 		{"note", "66717D", false, 10},
+		{"spacer", "263746", false, 10},
 		{"body", "263746", false, 10},
 		{"label", "66717D", false, 10},
 		{"heading", "172B3A", true, 10},
@@ -687,6 +688,8 @@ func newComprehensiveInvoiceSheet(f *excelize.File, ctx context.Context, params 
 		style := &excelize.Style{Font: &excelize.Font{Family: "Microsoft YaHei", Size: spec.size, Bold: spec.bold, Color: spec.color}, Alignment: alignment, NumFmt: numFmt}
 		if spec.name == "title" {
 			style.Border = []excelize.Border{{Type: "bottom", Color: "CBD2D9", Style: 1}}
+		} else if spec.name == "spacer" {
+			style.Border = []excelize.Border{{Type: "left", Color: "CBD2D9", Style: 1}, {Type: "right", Color: "CBD2D9", Style: 1}}
 		} else if spec.name != "note" {
 			for _, edge := range []string{"left", "right", "top", "bottom"} {
 				style.Border = append(style.Border, excelize.Border{Type: edge, Color: "CBD2D9", Style: 1})
@@ -765,7 +768,9 @@ func (s *comprehensiveInvoiceSheet) writeRow(height float64, fields ...invoiceSh
 			capacity = max(1, capacity-3)
 			lines += max(1, (width+capacity-1)/capacity)
 		}
-		height = max(height, min(409, float64(lines*14+4)))
+		if field.value != "" {
+			height = max(height, min(409, float64(lines*14+4)))
+		}
 		for column := field.start; column <= field.end; column++ {
 			cells[column-1] = excelize.Cell{StyleID: s.styles[field.style]}
 		}
@@ -816,7 +821,7 @@ func (s *comprehensiveInvoiceSheet) finish() error {
 			amountStyle = "warningMoney"
 		}
 		if i > 0 {
-			if err := s.writeRow(12); err != nil {
+			if err := s.writeRow(12, invoiceSheetCell{2, 9, "", "spacer"}); err != nil {
 				return err
 			}
 			if err := s.writeRow(24, invoiceSheetCell{2, 2, "来源编号", "band"}, invoiceSheetCell{3, 4, "来源充值时间", "band"}, invoiceSheetCell{5, 5, "支付方式", "band"}, invoiceSheetCell{6, 6, "充值金额", "band"}, invoiceSheetCell{7, 7, "用于本次开票", "band"}, invoiceSheetCell{8, 9, "支付核验", "band"}); err != nil {
@@ -921,6 +926,9 @@ func (s *comprehensiveInvoiceSheet) appendRecord(v []string) error {
 			if err := s.writeRow(26, invoiceSheetCell{2, 9, v[23], "warning"}); err != nil {
 				return err
 			}
+		}
+		if err := s.writeRow(12, invoiceSheetCell{2, 9, "", "spacer"}); err != nil {
+			return err
 		}
 		return s.writeRow(24, invoiceSheetCell{2, 2, "来源编号", "band"}, invoiceSheetCell{3, 4, "来源充值时间", "band"}, invoiceSheetCell{5, 5, "支付方式", "band"}, invoiceSheetCell{6, 6, "充值金额", "band"}, invoiceSheetCell{7, 7, "用于本次开票", "band"}, invoiceSheetCell{8, 9, "支付核验", "band"})
 	}

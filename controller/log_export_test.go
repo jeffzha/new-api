@@ -476,13 +476,43 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 					value          string
 				}{
 					{0, 6, "10.00"}, {1, 1, "发票号码：001234567890123456789012"}, {3, 5, "申请单号：" + invoice.ApplicationNo},
-					{3, 1, "抬头：'=unsafe-title"}, {4, 6, "用于本次开票"}, {5, 5, "100.00"}, {5, 6, "4.00"},
-					{11, 6, "6.00"}, {15, 6, "10.00"},
+					{3, 1, "抬头：'=unsafe-title"}, {5, 6, "用于本次开票"}, {6, 5, "100.00"}, {6, 6, "4.00"},
+					{12, 6, "6.00"}, {16, 6, "10.00"},
 				} {
 					assert.Equal(t, cell.value, rows[start+cell.offset][cell.column])
 				}
-				assert.Contains(t, rows[start+5][2], "1970-01-01 08:01:40")
-				assert.Empty(t, rows[start+9], "recharge source groups have a blank separating row")
+				assert.Contains(t, rows[start+6][2], "1970-01-01 08:01:40")
+				for _, offset := range []int{4, 10} {
+					assert.Empty(t, rows[start+offset], "blank rows separate invoice details and recharge source groups")
+					cell, err := excelize.CoordinatesToCellName(2, start+offset+1)
+					require.NoError(t, err)
+					styleID, err := book.GetCellStyle("开票记录", cell)
+					require.NoError(t, err)
+					style, err := book.GetStyle(styleID)
+					require.NoError(t, err)
+					var edges []string
+					for _, border := range style.Border {
+						if border.Style > 0 {
+							edges = append(edges, border.Type)
+						}
+					}
+					assert.ElementsMatch(t, []string{"left", "right"}, edges, "blank rows preserve the continuous outer frame without internal rules")
+					assert.Empty(t, style.Fill.Color)
+					height, err := book.GetRowHeight("开票记录", start+offset+1)
+					require.NoError(t, err)
+					assert.Equal(t, 12.0, height)
+				}
+				for row := start + 1; row <= start+17; row++ {
+					for column, edge := range map[int]string{2: "left", 9: "right"} {
+						cell, err := excelize.CoordinatesToCellName(column, row)
+						require.NoError(t, err)
+						styleID, err := book.GetCellStyle("开票记录", cell)
+						require.NoError(t, err)
+						style, err := book.GetStyle(styleID)
+						require.NoError(t, err)
+						assert.Contains(t, style.Border, excelize.Border{Type: edge, Color: "CBD2D9", Style: 1}, cell+" retains the invoice outer frame")
+					}
+				}
 				// Complete payment evidence stays directly beneath its recharge.
 				invoiceIdentityCount := 0
 				var contributions []string
@@ -504,12 +534,12 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 				assert.Equal(t, 1, invoiceIdentityCount)
 				assert.Contains(t, contributions, "6.00")
 				assert.NotContains(t, book.GetSheetList(), "支付凭据")
-				assert.Equal(t, "支付平台交易号", rows[start+6][1])
-				assert.Equal(t, "450000012345678901234567890", rows[start+6][2])
-				assert.Equal(t, "202612041234567890123456789", rows[start+6][6])
-				assert.Equal(t, "business-order", rows[start+7][2])
+				assert.Equal(t, "支付平台交易号", rows[start+7][1])
+				assert.Equal(t, "450000012345678901234567890", rows[start+7][2])
+				assert.Equal(t, "202612041234567890123456789", rows[start+7][6])
+				assert.Equal(t, "business-order", rows[start+8][2])
 				assert.NotContains(t, fmt.Sprint(rows), "another-users-reference")
-				for _, offset := range []int{0, 4, 5, 6, 15} {
+				for _, offset := range []int{0, 5, 6, 7, 16} {
 					cell, err := excelize.CoordinatesToCellName(2, start+offset+1)
 					require.NoError(t, err)
 					styleID, err := book.GetCellStyle("开票记录", cell)
@@ -519,7 +549,7 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 					assert.Empty(t, style.Fill.Color, "invoice and recharge backgrounds stay unfilled")
 					assert.Len(t, style.Border, 4, "invoice tables retain explicit borders")
 				}
-				amountCell, err := excelize.CoordinatesToCellName(7, start+6)
+				amountCell, err := excelize.CoordinatesToCellName(7, start+7)
 				require.NoError(t, err)
 				require.NoError(t, book.SetCellFormula("开票记录", "Z1", "SUM("+amountCell+")"))
 				summed, err := book.CalcCellValue("开票记录", "Z1")

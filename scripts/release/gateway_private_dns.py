@@ -49,6 +49,44 @@ def prepared(marker, node, candidate):
     return str(ipaddress.ip_address(address))
 
 
+def verify_cold_start(marker, caddy, active):
+    """Check the configuration Caddy's actual start command will read."""
+    if caddy['Path'] != 'caddy':
+        raise ValueError('Unrecognized Caddy entry point; inspect cold-start recovery')
+    command = caddy['Args']
+    if command == ['run', '--config', '/etc/caddy/Caddyfile']:
+        startup = docker('exec', marker['caddy'], 'caddy', 'adapt', '--adapter', 'caddyfile',
+                         '--config', '/etc/caddy/Caddyfile')
+    elif command in (['run', '--resume'], ['run', '--config', '/etc/caddy/Caddyfile', '--resume']):
+        # Confirm where --resume reads, rather than assuming a host path.
+        env = dict(v.split('=', 1) for v in caddy['Config']['Env'] if '=' in v)
+        if env.get('XDG_CONFIG_HOME') != '/config':
+            raise ValueError('Unrecognized Caddy autosave location')
+        if json.loads(active).get('admin', {}).get('config', {}).get('persist') is False:
+            raise ValueError('Caddy is not persisting configuration to its autosave')
+        startup = docker('exec', marker['caddy'], 'cat', '/config/caddy/autosave.json')
+    else:
+        raise ValueError('Unrecognized Caddy start command; inspect cold-start recovery')
+    if json.loads(startup) != json.loads(active):
+        raise ValueError('Caddy cold-start configuration differs from live ingress')
+
+
+def verify_fixed_pool(marker):
+    addresses = []
+    for color in ('blue', 'green'):
+        node = inspect(marker[color])
+        address = prepared(marker, node, marker['prepared'][color])
+        endpoint = node['NetworkSettings']['Networks'][marker['network']]
+        if (not node['State'].get('Running') or
+                node['HostConfig']['RestartPolicy']['Name'] not in ('always', 'unless-stopped') or
+                (endpoint.get('IPAMConfig') or {}).get('IPv4Address') != address):
+            raise ValueError(f'{color} requires Docker auto-restart and a fixed edge IPv4 address')
+        addresses.append(address)
+    if len(set(addresses)) != len(addresses):
+        raise ValueError('Blue and green must have separate edge addresses')
+    return addresses
+
+
 def write_gateway_pool(root, addresses, alternate):
     hosts = root / 'hosts'
     weights = root / 'weights'
@@ -87,9 +125,12 @@ def main():
     parser.add_argument('--marker', type=Path, required=True)
     operations = parser.add_subparsers(dest='operation', required=True)
     operations.add_parser('status')
+    operations.add_parser('verify-recovery', help='Verify candidate pool prerequisites before permanent promotion')
     operations.add_parser('rollback')
     split = operations.add_parser('split')
     split.add_argument('--green-percent', type=int, choices=range(101), required=True)
+    split.add_argument('--require-recovery', action='store_true',
+                       help='Check cold-start recovery under the same lock as the permanent traffic change')
     args = parser.parse_args()
     deploy = args.marker.parent.parent
     with (deploy / '.gateway-blue-green.lock').open('a') as lock:
@@ -112,6 +153,13 @@ def main():
             return
         if not inspect(marker['dns'])['State']['Running']:
             raise ValueError('Private resolver is not running')
+        if args.operation == 'verify-recovery' or (args.operation == 'split' and args.require_recovery):
+            verify_cold_start(marker, caddy, active)
+            ips = verify_fixed_pool(marker)
+            if args.operation == 'verify-recovery':
+                print(json.dumps({'ready': True, 'caddyColdStartMatches': True,
+                                  'fixedPool': ips, 'changedTraffic': False}))
+                return
         if args.operation == 'rollback':
             fallback = inspect(marker['fallback'])
             if fallback['State'].get('Health', {}).get('Status') != 'healthy':

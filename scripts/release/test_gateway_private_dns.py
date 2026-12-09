@@ -26,22 +26,25 @@ class ReleaseGateTests(unittest.TestCase):
         self.marker = {'mode':'private-dns','network':'edge','caddy':'edge','caddyId':'edge-id',
                        'caddyConfigSha256':hashlib.sha256(self.cfg).hexdigest(), 'dns':'resolver',
                        'blue':'blue','green':'green','fallback':'old','dnsConfig':str(self.root/'dns'),'prepared':{}}
-        self.nodes['edge'] = {'Id':'edge-id'}
+        self.nodes['edge'] = {'Id':'edge-id', 'Path':'caddy',
+                              'Args':['run','--config','/etc/caddy/Caddyfile']}
         self.nodes['resolver'] = {'State':{'Running':True}}
         for n,ip in (('blue','10.0.0.1'),('green','10.0.0.2'),('old','10.0.0.3')):
-            self.nodes[n]={'Id':n+'-id','Image':'image','State':{'Health':{'Status':'healthy'}},
+            self.nodes[n]={'Id':n+'-id','Image':'image','State':{'Running':True,'Health':{'Status':'healthy'}},
                            'NetworkSettings':{'Networks':{'edge':{'IPAddress':ip}}}}
             if n=='old':continue
             receipt=self.root/(n+'.json');receipt.write_text('{"ready":true}')
             self.marker['prepared'][n]={'containerId':n+'-id','imageId':'image','assetsReceipt':str(receipt),'indexesReceipt':str(receipt)}
         self.path=self.root/'releases/gateway-routing-mode.json'
 
-    def invoke(self,*args):
+    def invoke(self,*args, startup=None):
         self.path.write_text(json.dumps(self.marker))
+        responses = [self.cfg, startup] if startup is not None else [self.cfg]
         with patch.object(sys,'argv',['test','--marker',str(self.path),*args]), \
              patch.object(cli,'inspect',side_effect=lambda n:self.nodes[n]), \
-             patch.object(cli,'docker',return_value=self.cfg):
+             patch.object(cli,'docker',side_effect=responses) as docker:
             cli.main()
+        return docker.call_args_list
 
     def test_idle_unhealthy_slot_can_be_removed_but_not_added(self):
         self.nodes['green']['State']['Health']['Status']='unhealthy'
@@ -96,6 +99,38 @@ class ReleaseGateTests(unittest.TestCase):
                 self.invoke('split','--green-percent','5')
         self.assertEqual((self.root/'dns/hosts').read_text(),self.old_hosts)
         self.assertEqual((self.root/'dns/weights').read_text(),self.old_weights)
+
+    def test_recovery_checks_live_startup_and_fixed_addresses_without_changing_traffic(self):
+        for name in ('blue', 'green'):
+            node = self.nodes[name]
+            endpoint = node['NetworkSettings']['Networks']['edge']
+            node['HostConfig'] = {'RestartPolicy': {'Name': 'unless-stopped'}}
+            endpoint['IPAMConfig'] = {'IPv4Address': endpoint['IPAddress']}
+
+        with self.assertRaisesRegex(ValueError, 'cold-start configuration differs'):
+            self.invoke('verify-recovery', startup=b'{"stale":true}')
+        with self.assertRaisesRegex(ValueError, 'cold-start configuration differs'):
+            self.invoke('split', '--green-percent', '50', '--require-recovery', startup=b'{"stale":true}')
+        calls = self.invoke('verify-recovery', startup=self.cfg)
+        self.assertIn('adapt', calls[-1].args)
+
+        caddy = self.nodes['edge']
+        caddy['Args'].append('--resume')
+        caddy['Config'] = {'Env': ['XDG_CONFIG_HOME=/config']}
+        calls = self.invoke('verify-recovery', startup=self.cfg)
+        self.assertEqual(calls[-1].args[-2:], ('cat', '/config/caddy/autosave.json'))
+        caddy['Config']['Env'] = ['XDG_CONFIG_HOME=/tmp/other']
+        with self.assertRaisesRegex(ValueError, 'autosave location'):
+            self.invoke('verify-recovery', startup=self.cfg)
+
+        caddy['Args'].pop()
+        self.nodes['green']['NetworkSettings']['Networks']['edge']['IPAMConfig'] = None
+        with self.assertRaisesRegex(ValueError, 'fixed edge IPv4 address'):
+            self.invoke('verify-recovery', startup=self.cfg)
+        with self.assertRaisesRegex(ValueError, 'fixed edge IPv4 address'):
+            self.invoke('split', '--green-percent', '50', '--require-recovery', startup=self.cfg)
+        self.assertEqual((self.root/'dns/hosts').read_text(), self.old_hosts)
+        self.assertEqual((self.root/'dns/weights').read_text(), self.old_weights)
 
 
 if __name__=='__main__':unittest.main()

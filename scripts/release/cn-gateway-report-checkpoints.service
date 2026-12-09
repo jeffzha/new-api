@@ -1,0 +1,13 @@
+[Unit]
+Description=Flush due domestic Gateway report checkpoints
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/new-api/releases/product-state-release-8583c94e/gateway-snapshot-drain.py
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=8s
+NoNewPrivileges=yes
+UMask=0077

@@ -23,6 +23,7 @@ const comprehensiveBillType = 100
 
 var comprehensiveSummaryHeaders = []string{"用户名", "用户ID", "期间充值金额（元）", "期间消耗金额（元）", "期间已开票金额（元）", "当前已消费未开票金额（元）", "当前用户余额（元）", "当前待审核开票金额（元）", "期间支付凭据缺失笔数", "核算待核对原因"}
 var comprehensiveTopupHeaders = []string{"用户名", "用户ID", "充值时间", "充值金额（元）", "聚合平台充值单号", "支付方式", "Epay订单号", "Epay商户订单号", "支付平台交易号（微信/支付宝）", "支付平台商户订单号", "支付平台商户号", "本次充值累计消耗（元）", "本次充值当前剩余（元）", "本次充值累计已开票（元）", "本次充值已消费未开票（元）", "本次充值待审核开票（元）", "本次充值可申请开票（元）", "支付核验状态", "分摊依据", "核算待核对原因"}
+var comprehensiveInvoiceHeaders = []string{"行类型", "开票登记时间", "票面开票日期", "用户名", "用户ID", "开票申请单号", "发票号码", "发票代码", "发票抬头", "发票状态", "币种", "发票金额（元，仅汇总行）", "充值时间", "充值金额（元）", "聚合平台充值单号", "支付方式", "Epay订单号", "Epay商户订单号", "支付平台交易号（微信/支付宝）", "支付平台商户订单号", "支付平台商户号", "本次开票分摊金额（元）", "支付核验状态", "关联核对说明"}
 
 const comprehensiveNotice = "期间金额看所选日期；余额、未开票和充值分摊看导出此刻。待审核开票只锁定申请额度，不扣钱包。具体口径、例子及缺失原因见字段说明和核算待核对原因列。"
 
@@ -37,6 +38,9 @@ var comprehensiveDefinitions = [][2]string{
 	{"分摊依据", "资金账本：按逐笔充值资金记录核算；历史重建：旧钱包按已验证充值、当前余额和已结算用量还原；暂无法分摊：缺少核算所需记录，原因列会说明。"},
 	{"待核对与币种", "未知金额不当作0或估算。原因列标注充值单号和缺失记录，时间段以外的旧充值也可能影响当前未开票总额。非人民币充值不混入人民币合计。"},
 	{"额度折算", "优先按扣费时保存的额度单位和汇率换算；旧记录未保存时按导出时配置换算。"},
+	{"开票记录时间与状态", "按平台开票登记时间筛选，与用户汇总的期间已开票口径一致，不按申请时间或充值时间筛选；票面日期单列。已作废发票也保留记录，但不计入期间已开票；作废待审核仍计入。未开票的申请不在本表。"},
+	{"一张发票关联多笔充值", "每张发票先列一行发票汇总，再列充值分摊。例如50元发票来自两次充值的20元和30元：发票金额列只出现一次50元，分摊金额列分别为20元、30元。两列不要相加；充值金额不是本次开票金额，同一充值也可能用于多张发票。"},
+	{"本次开票分摊与支付凭据", "分摊金额取申请时保存的逐笔充值关联，不按当前余额猜算；即使充值发生在所选日期之前也列出。已开票的分摊不再是待审核占用，不会额外扣款。缺少历史关联、金额不符或支付查询失败会单列说明，不伪造交易号或把未知金额填成0。"},
 }
 
 func topupAllocationIssueLabel(issue string) string {
@@ -158,7 +162,7 @@ func traceCents(value *int64) string {
 
 // One user at a time, bounded top-up projections and keyset log batches. The
 // existing disk-backed writer caps output size and prevents partial downloads.
-func walkComprehensiveBill(ctx context.Context, params model.LogExportParams, summary func([]string) error, detail func([]string) error) error {
+func walkComprehensiveBill(ctx context.Context, params model.LogExportParams, summary func([]string) error, detail func([]string) error, invoice func([]string) error) error {
 	if params.StartTimestamp < 0 || params.EndTimestamp < 0 || (params.EndTimestamp > 0 && params.StartTimestamp > params.EndTimestamp) {
 		return errors.New("账单时间范围无效")
 	}
@@ -200,6 +204,9 @@ func walkComprehensiveBill(ctx context.Context, params model.LogExportParams, su
 				}
 			}
 			enrichEpayTraces(lookupContext, pending)
+			if err := walkComprehensiveInvoices(ctx, lookupContext, params, user, traces, invoice); err != nil {
+				return err
+			}
 			for _, trace := range traces {
 				issue := topupAllocationIssueLabel(trace.AllocationIssue)
 				if issue != "" {
@@ -284,6 +291,130 @@ func walkComprehensiveBill(ctx context.Context, params model.LogExportParams, su
 	}
 }
 
+// Keep invoice and allocation batches bounded independently of the user's
+// history. Only exact saved source identities may disclose payment evidence.
+func walkComprehensiveInvoices(ctx, lookupContext context.Context, params model.LogExportParams, user model.User, traces []model.TopupTrace, emit func([]string) error) error {
+	byID := make(map[int]*model.TopupTrace, len(traces))
+	for i := range traces {
+		byID[traces[i].TopUpID] = &traces[i]
+	}
+	lastID := 0
+	for {
+		query := model.DB.WithContext(ctx).Select("id, application_no, user_id, status, currency_code, total_cents, purchaser_name, invoice_number, invoice_code, invoice_date, issued_at").
+			Where("user_id = ? AND id > ? AND issued_at > 0 AND status IN ?", user.Id, lastID, []string{model.InvoiceStatusIssued, model.InvoiceStatusVoidPending, model.InvoiceStatusVoided})
+		if params.StartTimestamp > 0 {
+			query = query.Where("issued_at >= ?", params.StartTimestamp)
+		}
+		if params.EndTimestamp > 0 {
+			query = query.Where("issued_at <= ?", params.EndTimestamp)
+		}
+		var applications []model.InvoiceApplication
+		if err := query.Order("id asc").Limit(50).Find(&applications).Error; err != nil {
+			return err
+		}
+		if len(applications) == 0 {
+			return nil
+		}
+		ids := make([]int, len(applications))
+		for i := range applications {
+			ids[i] = applications[i].ID
+		}
+		var lines []model.InvoiceApplicationLine
+		if err := model.DB.WithContext(ctx).Where("application_id IN ?", ids).Order("id asc").Limit(5001).Find(&lines).Error; err != nil {
+			return err
+		}
+		if len(lines) > 5000 {
+			return errors.New("开票充值关联超过单批安全上限，未生成不完整账单")
+		}
+		byApplication := make(map[int][]model.InvoiceApplicationLine, len(applications))
+		pending := make(map[int]*model.TopupTrace)
+		for _, line := range lines {
+			byApplication[line.ApplicationID] = append(byApplication[line.ApplicationID], line)
+			trace, found := byID[line.TopUpID]
+			if found && trace.TradeNo == line.SourceTradeNo && trace.PaidCents != nil && *trace.PaidCents == line.PaidCents && trace.PaymentReference == line.PaymentReference && line.PaymentReference != "" && trace.EvidenceStatus == "not_recorded" {
+				pending[trace.TopUpID] = trace
+			}
+		}
+		lookups := make([]*model.TopupTrace, 0, len(pending))
+		for _, trace := range pending {
+			lookups = append(lookups, trace)
+		}
+		enrichEpayTraces(lookupContext, lookups)
+		for _, application := range applications {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			status := "已开票"
+			switch application.Status {
+			case model.InvoiceStatusVoidPending:
+				status = "作废待审核"
+			case model.InvoiceStatusVoided:
+				status = "已作废（不计期间已开票）"
+			}
+			date := "未记录"
+			if application.InvoiceDate > 0 {
+				date = time.Unix(application.InvoiceDate, 0).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02")
+			}
+			base := make([]string, len(comprehensiveInvoiceHeaders))
+			copy(base, []string{"发票汇总", time.Unix(application.IssuedAt, 0).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05"), date, user.Username, strconv.Itoa(user.Id), application.ApplicationNo, application.InvoiceNumber, application.InvoiceCode, application.PurchaserName, status, application.CurrencyCode, model.FormatInvoiceCents(application.TotalCents)})
+			allocated := decimal.Zero
+			sources := byApplication[application.ID]
+			for _, line := range sources {
+				allocated = allocated.Add(decimal.NewFromInt(line.AllocatedCents))
+			}
+			if len(sources) == 0 {
+				base[23] = "缺少历史开票充值关联，无法列出来源充值及分摊金额"
+			} else if !allocated.Equal(decimal.NewFromInt(application.TotalCents)) {
+				base[23] = "充值分摊合计与发票金额不一致，请核对原开票申请"
+			}
+			for i := range base {
+				base[i] = logExportCSVSafe(base[i])
+			}
+			if err := emit(base); err != nil {
+				return err
+			}
+			for _, line := range sources {
+				values := append([]string(nil), base...)
+				values[0], values[11] = "充值分摊", ""
+				values[12], values[13], values[14] = "未记录", model.FormatInvoiceCents(line.PaidCents), line.SourceTradeNo
+				values[21] = model.FormatInvoiceCents(line.AllocatedCents)
+				trace, found := byID[line.TopUpID]
+				issue := ""
+				switch {
+				case line.AllocatedCents <= 0 || line.PaidCents <= 0 || line.AllocatedCents > line.PaidCents || line.CurrencyCode != "CNY" || application.CurrencyCode != "CNY":
+					issue = "开票充值分摊金额或币种异常，请核对原申请"
+				case !found:
+					issue = "未找到属于该用户的成功充值记录，仅保留开票时的关联快照"
+				case trace.TradeNo != line.SourceTradeNo || trace.PaidCents == nil || *trace.PaidCents != line.PaidCents || trace.PaymentReference != line.PaymentReference || line.PaymentReference == "":
+					issue = "开票快照与充值支付凭据不一致或不完整，未展示未经核实的支付流水"
+				default:
+					if trace.PaidAt > 0 {
+						values[12] = time.Unix(trace.PaidAt, 0).In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04:05")
+					}
+				}
+				if issue != "" {
+					trace = nil
+					values[22] = "待核对"
+					values[23] = strings.Trim(strings.Join([]string{values[23], issue}, "；"), "；")
+				} else {
+					values[22] = topupEvidenceLabel(trace.EvidenceStatus)
+					if trace.EvidenceStatus != "verified" {
+						values[23] = strings.Trim(values[23]+"；支付流水"+values[22]+"，缺失字段未记录", "；")
+					}
+				}
+				copy(values[15:21], paymentTraceExportValues(trace))
+				for i := range values {
+					values[i] = logExportCSVSafe(values[i])
+				}
+				if err := emit(values); err != nil {
+					return err
+				}
+			}
+			lastID = application.ID
+		}
+	}
+}
+
 func comprehensivePeriod(params model.LogExportParams) string {
 	zone := time.FixedZone("CST", 8*3600)
 	start, end := "不限", "不限"
@@ -301,7 +432,7 @@ func streamComprehensiveCSV(ctx context.Context, params model.LogExportParams, w
 		return err
 	}
 	cw := csv.NewWriter(w)
-	width := 1 + len(comprehensiveSummaryHeaders) + len(comprehensiveTopupHeaders)
+	width := 1 + len(comprehensiveSummaryHeaders) + len(comprehensiveTopupHeaders) + len(comprehensiveInvoiceHeaders)
 	for _, value := range []string{"综合汇总", comprehensiveNotice, comprehensivePeriod(params)} {
 		row := make([]string, width)
 		row[0] = value
@@ -311,6 +442,7 @@ func streamComprehensiveCSV(ctx context.Context, params model.LogExportParams, w
 	}
 	headers := append([]string{"记录类型"}, comprehensiveSummaryHeaders...)
 	headers = append(headers, comprehensiveTopupHeaders...)
+	headers = append(headers, comprehensiveInvoiceHeaders...)
 	if err := cw.Write(headers); err != nil {
 		return err
 	}
@@ -323,6 +455,11 @@ func streamComprehensiveCSV(ctx context.Context, params model.LogExportParams, w
 		row := make([]string, width)
 		row[0] = "充值明细"
 		copy(row[1+len(comprehensiveSummaryHeaders):], v)
+		return cw.Write(row)
+	}, func(v []string) error {
+		row := make([]string, width)
+		row[0] = "开票记录"
+		copy(row[1+len(comprehensiveSummaryHeaders)+len(comprehensiveTopupHeaders):], v)
 		return cw.Write(row)
 	})
 	if err != nil {
@@ -346,6 +483,9 @@ func streamComprehensiveXLSX(ctx context.Context, params model.LogExportParams, 
 		return err
 	}
 	if _, err := f.NewSheet("充值明细"); err != nil {
+		return err
+	}
+	if _, err := f.NewSheet("开票记录"); err != nil {
 		return err
 	}
 	if _, err := f.NewSheet("字段说明"); err != nil {
@@ -378,9 +518,17 @@ func streamComprehensiveXLSX(ctx context.Context, params model.LogExportParams, 
 	if err != nil {
 		return err
 	}
-	writers := make([]*excelize.StreamWriter, 2)
-	indexes := []int{5, 5}
-	for i, name := range []string{"用户汇总", "充值明细"} {
+	invoiceHeader, err := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}, Fill: excelize.Fill{Type: "pattern", Color: []string{"E7EFED"}, Pattern: 1}, Alignment: &excelize.Alignment{WrapText: true, Vertical: "center"}})
+	if err != nil {
+		return err
+	}
+	invoiceSummary, err := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}, Fill: excelize.Fill{Type: "pattern", Color: []string{"F3F4F6"}, Pattern: 1}})
+	if err != nil {
+		return err
+	}
+	writers := make([]*excelize.StreamWriter, 3)
+	indexes := []int{5, 5, 5}
+	for i, name := range []string{"用户汇总", "充值明细", "开票记录"} {
 		sw, err := f.NewStreamWriter(name)
 		if err != nil {
 			return err
@@ -389,9 +537,21 @@ func streamComprehensiveXLSX(ctx context.Context, params model.LogExportParams, 
 		headers := comprehensiveSummaryHeaders
 		if i == 1 {
 			headers = comprehensiveTopupHeaders
+		} else if i == 2 {
+			headers = comprehensiveInvoiceHeaders
 		}
 		if err := sw.SetColWidth(1, len(headers), 26); err != nil {
 			return err
+		}
+		if i == 2 {
+			for _, span := range [][2]int{{6, 8}, {15, 21}} {
+				if err := sw.SetColWidth(span[0], span[1], 34); err != nil {
+					return err
+				}
+			}
+			if err := sw.SetColWidth(24, 24, 65); err != nil {
+				return err
+			}
 		}
 		lastColumn, _ := excelize.ColumnNumberToName(len(headers))
 		for _, row := range []string{"1", "2", "3"} {
@@ -399,13 +559,21 @@ func streamComprehensiveXLSX(ctx context.Context, params model.LogExportParams, 
 				return err
 			}
 		}
-		if err := f.SetPanes(name, &excelize.Panes{Freeze: true, YSplit: 4, TopLeftCell: "A5", ActivePane: "bottomLeft"}); err != nil {
+		panes := &excelize.Panes{Freeze: true, YSplit: 4, TopLeftCell: "A5", ActivePane: "bottomLeft"}
+		if i == 2 {
+			panes.XSplit, panes.TopLeftCell, panes.ActivePane = 5, "F5", "bottomRight"
+		}
+		if err := f.SetPanes(name, panes); err != nil {
 			return err
 		}
-		if err := sw.SetRow("A1", []any{"综合汇总"}); err != nil {
+		title, notice, headerStyle := "综合汇总", comprehensiveNotice, header
+		if i == 2 {
+			title, notice, headerStyle = "综合汇总 - 开票记录", "按开票登记时间筛选。浅灰行为发票汇总，随后为来源充值分摊；发票金额只列一次。分摊金额不是额外扣款，来源充值可早于所选时间。已作废记录不计期间已开票。", invoiceHeader
+		}
+		if err := sw.SetRow("A1", []any{title}); err != nil {
 			return err
 		}
-		if err := sw.SetRow("A2", []any{comprehensiveNotice}); err != nil {
+		if err := sw.SetRow("A2", []any{notice}); err != nil {
 			return err
 		}
 		if err := sw.SetRow("A3", []any{comprehensivePeriod(params)}); err != nil {
@@ -413,9 +581,13 @@ func streamComprehensiveXLSX(ctx context.Context, params model.LogExportParams, 
 		}
 		cells := make([]any, len(headers))
 		for j, v := range headers {
-			cells[j] = excelize.Cell{Value: v, StyleID: header}
+			cells[j] = excelize.Cell{Value: v, StyleID: headerStyle}
 		}
-		if err := sw.SetRow("A4", cells); err != nil {
+		opts := excelize.RowOpts{}
+		if i == 2 {
+			opts.Height = 44
+		}
+		if err := sw.SetRow("A4", cells, opts); err != nil {
 			return err
 		}
 	}
@@ -449,12 +621,15 @@ func streamComprehensiveXLSX(ctx context.Context, params model.LogExportParams, 
 				return errLogExportExcelCell
 			}
 			cells[i] = v
+			if index == 2 && values[0] == "发票汇总" {
+				cells[i] = excelize.Cell{Value: v, StyleID: invoiceSummary}
+			}
 		}
 		cell, _ := excelize.CoordinatesToCellName(1, indexes[index])
 		indexes[index]++
 		return writers[index].SetRow(cell, cells)
 	}
-	if err := walkComprehensiveBill(ctx, params, func(v []string) error { return write(0, v) }, func(v []string) error { return write(1, v) }); err != nil {
+	if err := walkComprehensiveBill(ctx, params, func(v []string) error { return write(0, v) }, func(v []string) error { return write(1, v) }, func(v []string) error { return write(2, v) }); err != nil {
 		return err
 	}
 	for _, sw := range writers {

@@ -166,7 +166,14 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			require.NoError(t, err)
 			pool.SetMaxOpenConns(1)
 			t.Cleanup(func() { require.NoError(t, pool.Close()) })
-			tables := []any{&model.User{}, &model.TopUp{}, &model.Log{}, &model.InvoiceApplication{}, &model.AgencyFundingAllocation{}, &model.AgencyBillingOperation{}}
+			versionQuery := "SELECT version()"
+			if dialect == "sqlite" {
+				versionQuery = "SELECT sqlite_version()"
+			}
+			var version string
+			require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+			tables := []any{&model.InvoiceApplicationLine{}, &model.User{}, &model.TopUp{}, &model.Log{}, &model.InvoiceApplication{}, &model.AgencyFundingAllocation{}, &model.AgencyBillingOperation{}}
 			require.NoError(t, db.Migrator().DropTable(tables...))
 			t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(tables...)) })
 			require.NoError(t, db.AutoMigrate(tables...))
@@ -210,7 +217,7 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			require.NoError(t, db.Create(&model.InvoiceApplication{UserID: owner.Id, ApplicationNo: "issued-in-period", Status: model.InvoiceStatusIssued, TotalCents: 1000, IssuedAt: 120}).Error)
 			params := model.LogExportParams{UserID: owner.Id, StartTimestamp: 90, EndTimestamp: 130}
 			var summaries, details [][]string
-			require.NoError(t, walkComprehensiveBill(context.Background(), params, func(v []string) error { summaries = append(summaries, v); return nil }, func(v []string) error { details = append(details, v); return nil }))
+			require.NoError(t, walkComprehensiveBill(context.Background(), params, func(v []string) error { summaries = append(summaries, v); return nil }, func(v []string) error { details = append(details, v); return nil }, func([]string) error { return nil }))
 			require.Len(t, summaries, 1)
 			require.Len(t, details, 1)
 			assert.Equal(t, []string{"trace-owner", fmt.Sprint(owner.Id), "100.00"}, summaries[0][:3])
@@ -224,7 +231,7 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			// Summary is retained even when there is no recharge in the period.
 			params.StartTimestamp = 101
 			summaries, details = nil, nil
-			require.NoError(t, walkComprehensiveBill(context.Background(), params, func(v []string) error { summaries = append(summaries, v); return nil }, func(v []string) error { details = append(details, v); return nil }))
+			require.NoError(t, walkComprehensiveBill(context.Background(), params, func(v []string) error { summaries = append(summaries, v); return nil }, func(v []string) error { details = append(details, v); return nil }, func([]string) error { return nil }))
 			assert.Len(t, details, 0)
 			assert.Equal(t, "0.00", summaries[0][2])
 			params.StartTimestamp = 90
@@ -232,7 +239,8 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 			require.NoError(t, streamComprehensiveXLSX(context.Background(), params, &output, t.TempDir()))
 			book, err := excelize.OpenReader(bytes.NewReader(output.Bytes()))
 			require.NoError(t, err)
-			assert.Equal(t, []string{"用户汇总", "充值明细", "字段说明"}, book.GetSheetList())
+			assert.Equal(t, []string{"用户汇总", "充值明细", "开票记录", "字段说明"}, book.GetSheetList())
+			assert.Contains(t, mustCellValue(t, book, "开票记录", "X5"), "缺少历史开票充值关联")
 			assert.Contains(t, mustCellValue(t, book, "字段说明", "B5"), "不会再扣钱包")
 			assert.Equal(t, "历史重建", mustCellValue(t, book, "充值明细", "S5"))
 			assert.Equal(t, "202612041234567890123456789", mustCellValue(t, book, "充值明细", "G5"))
@@ -414,10 +422,126 @@ func TestComprehensiveBillAndPaymentTrace(t *testing.T) {
 					assert.NotContains(t, content, "test-only-secret")
 				}
 			}
+			t.Run("invoice recharge worksheet", func(t *testing.T) {
+				invoice := model.InvoiceApplication{UserID: owner.Id, ApplicationNo: "multi-source-invoice", Status: model.InvoiceStatusIssued, CurrencyCode: "CNY", TotalCents: 1000, IssuedAt: 120, InvoiceDate: 80, InvoiceNumber: "001234567890123456789012", PurchaserName: "=unsafe-title", ReceiverEmail: "private@example.invalid", TaxNumber: "private-tax-number"}
+				require.NoError(t, db.Create(&invoice).Error)
+				applications := []model.InvoiceApplication{
+					{UserID: owner.Id, ApplicationNo: "void-pending-invoice", Status: model.InvoiceStatusVoidPending, CurrencyCode: "CNY", TotalCents: 200, IssuedAt: 130},
+					{UserID: owner.Id, ApplicationNo: "voided-invoice", Status: model.InvoiceStatusVoided, CurrencyCode: "CNY", TotalCents: 100, IssuedAt: 105},
+					{UserID: owner.Id, ApplicationNo: "outside-invoice", Status: model.InvoiceStatusIssued, IssuedAt: 131},
+					{UserID: owner.Id, ApplicationNo: "not-issued-invoice", Status: model.InvoiceStatusApproved, CreatedAt: 120},
+					{UserID: other.Id, ApplicationNo: "another-users-invoice", Status: model.InvoiceStatusIssued, IssuedAt: 120},
+					{UserID: owner.Id, ApplicationNo: "missing-source-invoice", Status: model.InvoiceStatusIssued, CurrencyCode: "CNY", TotalCents: 300, IssuedAt: 120},
+				}
+				require.NoError(t, db.Create(&applications).Error)
+				ids := []int{invoice.ID}
+				for _, application := range applications {
+					ids = append(ids, application.ID)
+				}
+				t.Cleanup(func() {
+					require.NoError(t, db.Where("application_id IN ?", ids).Delete(&model.InvoiceApplicationLine{}).Error)
+					require.NoError(t, db.Where("id IN ?", ids).Delete(&model.InvoiceApplication{}).Error)
+				})
+				lines := []model.InvoiceApplicationLine{
+					{ApplicationID: invoice.ID, TopUpID: topup.Id, SourceTradeNo: topup.TradeNo, CurrencyCode: "CNY", PaidCents: 10000, AllocatedCents: 400, PaymentReference: "202612041234567890123456789"},
+					{ApplicationID: invoice.ID, TopUpID: alipay.Id, SourceTradeNo: alipay.TradeNo, CurrencyCode: "CNY", PaidCents: 10000, AllocatedCents: 600, PaymentReference: "epay-alipay-order"},
+					{ApplicationID: applications[0].ID, TopUpID: topup.Id, SourceTradeNo: topup.TradeNo, CurrencyCode: "CNY", PaidCents: 10000, AllocatedCents: 200, PaymentReference: "202612041234567890123456789"},
+					{ApplicationID: applications[1].ID, TopUpID: topup.Id, SourceTradeNo: topup.TradeNo, CurrencyCode: "CNY", PaidCents: 10000, AllocatedCents: 100, PaymentReference: "202612041234567890123456789"},
+					{ApplicationID: applications[5].ID, TopUpID: alipay.Id, SourceTradeNo: "mismatched-order", CurrencyCode: "CNY", PaidCents: 10000, AllocatedCents: 100, PaymentReference: "epay-alipay-order"},
+					{ApplicationID: applications[5].ID, TopUpID: alipay.Id + 10000, SourceTradeNo: "missing-topup", CurrencyCode: "CNY", PaidCents: 10000, AllocatedCents: 100, PaymentReference: "missing-reference"},
+					{ApplicationID: applications[5].ID, TopUpID: topup.Id + 1, SourceTradeNo: "other-order", CurrencyCode: "CNY", PaidCents: 10000, AllocatedCents: 50, PaymentReference: "another-users-reference"},
+				}
+				require.NoError(t, db.Create(&lines).Error)
+				exportParams := model.LogExportParams{IsAdmin: true, Username: owner.Username, StartTimestamp: 105, EndTimestamp: 130}
+				var output bytes.Buffer
+				require.NoError(t, streamComprehensiveXLSX(context.Background(), exportParams, &output, t.TempDir()))
+				book, err := excelize.OpenReader(bytes.NewReader(output.Bytes()))
+				require.NoError(t, err)
+				defer book.Close()
+				rows, err := book.GetRows("开票记录")
+				require.NoError(t, err)
+				assert.Contains(t, rows[2][0], "1970-01-01 08:01:45 至 1970-01-01 08:02:10")
+				assert.Equal(t, "25.00", mustCellValue(t, book, "用户汇总", "E5"), "voided invoices are excluded; pending voids still count")
+				var sourceRows [][]string
+				for _, row := range rows[4:] {
+					assert.Equal(t, owner.Username, row[3])
+					if row[5] == invoice.ApplicationNo {
+						sourceRows = append(sourceRows, row)
+					}
+					if row[5] == "missing-source-invoice" {
+						assert.Contains(t, row[23], "合计与发票金额不一致")
+						if row[0] == "充值分摊" {
+							assert.Equal(t, "未记录", row[18])
+							assert.Contains(t, row[23], "充值")
+						}
+					}
+				}
+				require.Len(t, sourceRows, 3)
+				assert.Equal(t, "10.00", sourceRows[0][11])
+				assert.Empty(t, sourceRows[1][11])
+				assert.Empty(t, sourceRows[2][11])
+				assert.Equal(t, "001234567890123456789012", sourceRows[0][6])
+				assert.Equal(t, "'=unsafe-title", sourceRows[0][8])
+				assert.Equal(t, []string{"1970-01-01 08:01:40", "100.00", "business-order", "微信支付"}, sourceRows[1][12:16])
+				assert.Equal(t, "450000012345678901234567890", sourceRows[1][18])
+				assert.Equal(t, "202612041234567890123456789", sourceRows[1][19])
+				assert.Equal(t, "4.00", sourceRows[1][21])
+				assert.Equal(t, "支付宝", sourceRows[2][15])
+				assert.Equal(t, "2026091822001432851428272396", sourceRows[2][18])
+				assert.Equal(t, "6.00", sourceRows[2][21])
+				assert.NotContains(t, fmt.Sprint(rows), "outside-invoice")
+				assert.NotContains(t, fmt.Sprint(rows), "not-issued-invoice")
+				assert.NotContains(t, fmt.Sprint(rows), "another-users-invoice")
+				assert.NotContains(t, fmt.Sprint(rows), "private-tax-number")
+				assert.NotContains(t, fmt.Sprint(rows), "private@example.invalid")
+				output.Reset()
+				require.NoError(t, streamComprehensiveCSV(context.Background(), exportParams, &output))
+				reader := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(output.Bytes(), []byte{0xef, 0xbb, 0xbf})))
+				csvRows, err := reader.ReadAll()
+				require.NoError(t, err)
+				var invoiceRows [][]string
+				for _, row := range csvRows {
+					if row[0] == "开票记录" {
+						invoiceRows = append(invoiceRows, row[31:])
+					}
+				}
+				require.Len(t, invoiceRows, len(rows)-4)
+				assert.Equal(t, sourceRows[1][18], invoiceRows[2][18])
+				var unchanged model.TopUp
+				require.NoError(t, db.First(&unchanged, topup.Id).Error)
+				assert.Equal(t, topup, unchanged, "export must not alter balances or invoice counters")
+				exportParams.Username = other.Username
+				output.Reset()
+				require.NoError(t, streamComprehensiveCSV(context.Background(), exportParams, &output))
+				assert.NotContains(t, output.String(), invoice.InvoiceNumber)
+				// Cross a keyset batch boundary without loading the entire history.
+				more := make([]model.InvoiceApplication, 51)
+				for i := range more {
+					more[i] = model.InvoiceApplication{UserID: other.Id, ApplicationNo: fmt.Sprintf("invoice-page-%02d", i), Status: model.InvoiceStatusIssued, CurrencyCode: "CNY", TotalCents: 1, IssuedAt: 120}
+				}
+				require.NoError(t, db.Create(&more).Error)
+				t.Cleanup(func() {
+					for _, application := range more {
+						require.NoError(t, db.Delete(&application).Error)
+					}
+				})
+				var paged []string
+				require.NoError(t, walkComprehensiveBill(context.Background(), exportParams, func([]string) error { return nil }, func([]string) error { return nil }, func(v []string) error { paged = append(paged, v[5]); return nil }))
+				require.Len(t, paged, 52)
+				assert.Equal(t, "invoice-page-50", paged[51])
+				exportParams.EndTimestamp = 104
+				exportParams.StartTimestamp = 0
+				paged = nil
+				require.NoError(t, walkComprehensiveBill(context.Background(), exportParams, func([]string) error { return nil }, func([]string) error { return nil }, func(v []string) error { paged = append(paged, v[5]); return nil }))
+				assert.Empty(t, paged)
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				assert.ErrorIs(t, streamComprehensiveCSV(ctx, exportParams, io.Discard), context.Canceled)
+			})
 			// Missing receipts must never turn a partial subtotal into a full total.
 			require.NoError(t, db.Create(&model.TopUp{UserId: owner.Id, TradeNo: "missing-receipt", Status: common.TopUpStatusSuccess, CompleteTime: 101}).Error)
 			summaries = nil
-			require.NoError(t, walkComprehensiveBill(context.Background(), params, func(v []string) error { summaries = append(summaries, v); return nil }, func([]string) error { return nil }))
+			require.NoError(t, walkComprehensiveBill(context.Background(), params, func(v []string) error { summaries = append(summaries, v); return nil }, func([]string) error { return nil }, func([]string) error { return nil }))
 			require.Len(t, summaries, 1)
 			assert.Equal(t, "待核对（见原因列）", summaries[0][2])
 			assert.Equal(t, "1", summaries[0][8])

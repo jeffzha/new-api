@@ -249,5 +249,17 @@ class ReleaseGateTests(unittest.TestCase):
                                           (capture.NEW[0], 3), (capture.NEW[1], 2)])
         self.assertEqual(capture.pool(100), [(ip, 50) for ip in capture.NEW])
 
+    def test_rollout_does_not_progress_after_resource_or_public_probe_failure(self):
+        import gateway_capture_rollout as rollout
+
+        with patch.object(rollout, 'disk_live'), patch.object(rollout.time, 'sleep'), \
+                patch.object(rollout, 'cpu_counter', side_effect=[(100, 30), (200, 40)]):
+            evidence = {'stages': []}
+            with self.assertRaisesRegex(ValueError, '85% host CPU'):
+                rollout.wait_stage(5, 30, (), evidence, None, lambda: None)
+            self.assertEqual(evidence['stages'][0]['cpuSamples'], [90.0])
+        with self.assertRaisesRegex(ValueError, 'health or latency regressed'):
+            rollout.validate_probes([(200, 50, rollout.NEW_VERSION), (503, 40, None)])
+
 
 if __name__=='__main__':unittest.main()

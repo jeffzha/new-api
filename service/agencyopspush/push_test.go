@@ -879,6 +879,26 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			assert.EqualValues(t, 700, wallet.PaidAvailable)
 			assert.EqualValues(t, 700, lot.PaidAvailable)
 			assert.EqualValues(t, 300, lot.PaidConsumed)
+			// An earlier deferred update cannot overwrite an immediate snapshot
+			// emitted by an old writer while a mixed-version release drains.
+			t.Setenv("OPS_DISTRIBUTOR_STATE_COALESCE", "true")
+			require.NoError(t, db.Model(&wallet).Update("paid_available", 650).Error)
+			t.Setenv("OPS_DISTRIBUTOR_STATE_COALESCE", "false")
+			require.NoError(t, db.Model(&wallet).Update("paid_available", 600).Error)
+			var immediateSnapshot model.AgencyOpsEvent
+			require.NoError(t, db.Where("payload LIKE ?", `%"kind":"wallets"%`).Order("id DESC").Take(&immediateSnapshot).Error)
+			var immediate map[string]any
+			require.NoError(t, common.Unmarshal([]byte(immediateSnapshot.Payload), &immediate))
+			emitted, err = model.FlushAgencyOpsStates(db, now.UnixMilli(), true)
+			require.NoError(t, err)
+			assert.Equal(t, 1, emitted)
+			var drainedSnapshot model.AgencyOpsEvent
+			require.NoError(t, db.Where("payload LIKE ?", `%"kind":"wallets"%`).Order("id DESC").Take(&drainedSnapshot).Error)
+			var drained map[string]any
+			require.NoError(t, common.Unmarshal([]byte(drainedSnapshot.Payload), &drained))
+			assert.Greater(t, drained["revision"], immediate["revision"])
+			assert.Equal(t, immediate["record"], drained["record"])
+			assert.EqualValues(t, 600, drained["record"].(map[string]any)["paid_available"])
 			// A failed report marker is retained, but never blocks a new refund fact.
 			require.NoError(t, db.Create(&model.AgencyOpsStateCheckpoint{Kind: "wallets", ObjectID: 999999, DueAtMS: 1}).Error)
 			t.Setenv("OPS_DISTRIBUTOR_STATE_COALESCE", "true")

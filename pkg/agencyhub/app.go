@@ -326,13 +326,23 @@ func (a *App) agencySchemaStatus() (gin.H, error) {
 		if !a.db.Migrator().HasTable(table) {
 			continue
 		}
-		types, err := a.db.Migrator().ColumnTypes(table)
+		// Readiness needs column names only. ColumnTypes also inspects every
+		// PostgreSQL type and constraint, multiplying catalog work on each probe.
+		rows, err := a.db.Table(table).Limit(0).Rows()
 		if err != nil {
 			return nil, err
 		}
-		seen := make(map[string]struct{}, len(types))
-		for _, column := range types {
-			seen[strings.ToLower(column.Name())] = struct{}{}
+		names, columnErr := rows.Columns()
+		closeErr := rows.Close()
+		if columnErr != nil {
+			return nil, columnErr
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		seen := make(map[string]struct{}, len(names))
+		for _, column := range names {
+			seen[strings.ToLower(column)] = struct{}{}
 		}
 		for _, column := range columns {
 			if _, ok := seen[strings.ToLower(column)]; !ok {

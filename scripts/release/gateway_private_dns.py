@@ -74,7 +74,7 @@ def replace_gateway_hosts(current, addresses, alternate):
     return ''.join(ip + ' new-api\n' for ip in addresses) + alternate + ' new-api-green\n' + ''.join(line + '\n' for line in preserved)
 
 
-def internal_listener(config, addresses):
+def internal_listener(config, addresses, resolver=None):
     """Add a container-network-only listener without changing existing routes."""
     wanted = copy.deepcopy(config)
     proxies = []
@@ -99,6 +99,12 @@ def internal_listener(config, addresses):
     if not listeners:
         raise ValueError('An internal listener address is required')
     proxy = copy.deepcopy(proxies[0])
+    if resolver is not None:
+        address = ipaddress.ip_address(resolver)
+        if not address.is_private or address.is_loopback or address.is_unspecified:
+            raise ValueError('Internal resolver must use an explicit private container address')
+        endpoint = ('[' + str(address) + ']' if address.version == 6 else str(address)) + ':53'
+        proxy.setdefault('transport', {'protocol': 'http'})['resolver'] = {'addresses': [endpoint]}
     # A paid POST that has reached upstream must never be replayed on failover.
     proxy['load_balancing'].pop('try_duration', None)
     proxy['load_balancing'].pop('try_interval', None)

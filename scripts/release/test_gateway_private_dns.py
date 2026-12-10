@@ -134,14 +134,17 @@ class ReleaseGateTests(unittest.TestCase):
                  'stream_close_delay':300000000000, 'transport':{'protocol':'http'},
                  'load_balancing':{'selection_policy':{'policy':'weighted_round_robin','weights':[100,0]},'try_duration':5000000000}}
         config = {'apps':{'http':{'servers':{'public':{'listen':[':443'],'routes':[{'handle':[proxy]}]}}}}}
-        wanted = cli.internal_listener(config, ['172.19.0.9','172.26.0.2'])
+        wanted = cli.internal_listener(config, ['172.19.0.9','172.26.0.2'], resolver='172.19.0.45')
         self.assertEqual(wanted['apps']['http']['servers']['public'],config['apps']['http']['servers']['public'])
         internal = wanted['apps']['http']['servers']['gateway_internal']
         self.assertEqual(internal['listen'], ['172.19.0.9:3000','172.26.0.2:3000'])
         self.assertEqual(internal['routes'][0]['handle'][0]['stream_close_delay'],300000000000)
         self.assertNotIn('try_duration',internal['routes'][0]['handle'][0]['load_balancing'])
+        self.assertEqual(internal['routes'][0]['handle'][0]['transport']['resolver'],
+                         {'addresses':['172.19.0.45:53']})
         for address in ['0.0.0.0','47.97.97.89','127.0.0.1']:
             with self.assertRaises(ValueError):cli.internal_listener(config,[address])
+            with self.assertRaises(ValueError):cli.internal_listener(config,['172.19.0.9'],resolver=address)
 
 
 if __name__=='__main__':unittest.main()

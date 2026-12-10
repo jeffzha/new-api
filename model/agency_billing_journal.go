@@ -57,7 +57,13 @@ func acceptAgencyJournalTx(tx *gorm.DB, userID, tokenID int, chargeID string, sn
 	journal = AgencyBillingJournal{ChargeID: chargeID, UserID: int64(userID), TokenID: &token,
 		Status: "reserved", BusinessStatus: "pending", DeliveryStatus: "pending", PricingSnapshot: string(encoded),
 		BillingBasis: "{}", CurrencyCode: snapshot.CurrencyCode, Version: 1, CreatedAtMS: now, UpdatedAtMS: now}
-	if err := tx.Create(&journal).Error; err != nil {
+	create := tx
+	if agencyOpsCoalesceReservationOpen() {
+		// The sole caller writes the first reservation in this transaction or
+		// rolls back the insert. No committed reader can see this empty journal.
+		create = tx.Session(&gorm.Session{}).Set(agencyOpsReservationOpen, true)
+	}
+	if err := create.Create(&journal).Error; err != nil {
 		return nil, err
 	}
 	return &journal, nil

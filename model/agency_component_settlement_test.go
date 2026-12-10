@@ -1,6 +1,7 @@
 package model
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -9,6 +10,70 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestAgencyOpsReservationCoalescesOnlyUncommittedOpening(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			for _, compact := range []bool{false, true} {
+				t.Run(fmt.Sprint(compact), func(t *testing.T) {
+					t.Setenv("OPS_DISTRIBUTOR_EVENTS_ENABLED", "true")
+					t.Setenv("OPS_DISTRIBUTOR_COALESCE_RESERVATION_OPEN", fmt.Sprint(compact))
+					db, user, input := agencyComponentSettlementFixture(t, dialect)
+					failedCharge := input.FinancialChargeID + "-unauthorized"
+					snapshot := &agencycontract.PricingSnapshot{OriginModelName: input.OriginModelName, CurrencyCode: "TOKENS"}
+					_, _, err := TryReserveAgencyWalletAndTokenWithSequence(user.Id, 0, 51, "", failedCharge, 51, true, snapshot)
+					require.ErrorIs(t, err, ErrInsufficientAgencyWalletQuota)
+					var uncommitted int64
+					require.NoError(t, db.Model(&AgencyBillingJournal{}).Where("charge_id = ?", failedCharge).Count(&uncommitted).Error)
+					assert.Zero(t, uncommitted)
+					var rows []AgencyOpsEvent
+					require.NoError(t, db.Order("id").Find(&rows).Error)
+					type journalEvent struct {
+						Kind   string
+						Record struct {
+							ChargeID     string `json:"charge_id"`
+							Status       string
+							Revision     int64
+							ReserveQuota int64 `json:"reserve_quota"`
+						}
+					}
+					var journals []journalEvent
+					for _, row := range rows {
+						assert.NotContains(t, string(row.Payload), failedCharge)
+						var event journalEvent
+						require.NoError(t, common.UnmarshalJsonStr(string(row.Payload), &event))
+						if event.Kind == "journals" && event.Record.ChargeID == input.FinancialChargeID {
+							journals = append(journals, event)
+						}
+					}
+					if compact {
+						require.Len(t, journals, 1)
+					} else {
+						require.Len(t, journals, 2)
+						assert.Zero(t, journals[0].Record.Revision)
+					}
+					reserved := journals[len(journals)-1].Record
+					assert.Equal(t, "reserved", reserved.Status)
+					assert.Equal(t, int64(1), reserved.Revision)
+					assert.Equal(t, int64(100), reserved.ReserveQuota)
+					var committed AgencyBillingOperation
+					require.NoError(t, db.Where("charge_id = ? AND operation = ?", input.FinancialChargeID, "reserve").First(&committed).Error)
+					assert.Equal(t, reserved.Revision, committed.Revision)
+					require.NoError(t, db.First(&user, user.Id).Error)
+					assert.Equal(t, 50, user.Quota)
+					result, err := AgencyCommitWalletCharge(input, "")
+					require.NoError(t, err)
+					assert.Equal(t, int64(180), result.ChargedTotalQuota)
+					assert.Equal(t, int64(100), result.PaidAllocatedQuota)
+					require.Len(t, result.Components, 2)
+					assert.Equal(t, int64(50), result.Components[0].NonpaidAllocatedQuota+result.Components[1].NonpaidAllocatedQuota)
+					assert.Equal(t, int64(30), result.Components[0].DebtAllocatedQuota+result.Components[1].DebtAllocatedQuota)
+					assert.Equal(t, int64(17), result.CommissionAmountMicros)
+				})
+			}
+		})
+	}
+}
 
 func agencyComponentSettlementFixture(t *testing.T, dialect string) (*gorm.DB, User, agencycontract.BillingEvent) {
 	t.Helper()

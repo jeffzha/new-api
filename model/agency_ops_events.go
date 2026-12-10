@@ -678,7 +678,19 @@ func (r *AgencyFundingAccount) AfterCreate(tx *gorm.DB) error  { return CaptureA
 func (r *AgencyFundingAccount) BeforeUpdate(tx *gorm.DB) error { return agencyOpsBeforeUpdate(tx, r) }
 func (r *AgencyFundingAccount) AfterUpdate(tx *gorm.DB) error  { return agencyOpsAfterUpdate(tx, r) }
 func (r *AgencyFundingLedger) AfterCreate(tx *gorm.DB) error   { return CaptureAgencyOpsRecordTx(tx, r) }
-func (r *AgencyBillingJournal) AfterCreate(tx *gorm.DB) error  { return CaptureAgencyOpsRecordTx(tx, r) }
+
+const agencyOpsReservationOpen = "agency_ops_reservation_open"
+
+func agencyOpsCoalesceReservationOpen() bool {
+	return os.Getenv("OPS_DISTRIBUTOR_COALESCE_RESERVATION_OPEN") == "true"
+}
+
+func (r *AgencyBillingJournal) AfterCreate(tx *gorm.DB) error {
+	if marked, _ := tx.Get(agencyOpsReservationOpen); marked == true && r.Revision == 0 && r.Version == 1 && r.Status == "reserved" {
+		return nil
+	}
+	return CaptureAgencyOpsRecordTx(tx, r)
+}
 func (r *AgencyBillingJournal) BeforeUpdate(tx *gorm.DB) error { return agencyOpsBeforeUpdate(tx, r) }
 func (r *AgencyBillingJournal) AfterUpdate(tx *gorm.DB) error  { return agencyOpsAfterUpdate(tx, r) }
 func (r *AgencyFundingLot) AfterCreate(tx *gorm.DB) error      { return CaptureAgencyOpsRecordTx(tx, r) }

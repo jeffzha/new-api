@@ -2,15 +2,104 @@ package service
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/glebarez/sqlite"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
+
+func TestBackgroundHandoffPreservesClaimedTaskAcrossDatabases(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("shared runtime ownership requires Linux")
+	}
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				driver = sqlite.Open(":memory:")
+			case "mysql":
+				dsn := os.Getenv("BACKGROUND_TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("isolated MySQL DSN not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("BACKGROUND_TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("isolated PostgreSQL DSN not configured")
+				}
+				driver = postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true})
+			}
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+			oldDB, oldMaster, oldNode := model.DB, common.IsMasterNode, common.NodeName
+			oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+			model.DB, common.IsMasterNode, common.NodeName = db, false, "blue"
+			common.SetDatabaseTypes(common.DatabaseType(dialect), oldLog)
+			t.Cleanup(func() {
+				model.DB, common.IsMasterNode, common.NodeName = oldDB, oldMaster, oldNode
+				common.SetDatabaseTypes(oldMain, oldLog)
+			})
+			var version string
+			query := "SELECT version()"
+			if dialect == "sqlite" {
+				query = "SELECT sqlite_version()"
+			}
+			require.NoError(t, db.Raw(query).Scan(&version).Error)
+			t.Logf("database version: %s", version)
+			require.NoError(t, db.Migrator().DropTable(&model.SystemTaskLock{}, &model.SystemTask{}))
+			require.NoError(t, db.AutoMigrate(&model.SystemTask{}, &model.SystemTaskLock{}))
+			path := filepath.Join(t.TempDir(), "owner")
+			t.Setenv("GATEWAY_BACKGROUND_OWNER_FILE", path)
+			require.NoError(t, os.WriteFile(path, []byte("blue"), 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(path), "system-scheduler.lock"), nil, 0600))
+			task, err := model.CreateSystemTask("release_handoff", nil, nil)
+			require.NoError(t, err)
+			release, acquired := common.AcquireBackgroundTask("system-scheduler")
+			require.True(t, acquired)
+			t.Cleanup(release)
+			_, claimed, err := model.ClaimSystemTask(task.ID, task.Type, "blue", common.GetTimestamp()+60)
+			require.NoError(t, err)
+			require.True(t, claimed)
+			require.NoError(t, os.WriteFile(path, []byte("green"), 0600))
+			common.NodeName = "green"
+			_, acquired = common.AcquireBackgroundTask("system-scheduler")
+			assert.False(t, acquired, "successor must wait for the old scheduling pass")
+			release()
+			releaseGreen, acquired := common.AcquireBackgroundTask("system-scheduler")
+			require.True(t, acquired)
+			defer releaseGreen()
+			_, claimed, err = model.ClaimSystemTask(task.ID, task.Type, "green", common.GetTimestamp()+60)
+			require.NoError(t, err)
+			assert.False(t, claimed, "handoff must not execute an already claimed task twice")
+			require.NoError(t, model.RenewSystemTaskLock(task.TaskID, "blue", common.GetTimestamp()+60))
+			require.NoError(t, model.FinishSystemTask(task.TaskID, "blue", model.SystemTaskStatusSucceeded, nil, ""))
+			next, err := model.CreateSystemTask(task.Type, nil, nil)
+			require.NoError(t, err)
+			_, claimed, err = model.ClaimSystemTask(next.ID, task.Type, "green", common.GetTimestamp()+60)
+			require.NoError(t, err)
+			require.True(t, claimed)
+			require.NoError(t, model.FinishSystemTask(next.TaskID, "green", model.SystemTaskStatusSucceeded, nil, ""))
+			assert.False(t, common.IsMasterNode, "runtime owner must not enable startup migrations")
+		})
+	}
+}
 
 // withSystemTaskRegistry swaps the package registry for the given handlers for
 // the duration of a test and restores the original registry afterward.

@@ -70,7 +70,7 @@ func registeredSystemTaskHandlers() []SystemTaskHandler {
 	defer systemTaskHandlersMu.RUnlock()
 	handlers := make([]SystemTaskHandler, 0, len(systemTaskHandlers))
 	for _, h := range systemTaskHandlers {
-		if !common.IsMasterNode && os.Getenv("SYSTEM_TASK_RELEASE_OWNER") != "" && h.Type() != model.SystemTaskTypeAsyncTaskPoll && h.Type() != model.SystemTaskTypeMidjourneyPoll {
+		if !common.BackgroundTasksConfigured() && os.Getenv("SYSTEM_TASK_RELEASE_OWNER") != "" && h.Type() != model.SystemTaskTypeAsyncTaskPoll && h.Type() != model.SystemTaskTypeMidjourneyPoll {
 			continue
 		}
 		handlers = append(handlers, h)
@@ -127,7 +127,7 @@ func notifySystemTaskRunner() {
 
 func StartSystemTaskRunner() {
 	systemTaskRunnerOnce.Do(func() {
-		if !common.IsMasterNode && os.Getenv("SYSTEM_TASK_RELEASE_OWNER") == "" {
+		if !common.BackgroundTasksConfigured() && os.Getenv("SYSTEM_TASK_RELEASE_OWNER") == "" {
 			return
 		}
 
@@ -148,6 +148,13 @@ func StartSystemTaskRunner() {
 			var lastScheduler time.Time
 			var lastStaleLockCleanup time.Time
 			runPass := func() {
+				if common.BackgroundTasksConfigured() {
+					release, acquired := common.AcquireBackgroundTask("system-scheduler")
+					if !acquired {
+						return
+					}
+					defer release()
+				}
 				// The scheduler/stale-lock pass is throttled independently of the
 				// claim pass: wakeups (e.g. a manual log cleanup) should claim
 				// immediately without re-running the scheduler every time.

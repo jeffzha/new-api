@@ -16,7 +16,7 @@ const (
 // StartAgencyRedemptionExpiry keeps idle durable wallets aligned with frozen
 // redemption-code deadlines. Spend-boundary expiry remains authoritative.
 func StartAgencyRedemptionExpiry() {
-	if !common.IsMasterNode {
+	if !common.BackgroundTasksConfigured() {
 		return
 	}
 	go func() {
@@ -30,6 +30,11 @@ func StartAgencyRedemptionExpiry() {
 }
 
 func expireAgencyRedemptionBatches(now int64) {
+	release, acquired := common.AcquireBackgroundTask("redemption-expiry")
+	if !acquired {
+		return
+	}
+	defer release()
 	for {
 		users, quota, err := model.ExpireAgencyRedemptionLots(now, agencyRedemptionExpiryBatch)
 		if err != nil {

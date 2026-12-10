@@ -11,9 +11,9 @@ import (
 const authArtifactCleanupInterval = time.Hour
 
 // StartAuthArtifactCleanup removes expired dashboard Sessions and old
-// one-time authentication flows. Only the master instance performs cleanup.
+// one-time authentication flows on the designated background owner.
 func StartAuthArtifactCleanup() {
-	if !common.IsMasterNode {
+	if !common.BackgroundTasksConfigured() {
 		return
 	}
 	go func() {
@@ -27,6 +27,11 @@ func StartAuthArtifactCleanup() {
 }
 
 func cleanupAuthArtifacts() {
+	release, acquired := common.AcquireBackgroundTask("auth-cleanup")
+	if !acquired {
+		return
+	}
+	defer release()
 	now := time.Now()
 	count, err := model.CountUserSessionsCreatedSince(0, now.Add(-time.Hour).Unix())
 	if err != nil {

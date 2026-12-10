@@ -34,7 +34,7 @@ func Start() {
 		startConcurrency()
 		go writerLoop()
 		go systemCollectorLoop()
-		if common.IsMasterNode {
+		if common.BackgroundTasksConfigured() {
 			go retentionLoop()
 		}
 	})
@@ -220,6 +220,11 @@ func addDurationBucket(value int64, lt100, lt200, lt500, lt1000, lt2000, gte2000
 
 func retentionLoop() {
 	for {
+		release, acquired := common.AcquireBackgroundTask("ops-retention")
+		if !acquired {
+			time.Sleep(time.Minute)
+			continue
+		}
 		setting := ops_monitor_setting.Get()
 		now := time.Now()
 		err := model.DeleteOpsDataBefore(
@@ -227,6 +232,7 @@ func retentionLoop() {
 			now.Add(-time.Duration(setting.AggregateRetentionDays)*24*time.Hour).Unix(),
 			now.Add(-time.Duration(setting.SystemRetentionDays)*24*time.Hour).Unix(),
 		)
+		release()
 		if err != nil {
 			common.SysError(fmt.Sprintf("ops retention cleanup failed: %v", err))
 		}

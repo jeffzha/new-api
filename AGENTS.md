@@ -1,5 +1,12 @@
 # AGENTS.md — Project Conventions for new-api
 
+## 国内网关蓝绿与备用收尾（用户强制要求，2026-12-10）
+
+- 每次国内产品 Gateway 发布必须先读 [蓝绿与备用生命周期](docs/operations/GATEWAY_BLUE_GREEN_LIFECYCLE.md)。常态网关入口仅保留当前蓝、绿、一台已验收备用；发布期间额外候选/排空实例必须验收收尾，不得把每次旧蓝绿作为长期运行备份。
+- 内部消费者使用随已验收蓝绿切换的固定同区域入口；同步定时器按当前发布记录核验完整容器 ID/镜像/回执，不得固定依赖旧 master/canary。先迁移消费者和后台职责、排空请求/任务/租约，再停止旧实例，保留冷备与静态资源。
+- 后台职责按指定 owner 和共享任务锁在蓝绿交接，数据库迁移与 runtime owner 分离；不得把两槽都切成 master，亦不能只改名称/隐藏实例来冒充迁移完成。首次旧 master 交接须证明其活动任务已排空。
+- 三台限制针对网关入口，不授权停止数据库、Redis、Caddy/DNS、独立代理商或模型健康 worker。CPU 75%/85%、磁盘 90% 及客户调用持续可用要求始终优先；不满足安全门禁则保留健康服务并报告。
+
 ## Production CPU headroom — explicit user requirement, 2026-12-09
 
 - This applies to Gateway product/project and OPS product/new-project deployments and maintenance. Keep total host CPU below 85%; the Gateway's enabled 90% overload protection can reject new API requests. A per-container CPU quota does not guarantee the whole-host ceiling, and Docker CPU percentages are not directly comparable with host percentages. Never promise such a guarantee from a single container setting.

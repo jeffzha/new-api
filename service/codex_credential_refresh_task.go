@@ -34,7 +34,7 @@ func shouldAutoRefreshCodexChannelStatus(status int) bool {
 
 func StartCodexCredentialAutoRefreshTask() {
 	codexCredentialRefreshOnce.Do(func() {
-		if !common.IsMasterNode {
+		if !common.BackgroundTasksConfigured() {
 			return
 		}
 
@@ -53,6 +53,11 @@ func StartCodexCredentialAutoRefreshTask() {
 }
 
 func runCodexCredentialAutoRefreshOnce() {
+	release, acquired := common.AcquireBackgroundTask("credential-refresh")
+	if !acquired {
+		return
+	}
+	defer release()
 	if !codexCredentialRefreshRunning.CompareAndSwap(false, true) {
 		return
 	}

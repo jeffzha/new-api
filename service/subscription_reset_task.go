@@ -28,7 +28,7 @@ var (
 
 func StartSubscriptionQuotaResetTask() {
 	subscriptionResetOnce.Do(func() {
-		if !common.IsMasterNode {
+		if !common.BackgroundTasksConfigured() {
 			return
 		}
 		gopool.Go(func() {
@@ -45,6 +45,11 @@ func StartSubscriptionQuotaResetTask() {
 }
 
 func runSubscriptionQuotaResetOnce() {
+	release, acquired := common.AcquireBackgroundTask("subscription-reset")
+	if !acquired {
+		return
+	}
+	defer release()
 	if !subscriptionResetRunning.CompareAndSwap(false, true) {
 		return
 	}

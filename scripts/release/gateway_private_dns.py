@@ -5,6 +5,7 @@ Caddy. The release marker binds container identities, the unchanged ingress
 configuration, and candidate preparation receipts to the selected environment.
 """
 import argparse
+import copy
 import fcntl
 import hashlib
 import ipaddress
@@ -49,6 +50,64 @@ def prepared(marker, node, candidate):
     return str(ipaddress.ip_address(address))
 
 
+def preparation(marker, color):
+    # Some earlier releases wrote the new pool beside the original receipts.
+    # Prefer the current slot record, never silently reuse the old pool.
+    candidate = marker.get('prepared' + color.title())
+    if candidate is None:
+        candidate = marker['prepared'][color]
+    if candidate.get('container', marker[color]) != marker[color]:
+        raise ValueError('Preparation belongs to another slot')
+    return candidate
+
+
+def replace_gateway_hosts(current, addresses, alternate):
+    preserved = []
+    for line in current.splitlines():
+        fields = line.split('#', 1)[0].split()
+        if len(fields) < 2 or not any(name in ('new-api', 'new-api-green') for name in fields[1:]):
+            preserved.append(line)
+            continue
+        other = [name for name in fields[1:] if name not in ('new-api', 'new-api-green')]
+        if other:
+            preserved.append(fields[0] + ' ' + ' '.join(other))
+    return ''.join(ip + ' new-api\n' for ip in addresses) + alternate + ' new-api-green\n' + ''.join(line + '\n' for line in preserved)
+
+
+def internal_listener(config, addresses):
+    """Add a container-network-only listener without changing existing routes."""
+    wanted = copy.deepcopy(config)
+    proxies = []
+    def visit(value):
+        if isinstance(value, dict):
+            if value.get('handler') == 'reverse_proxy' and [x.get('dial') for x in value.get('upstreams', [])] == ['new-api:3000', 'new-api-green:3000']:
+                proxies.append(value)
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+    visit(config['apps']['http']['servers'])
+    if not proxies or any(proxy != proxies[0] for proxy in proxies):
+        raise ValueError('Ambiguous current Gateway proxy')
+    listeners = []
+    for address in addresses:
+        ip = ipaddress.ip_address(address)
+        if not ip.is_private or ip.is_loopback or ip.is_unspecified:
+            raise ValueError('Internal listener must bind an explicit private container address')
+        listeners.append(('[' + str(ip) + ']' if ip.version == 6 else str(ip)) + ':3000')
+    if not listeners:
+        raise ValueError('An internal listener address is required')
+    proxy = copy.deepcopy(proxies[0])
+    # A paid POST that has reached upstream must never be replayed on failover.
+    proxy['load_balancing'].pop('try_duration', None)
+    proxy['load_balancing'].pop('try_interval', None)
+    wanted['apps']['http']['servers']['gateway_internal'] = {
+        'listen': listeners, 'routes': [{'handle': [proxy]}],
+    }
+    return wanted
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--marker', type=Path, required=True)
@@ -84,16 +143,17 @@ def main():
             if fallback['State'].get('Health', {}).get('Status') != 'healthy':
                 raise ValueError('Recorded fallback is not healthy')
             ip = str(ipaddress.ip_address(fallback['NetworkSettings']['Networks'][marker['network']]['IPAddress']))
-            atomic(root / 'hosts', ip + ' new-api\n' + ip + ' new-api-green\n')
+            atomic(root / 'weights', 'new-api\n' + ip + ' 100\n')
+            atomic(root / 'hosts', replace_gateway_hosts((root / 'hosts').read_text(), [ip], ip))
         else:
             addresses = {}
             for color, share in (('blue', 100 - args.green_percent), ('green', args.green_percent)):
                 if share:
-                    addresses[color] = (prepared(marker, inspect(marker[color]), marker['prepared'][color]), share)
+                    addresses[color] = (prepared(marker, inspect(marker[color]), preparation(marker, color)), share)
             # Update weights first, then atomically expose only prepared positive-weight targets.
             atomic(root / 'weights', 'new-api\n' + ''.join(f'{ip} {share}\n' for ip, share in addresses.values()))
             alternate = addresses.get('green', addresses.get('blue'))[0]
-            atomic(root / 'hosts', ''.join(ip + ' new-api\n' for ip, _ in addresses.values()) + alternate + ' new-api-green\n')
+            atomic(root / 'hosts', replace_gateway_hosts((root / 'hosts').read_text(), [ip for ip, _ in addresses.values()], alternate))
         print('Private DNS updated; public listeners and existing connections unchanged. Observe rollout gates before proceeding.')
 
 

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +25,9 @@ import (
 func setupAuthSessionTestDB(t *testing.T) *model.User {
 	t.Helper()
 	previousDB, previousRedis := model.DB, common.RedisEnabled
+	previousMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Setenv("GATEWAY_BACKGROUND_OWNER_FILE", "")
 	previousActiveLimit := common.UserSessionActiveLimit
 	previousIssuanceLimit := common.UserSessionIssuanceLimit
 	previousIssuanceWindow := common.UserSessionIssuanceWindowSeconds
@@ -41,6 +47,7 @@ func setupAuthSessionTestDB(t *testing.T) *model.User {
 	common.UserSessionRevokedRetentionDays = common.DefaultUserSessionRevokedRetentionDays
 	common.UserSessionHourlyAlertThreshold = common.DefaultUserSessionHourlyAlertThreshold
 	t.Cleanup(func() {
+		common.IsMasterNode = previousMaster
 		model.DB = previousDB
 		common.RedisEnabled = previousRedis
 		common.UserSessionActiveLimit = previousActiveLimit
@@ -276,6 +283,20 @@ func TestCleanupAuthArtifactsRemovesOnlyExpiredRecords(t *testing.T) {
 		ExpiresAt: now.Add(time.Minute),
 	}).Error)
 
+	if runtime.GOOS == "linux" {
+		name := common.NodeName
+		t.Cleanup(func() { common.NodeName = name })
+		common.NodeName = "blue"
+		path := filepath.Join(t.TempDir(), "owner")
+		t.Setenv("GATEWAY_BACKGROUND_OWNER_FILE", path)
+		require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(path), "auth-cleanup.lock"), nil, 0600))
+		require.NoError(t, os.WriteFile(path, []byte("green"), 0600))
+		cleanupAuthArtifacts()
+		var before int64
+		require.NoError(t, model.DB.Model(&model.UserSession{}).Count(&before).Error)
+		assert.EqualValues(t, 1, before, "non-owner must not perform cleanup")
+		require.NoError(t, os.WriteFile(path, []byte("blue"), 0600))
+	}
 	cleanupAuthArtifacts()
 
 	var sessionCount int64

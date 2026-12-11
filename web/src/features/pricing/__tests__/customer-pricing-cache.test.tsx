@@ -57,12 +57,15 @@ function pricingHookWrapper(props: PropsWithChildren) {
 }
 
 describe('viewer-scoped customer price loading', () => {
-  it('shows list prices without applying customer or group discounts when list mode is enabled', async () => {
+  it('keeps authenticated customer prices when OPS list prices are also available', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
     clients.push(client)
     client.setQueryData(['status'], { price: 1, usd_exchange_rate: 7.3 })
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 1, username: 'customer-one', role: 1 })
     const response = pricingResponse(7000)
     response.list_price_data = response.data.map((model) => ({
       ...model,
@@ -80,12 +83,10 @@ describe('viewer-scoped customer price loading', () => {
       wrapper: pricingHookWrapper,
     })
     await waitFor(() => expect(hook.result.current.models).toHaveLength(1))
-    expect(hook.result.current.listPricing).toBe(true)
-    expect(hook.result.current.agencyPricing).toBe(false)
-    expect(hook.result.current.models[0].sales_bps).toBeUndefined()
-    expect(hook.result.current.models[0].model_ratio).toBe(3)
-    expect(hook.result.current.models[0].group_ratio).toEqual({ default: 1 })
-    expect(hook.result.current.listPriceStatus?.version).toBe('v1')
+    expect(hook.result.current.listPricing).toBe(false)
+    expect(hook.result.current.agencyPricing).toBe(true)
+    expect(hook.result.current.models[0].sales_bps).toBe(7000)
+    expect(hook.result.current.models[0].model_ratio).toBe(2)
     const localHook = renderHook(usePricingData, {
       wrapper: pricingHookWrapper,
     })
@@ -119,7 +120,9 @@ describe('viewer-scoped customer price loading', () => {
         pending.set(userID, { config, resolve })
       })
     }
-    const hook = renderHook(usePricingData, { wrapper: pricingHookWrapper })
+    const hook = renderHook(() => usePricingData(true, true), {
+      wrapper: pricingHookWrapper,
+    })
     await waitFor(() => {
       expect(pending.has(1)).toBe(true)
     })
@@ -170,12 +173,17 @@ describe('viewer-scoped customer price loading', () => {
     await act(async () => {
       const request = pending.get(0)
       if (!request) throw new Error('Anonymous pricing request is missing')
+      const response = pricingResponse()
+      response.list_price_data = response.data.map((model) => ({
+        ...model,
+        model_ratio: 3,
+      }))
       request.resolve({
         config: request.config,
         status: 200,
         statusText: 'OK',
         headers: {},
-        data: pricingResponse(),
+        data: response,
       })
     })
     await waitFor(() => {
@@ -183,6 +191,8 @@ describe('viewer-scoped customer price loading', () => {
     })
     expect(hook.result.current.models[0].sales_bps).toBeUndefined()
     expect(hook.result.current.agencyPricing).toBe(false)
+    expect(hook.result.current.listPricing).toBe(true)
+    expect(hook.result.current.models[0].model_ratio).toBe(3)
     hook.unmount()
   })
 

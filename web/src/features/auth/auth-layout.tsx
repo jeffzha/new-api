@@ -17,7 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link } from '@tanstack/react-router'
-import { AudioLines, Code2, Image, Video, Braces, Network } from 'lucide-react'
+import {
+  Activity,
+  BadgePercent,
+  KeyRound,
+  Layers,
+  Users,
+  Wallet,
+} from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { LanguageSwitcher } from '@/components/language-switcher'
@@ -31,13 +38,30 @@ import '@/styles/auth-entry.css'
 type AuthLayoutProps = {
   children: React.ReactNode
   variant?: 'default' | 'sign-in'
+  portal?: 'platform' | 'agency'
 }
 
-export function AuthLayout({ children, variant = 'default' }: AuthLayoutProps) {
+export function AuthLayout({
+  children,
+  variant = 'default',
+  portal = 'platform',
+}: AuthLayoutProps) {
   const { t } = useTranslation()
   const { systemName, logo, loading } = useSystemConfig()
 
   if (variant === 'sign-in') {
+    const agency = portal === 'agency'
+    const topics = agency
+      ? ([
+          [Users, t('Customer accounts')],
+          [BadgePercent, t('Pricing policies')],
+          [Wallet, t('Commission settlement')],
+        ] as const)
+      : ([
+          [Layers, t('Model Square')],
+          [KeyRound, t('API Keys')],
+          [Activity, t('Usage Logs')],
+        ] as const)
     return (
       <div className='auth-entry'>
         <aside className='auth-entry-brand'>
@@ -66,7 +90,9 @@ export function AuthLayout({ children, variant = 'default' }: AuthLayoutProps) {
           </header>
           <div className='auth-entry-brand-body'>
             <div className='auth-entry-wordmark'>
-              <span className='auth-entry-index'>01 / API</span>
+              <span className='auth-entry-index'>
+                {agency ? '02 / AGENCY' : '01 / API'}
+              </span>
               <h2>{systemName}</h2>
             </div>
             <div className='auth-entry-network' aria-hidden='true'>
@@ -89,7 +115,7 @@ export function AuthLayout({ children, variant = 'default' }: AuthLayoutProps) {
               </div>
               <div className='auth-entry-core'>
                 <img src={logo} alt='' width={64} height={64} />
-                <span>API</span>
+                <span>{agency ? 'Hub' : 'API'}</span>
               </div>
               <div className='auth-entry-connections auth-entry-connections-bottom'>
                 <i />
@@ -109,22 +135,14 @@ export function AuthLayout({ children, variant = 'default' }: AuthLayoutProps) {
                 ))}
               </div>
             </div>
-            <div className='auth-entry-capabilities' aria-hidden='true'>
-              {(
-                [
-                  ['code', Code2],
-                  ['image', Image],
-                  ['video', Video],
-                  ['audio', AudioLines],
-                  ['data', Braces],
-                  ['network', Network],
-                ] as const
-              ).map(([key, Icon]) => (
-                <span key={key}>
-                  <Icon size={19} strokeWidth={1.5} />
-                </span>
+            <ul className='auth-entry-capabilities'>
+              {topics.map(([Icon, label]) => (
+                <li key={label}>
+                  <Icon size={18} strokeWidth={1.75} aria-hidden='true' />
+                  <span>{label}</span>
+                </li>
               ))}
-            </div>
+            </ul>
           </div>
           <div className='auth-entry-brand-footer'>
             <span>NEW API</span>

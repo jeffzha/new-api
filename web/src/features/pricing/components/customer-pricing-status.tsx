@@ -2,10 +2,10 @@ import { BadgePercent, ShieldCheck, Sparkles, Tag } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { Dialog } from '@/components/dialog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Dialog } from '@/components/dialog'
 import {
   Table,
   TableBody,
@@ -26,10 +26,10 @@ export function CustomerPricingNotice(props: { models?: PricingModel[] }) {
 
   return (
     <>
-      <Alert className='border-primary/25 bg-gradient-to-r from-primary/[0.08] via-primary/[0.04] to-background shadow-sm'>
+      <Alert className='border-primary/25 from-primary/[0.08] via-primary/[0.04] to-background bg-gradient-to-r shadow-sm'>
         <Tag className='text-primary' aria-hidden='true' />
         <AlertDescription className='flex flex-wrap items-center gap-x-3 gap-y-1.5'>
-          <span className='font-semibold text-foreground'>
+          <span className='text-foreground font-semibold'>
             {t('You are using agency-exclusive pricing.')}
           </span>
           <span className='text-muted-foreground'>
@@ -55,7 +55,7 @@ export function CustomerPricingNotice(props: { models?: PricingModel[] }) {
         onOpenChange={setOpen}
         title={
           <span className='flex items-center gap-2.5 text-lg font-semibold'>
-            <span className='flex size-9 items-center justify-center rounded-xl bg-primary/10 text-primary'>
+            <span className='bg-primary/10 text-primary flex size-9 items-center justify-center rounded-xl'>
               <BadgePercent className='size-5' aria-hidden='true' />
             </span>
             {t('Agency-exclusive pricing details')}
@@ -70,71 +70,93 @@ export function CustomerPricingNotice(props: { models?: PricingModel[] }) {
         descriptionClassName='max-w-2xl leading-6'
         bodyClassName='h-full space-y-4 py-2'
       >
-          <div className='grid gap-3 sm:grid-cols-2'>
-            <div className='flex items-center gap-3 rounded-xl border bg-muted/35 p-3.5'>
-              <span className='flex size-9 items-center justify-center rounded-lg bg-primary/10 text-primary'>
-                <Tag className='size-4' aria-hidden='true' />
-              </span>
-              <div>
-                <p className='text-xs text-muted-foreground'>{t('Exclusive models')}</p>
-                <p className='font-semibold'>{t('{{count}} models', { count: models.length })}</p>
-              </div>
-            </div>
-            <div className='flex items-center gap-3 rounded-xl border bg-muted/35 p-3.5'>
-              <span className='flex size-9 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'>
-                <ShieldCheck className='size-4' aria-hidden='true' />
-              </span>
-              <div>
-                <p className='text-xs text-muted-foreground'>{t('Pricing basis')}</p>
-                <p className='font-semibold'>{t('Platform standard price × agency sales coefficient')}</p>
-              </div>
+        <div className='grid gap-3 sm:grid-cols-2'>
+          <div className='bg-muted/35 flex items-center gap-3 rounded-xl border p-3.5'>
+            <span className='bg-primary/10 text-primary flex size-9 items-center justify-center rounded-lg'>
+              <Tag className='size-4' aria-hidden='true' />
+            </span>
+            <div>
+              <p className='text-muted-foreground text-xs'>
+                {t('Exclusive models')}
+              </p>
+              <p className='font-semibold'>
+                {t('{{count}} models', { count: models.length })}
+              </p>
             </div>
           </div>
-          <div
-            role='region'
-            aria-label={t('Agency pricing model list')}
-            className='min-h-0 overflow-x-auto rounded-xl border bg-background shadow-xs'
-          >
-            <Table>
-              <TableHeader className='sticky top-0 z-10 bg-muted/95 backdrop-blur'>
+          <div className='bg-muted/35 flex items-center gap-3 rounded-xl border p-3.5'>
+            <span className='flex size-9 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'>
+              <ShieldCheck className='size-4' aria-hidden='true' />
+            </span>
+            <div>
+              <p className='text-muted-foreground text-xs'>
+                {t('Pricing basis')}
+              </p>
+              <p className='font-semibold'>
+                {t('Platform standard price × agency sales coefficient')}
+              </p>
+            </div>
+          </div>
+        </div>
+        <div
+          role='region'
+          aria-label={t('Agency pricing model list')}
+          className='bg-background min-h-0 overflow-x-auto rounded-xl border shadow-xs'
+        >
+          <Table withContainer={false} className='table-fixed'>
+            <TableHeader className='bg-muted/95 sticky top-0 z-10 backdrop-blur'>
+              <TableRow>
+                <TableHead className='w-[43%] [overflow-wrap:anywhere] whitespace-normal'>
+                  {t('Model')}
+                </TableHead>
+                <TableHead className='w-[26%] text-right [overflow-wrap:anywhere] whitespace-normal'>
+                  {t('Exclusive price coefficient')}
+                </TableHead>
+                <TableHead className='text-right [overflow-wrap:anywhere] whitespace-normal'>
+                  {t('Compared with standard price')}
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {models.length > 0 ? (
+                models.map((model) => {
+                  const salesBps = model.sales_bps ?? 10000
+                  const coefficient = salesBps / 100
+                  const discount = 100 - coefficient
+                  return (
+                    <TableRow key={model.model_name}>
+                      <TableCell className='py-3 font-medium [overflow-wrap:anywhere] whitespace-normal'>
+                        {model.model_name}
+                      </TableCell>
+                      <TableCell className='text-right'>
+                        <Badge
+                          variant='secondary'
+                          className='text-primary px-1 text-xs! font-semibold sm:px-3'
+                        >
+                          {coefficient.toFixed(2)}%
+                        </Badge>
+                      </TableCell>
+                      <TableCell className='text-right font-medium [overflow-wrap:anywhere] whitespace-normal text-emerald-600 dark:text-emerald-400'>
+                        {discount > 0
+                          ? t('Save {{value}}%', { value: discount.toFixed(2) })
+                          : '\u2014'}
+                      </TableCell>
+                    </TableRow>
+                  )
+                })
+              ) : (
                 <TableRow>
-                  <TableHead className='min-w-64'>{t('Model')}</TableHead>
-                  <TableHead className='min-w-40 text-right'>{t('Exclusive price coefficient')}</TableHead>
-                  <TableHead className='min-w-40 text-right'>{t('Compared with standard price')}</TableHead>
+                  <TableCell
+                    colSpan={3}
+                    className='text-muted-foreground py-8 text-center'
+                  >
+                    {t('No agency model discounts available.')}
+                  </TableCell>
                 </TableRow>
-              </TableHeader>
-              <TableBody>
-                {models.length > 0 ? (
-                  models.map((model) => {
-                    const salesBps = model.sales_bps ?? 10000
-                    const coefficient = salesBps / 100
-                    const discount = Math.max(0, 100 - coefficient)
-                    return (
-                      <TableRow key={model.model_name}>
-                        <TableCell className='max-w-[28rem] truncate py-4 font-medium'>
-                          {model.model_name}
-                        </TableCell>
-                        <TableCell className='text-right'>
-                          <Badge variant='secondary' className='gap-1.5 rounded-full px-3 py-1 font-semibold text-primary'>
-                            <span>{coefficient.toFixed(2)}%</span>
-                          </Badge>
-                        </TableCell>
-                        <TableCell className='text-right font-medium text-emerald-600 dark:text-emerald-400'>
-                          {t('Save {{value}}%', { value: discount.toFixed(2) })}
-                        </TableCell>
-                      </TableRow>
-                    )
-                  })
-                ) : (
-                  <TableRow>
-                    <TableCell colSpan={3} className='text-muted-foreground py-8 text-center'>
-                      {t('No agency model discounts available.')}
-                    </TableCell>
-                  </TableRow>
-                )}
-              </TableBody>
-            </Table>
-          </div>
+              )}
+            </TableBody>
+          </Table>
+        </div>
       </Dialog>
     </>
   )

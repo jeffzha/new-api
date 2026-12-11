@@ -36,7 +36,9 @@ function renderAgencyLogin() {
     getParentRoute: () => auth,
     path: 'sign-in',
     component: SignIn,
-    validateSearch: () => ({ mode: 'agency' as const }),
+    validateSearch: (search) => ({
+      mode: search.mode === 'agency' ? ('agency' as const) : undefined,
+    }),
   })
   const otp = createRoute({
     getParentRoute: () => root,
@@ -71,6 +73,28 @@ beforeEach(() => {
 afterEach(() => {
   useAuthStore.getState().auth.reset('idle')
   vi.restoreAllMocks()
+})
+
+it('switches between both portals without submitting or carrying credentials', async () => {
+  const post = vi.spyOn(api, 'post')
+  const user = userEvent.setup()
+  const router = renderAgencyLogin()
+  const account = await screen.findByLabelText('Account')
+  await user.type(account, 'isolated-agency')
+  expect(
+    screen.getByRole('heading', { name: 'Agency Center', level: 1 })
+  ).toBeVisible()
+  await user.click(screen.getByRole('link', { name: 'API Platform' }))
+  expect(
+    await screen.findByRole('heading', { name: 'API Platform', level: 1 })
+  ).toBeVisible()
+  expect(screen.getByLabelText('Account')).toHaveValue('')
+  expect(router.state.location.search).not.toHaveProperty('mode', 'agency')
+  await user.click(screen.getByRole('link', { name: 'Agency Center' }))
+  expect(
+    await screen.findByRole('heading', { name: 'Agency Center', level: 1 })
+  ).toBeVisible()
+  expect(post).not.toHaveBeenCalled()
 })
 
 it('uses one server-resolved login form and preserves MFA before root agency entry', async () => {

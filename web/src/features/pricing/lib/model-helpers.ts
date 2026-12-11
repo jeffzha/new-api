@@ -105,13 +105,26 @@ export function getCustomerSalesRatio(model: PricingModel): number | undefined {
   return model.sales_bps / 10000
 }
 
+/** Compare identical billing rules at 100%, without a group multiplier or OPS quote. */
+export function getDiscountBaseline(
+  model: PricingModel
+): PricingModel | undefined {
+  const bps = model.sales_bps
+  if (bps == null || !Number.isInteger(bps) || bps < 0 || bps >= 10000) {
+    return undefined
+  }
+  return { ...model, sales_bps: 10000 }
+}
+
 /** Agency sales replaces the ordinary group multiplier for customer pricing. */
 export function getEffectiveGroupRatio(
   model: PricingModel,
   groupRatio: Record<string, number>,
   group: string
 ): number {
-  return getCustomerSalesRatio(model) ?? getConfiguredGroupRatio(groupRatio, group)
+  return (
+    getCustomerSalesRatio(model) ?? getConfiguredGroupRatio(groupRatio, group)
+  )
 }
 
 /** Replace model placeholder in endpoint path. */

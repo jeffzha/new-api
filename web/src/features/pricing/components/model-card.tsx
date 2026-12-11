@@ -39,7 +39,11 @@ import {
 } from '../lib/dynamic-price'
 import { parseTags } from '../lib/filters'
 import { getModelCatalogMetadata } from '../lib/model-catalog-metadata'
-import { getDisplayGroupRatio, isTokenBasedModel } from '../lib/model-helpers'
+import {
+  getDiscountBaseline,
+  getDisplayGroupRatio,
+  isTokenBasedModel,
+} from '../lib/model-helpers'
 import { formatPrice, formatRequestPrice } from '../lib/price'
 import { getVideoTokenMatrixPricing } from '../lib/provider-pricing'
 import { taskPriceLabel, taskUsageUnitLabel } from '../lib/task-price-display'
@@ -50,6 +54,7 @@ import {
 import { OfficialPrice } from '../ops-list-prices/official-price'
 import { getOfficialRows } from '../ops-list-prices/official-price-data'
 import type { PricingModel, TokenUnit } from '../types'
+import { AgencyDiscountBadge, AgencyPriceAmount } from './agency-price'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
 import { ModelPerfBadge, type ModelPerfBadgeData } from './model-perf-badge'
 import { VideoTokenMatrixPricing } from './video-token-matrix-pricing'
@@ -97,6 +102,12 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
   }
   const dynamicSummary = getDynamicPricingSummary(props.model, priceOptions)
   const examplePrice = getCardExamplePrice(props.model, priceOptions)
+  const baseline = getDiscountBaseline(props.model)
+  const baselineOptions = { ...priceOptions, groupRatioMultiplier: 1 }
+  const baselineSummary =
+    baseline && dynamicSummary?.primaryEntries.length
+      ? getDynamicPricingSummary(baseline, baselineOptions)
+      : null
 
   const primaryGroup =
     props.selectedGroup && groups.includes(props.selectedGroup)
@@ -119,6 +130,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
       <VideoTokenMatrixPricing
         pricing={providerPricing}
         groupRatio={getDisplayGroupRatio(props.model, props.selectedGroup)}
+        compareStandard={Boolean(baseline)}
         maxTiers={1}
       />
     )
@@ -148,9 +160,13 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
                 </span>
               ) : null}
               <span>{row.resolution}</span>{' '}
-              <span className='text-foreground font-mono font-semibold'>
-                {formatTaskUsageUnitPrice(row.amountUSD, priceOptions)}
-              </span>{' '}
+              <AgencyPriceAmount
+                current={formatTaskUsageUnitPrice(row.amountUSD, priceOptions)}
+                standard={
+                  baseline &&
+                  formatTaskUsageUnitPrice(row.amountUSD, baselineOptions)
+                }
+              />{' '}
               <span className='text-xs'>
                 / {row.rule === 'second' ? t('s') : t('request')}
               </span>
@@ -179,6 +195,9 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
       priceSummary = (
         <>
           {dynamicSummary.primaryEntries.map((entry) => {
+            const standard = baselineSummary?.primaryEntries.find(
+              (item) => item.key === entry.key
+            )
             const key = getDynamicPriceUnitLabelKey(entry)
             const unit = taskUsageUnitLabel(
               entry,
@@ -186,10 +205,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
               key ? t(key) : tokenUnitLabel
             )
             return (
-              <span
-                key={entry.key}
-                className='text-muted-foreground whitespace-nowrap'
-              >
+              <span key={entry.key} className='text-muted-foreground min-w-0'>
                 <span>
                   {entry.labelKind === 'schema'
                     ? taskPriceLabel(
@@ -199,9 +215,10 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
                       )
                     : t(entry.shortLabel)}
                 </span>{' '}
-                <span className='text-foreground font-mono font-semibold'>
-                  {entry.formattedRange ?? entry.formatted}
-                </span>{' '}
+                <AgencyPriceAmount
+                  current={entry.formattedRange ?? entry.formatted}
+                  standard={standard?.formattedRange ?? standard?.formatted}
+                />{' '}
                 <span className='text-xs'>/ {unit}</span>
               </span>
             )
@@ -232,68 +249,55 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
       </span>
     )
   } else if (isTokenBased) {
-    priceSummary = (
-      <>
-        <span className='text-muted-foreground whitespace-nowrap'>
-          <span>{t('Input')}</span>{' '}
-          <span className='text-foreground font-mono font-semibold'>
-            {formatPrice(
-              props.model,
-              'input',
-              tokenUnit,
-              showRechargePrice,
-              priceRate,
-              usdExchangeRate,
-              props.selectedGroup
-            )}
-          </span>{' '}
-          <span className='text-xs'>/ {tokenUnitLabel}</span>
-        </span>
-        <span className='text-muted-foreground whitespace-nowrap'>
-          <span>{t('Output')}</span>{' '}
-          <span className='text-foreground font-mono font-semibold'>
-            {formatPrice(
-              props.model,
-              'output',
-              tokenUnit,
-              showRechargePrice,
-              priceRate,
-              usdExchangeRate,
-              props.selectedGroup
-            )}
-          </span>{' '}
-          <span className='text-xs'>/ {tokenUnitLabel}</span>
-        </span>
-        {hasCachedPrice && (
-          <span className='text-muted-foreground whitespace-nowrap'>
-            <span>{t('Cached')}</span>{' '}
-            <span className='text-foreground font-mono font-semibold'>
-              {formatPrice(
-                props.model,
-                'cache',
-                tokenUnit,
-                showRechargePrice,
-                priceRate,
-                usdExchangeRate,
-                props.selectedGroup
-              )}
-            </span>{' '}
+    const metrics = [
+      ['input', t('Input')],
+      ['output', t('Output')],
+      ['cache', t('Cached')],
+    ] as const
+    priceSummary = metrics
+      .slice(0, hasCachedPrice ? 3 : 2)
+      .map(([type, label]) => {
+        const price = (model: PricingModel) =>
+          formatPrice(
+            model,
+            type,
+            tokenUnit,
+            showRechargePrice,
+            priceRate,
+            usdExchangeRate,
+            props.selectedGroup
+          )
+        return (
+          <span key={type} className='text-muted-foreground min-w-0'>
+            <span>{label}</span>{' '}
+            <AgencyPriceAmount
+              current={price(props.model)}
+              standard={baseline && price(baseline)}
+            />{' '}
             <span className='text-xs'>/ {tokenUnitLabel}</span>
           </span>
-        )}
-      </>
-    )
+        )
+      })
   } else {
-    priceSummary = (
+    const price = (model: PricingModel) =>
+      formatRequestPrice(
+        model,
+        showRechargePrice,
+        priceRate,
+        usdExchangeRate,
+        props.selectedGroup
+      )
+    priceSummary = baseline ? (
+      <span className='text-muted-foreground min-w-0'>
+        <AgencyPriceAmount
+          current={price(props.model)}
+          standard={baseline && price(baseline)}
+        />{' '}
+        <span className='text-xs'>/ {t('request')}</span>
+      </span>
+    ) : (
       <span className='text-foreground font-mono font-semibold whitespace-nowrap'>
-        {formatRequestPrice(
-          props.model,
-          showRechargePrice,
-          priceRate,
-          usdExchangeRate,
-          props.selectedGroup
-        )}{' '}
-        / {t('request')}
+        {price(props.model)} / {t('request')}
       </span>
     )
   }
@@ -322,9 +326,6 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
             >
               {props.model.model_name}
             </h3>
-            <div className='mt-0.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm sm:mt-1 sm:gap-x-3'>
-              {priceSummary}
-            </div>
           </div>
         </div>
 
@@ -346,6 +347,11 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
             className='size-8'
           />
         </div>
+      </div>
+
+      <div className='mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm sm:mt-3'>
+        {priceSummary}
+        {baseline && <AgencyDiscountBadge salesBps={props.model.sales_bps} />}
       </div>
 
       {catalogMetadata && (

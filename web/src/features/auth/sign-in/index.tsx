@@ -17,13 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link, useSearch } from '@tanstack/react-router'
-import { Building2, ShieldCheck } from 'lucide-react'
+import { Building2, Layers, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import { useStatus } from '@/hooks/use-status'
 import { getAgencyCenterUrl } from '@/lib/agency-center'
+import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { AuthLayout } from '../auth-layout'
@@ -38,15 +39,83 @@ export function SignIn() {
   const [pending, setPending] = useState(false)
   const agencyEntry = mode === 'agency'
   const loginMode = agencyEntry ? 'agency' : 'platform'
+  const portalName = agencyEntry ? t('Agency Center') : t('API Platform')
   let destination = redirect
   if (agencyEntry) {
     destination = '/agency/?platform_login=1'
   }
 
   return (
-    <AuthLayout variant='sign-in'>
+    <AuthLayout variant='sign-in' portal={loginMode}>
       <div className='w-full space-y-6'>
-        <div className='space-y-5 pb-2'>
+        <nav
+          aria-label={t('Platform navigation')}
+          className='bg-muted/55 grid grid-cols-2 gap-1 rounded-lg border p-1'
+        >
+          {(
+            [
+              { portal: 'platform', label: t('API Platform'), Icon: Layers },
+              { portal: 'agency', label: t('Agency Center'), Icon: Building2 },
+            ] as const
+          ).map(({ portal, label, Icon }) => {
+            const contents = (
+              <>
+                <Icon aria-hidden='true' className='size-4 shrink-0' />
+                <span>{label}</span>
+              </>
+            )
+            const className =
+              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-2 py-1.5 text-center text-sm leading-tight break-words whitespace-normal'
+            if (portal === loginMode) {
+              return (
+                <span
+                  key={portal}
+                  aria-current='page'
+                  className={`${className} bg-background text-foreground border font-semibold shadow-xs`}
+                >
+                  {contents}
+                </span>
+              )
+            }
+            if (pending) {
+              return (
+                <span
+                  key={portal}
+                  aria-disabled='true'
+                  className={`${className} text-muted-foreground opacity-50`}
+                >
+                  {contents}
+                </span>
+              )
+            }
+            return (
+              <Link
+                key={portal}
+                to='/sign-in'
+                search={
+                  portal === 'agency'
+                    ? { mode: 'agency', agency_signed_out: true }
+                    : {}
+                }
+                activeOptions={{
+                  exact: true,
+                  includeSearch: true,
+                  explicitUndefined: true,
+                }}
+                inactiveProps={{ 'aria-current': undefined }}
+                activeProps={{ 'aria-current': undefined }}
+                className={cn(
+                  buttonVariants({ variant: 'ghost' }),
+                  className,
+                  'text-muted-foreground h-auto'
+                )}
+              >
+                {contents}
+              </Link>
+            )
+          })}
+        </nav>
+        <div className='flex min-w-0 items-center gap-3 pb-2'>
           <span className='bg-primary/10 text-primary inline-flex size-12 shrink-0 items-center justify-center rounded-lg'>
             {agencyEntry ? (
               <Building2 aria-hidden='true' className='size-6' />
@@ -56,11 +125,9 @@ export function SignIn() {
           </span>
           <div className='min-w-0 space-y-1.5'>
             <h1 className='text-[28px] font-semibold tracking-normal'>
-              {agencyEntry ? t('Agency Center') : t('Sign in')}
+              {portalName}
             </h1>
-            <p className='text-muted-foreground text-sm'>
-              {t('Welcome back!')}
-            </p>
+            <p className='text-muted-foreground text-sm'>{t('Sign in')}</p>
           </div>
         </div>
 

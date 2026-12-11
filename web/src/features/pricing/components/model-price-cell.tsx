@@ -32,7 +32,7 @@ import {
   getSpecialExpressionPriceNote,
   isUnconfiguredTaskUsageModel,
 } from '../lib/dynamic-price'
-import { isTokenBasedModel } from '../lib/model-helpers'
+import { getDiscountBaseline, isTokenBasedModel } from '../lib/model-helpers'
 import { formatPrice, formatRequestPrice } from '../lib/price'
 import { getVideoTokenMatrixPricing } from '../lib/provider-pricing'
 import { taskUsageUnitLabel } from '../lib/task-price-display'
@@ -43,6 +43,7 @@ import {
 import { OfficialPrice } from '../ops-list-prices/official-price'
 import { getOfficialRows } from '../ops-list-prices/official-price-data'
 import type { PricingModel, TokenUnit } from '../types'
+import { AgencyDiscountBadge, AgencyPriceAmount } from './agency-price'
 import { VideoTokenMatrixPricing } from './video-token-matrix-pricing'
 
 export type ModelPriceCellOptions = {
@@ -67,9 +68,9 @@ export function ModelPriceCell(props: {
   const tokenUnitLabel = tokenUnit === 'K' ? '1K' : '1M'
   const billingTime = useBillingTime(props.model.billing_expr)
   const providerVideoPricing = getVideoTokenMatrixPricing(props.model)
-  const dynamic = useMemo(
-    () =>
-      getDynamicPricingSummary(props.model, {
+  const { dynamic, standardDynamic } = useMemo(
+    () => {
+      const priceOptions = {
         priceRate: options.priceRate,
         usdExchangeRate: options.usdExchangeRate,
         showRechargePrice: options.showRechargePrice,
@@ -80,7 +81,20 @@ export function ModelPriceCell(props: {
           props.model,
           options.selectedGroup
         ),
-      }),
+      }
+      const baseline = getDiscountBaseline(props.model)
+      const dynamic = getDynamicPricingSummary(props.model, priceOptions)
+      return {
+        dynamic,
+        standardDynamic:
+          baseline && dynamic?.primaryEntries.length
+            ? getDynamicPricingSummary(baseline, {
+                ...priceOptions,
+                groupRatioMultiplier: 1,
+              })
+            : null,
+      }
+    },
     // Currency is read indirectly by the price formatter.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
@@ -94,7 +108,11 @@ export function ModelPriceCell(props: {
       currency,
     ]
   )
-  let metrics: Array<{ label: string; value: string }>
+  const baseline = getDiscountBaseline(props.model)
+  const discountBadge = baseline && (
+    <AgencyDiscountBadge salesBps={props.model.sales_bps} />
+  )
+  let metrics: Array<{ label: string; value: string; standard?: string }>
   if (getOfficialRows(props.model)) {
     return (
       <OfficialPrice
@@ -108,18 +126,32 @@ export function ModelPriceCell(props: {
   }
   if (providerVideoPricing) {
     return (
-      <VideoTokenMatrixPricing
-        pricing={providerVideoPricing}
-        groupRatio={getDynamicDisplayGroupRatio(
-          props.model,
-          options.selectedGroup
-        )}
-        variant='summary'
-      />
+      <div className='space-y-1.5'>
+        <VideoTokenMatrixPricing
+          pricing={providerVideoPricing}
+          groupRatio={getDynamicDisplayGroupRatio(
+            props.model,
+            options.selectedGroup
+          )}
+          compareStandard={Boolean(baseline)}
+          variant='summary'
+        />
+        {discountBadge}
+      </div>
     )
   }
   const videoPricing = getVideoPricingTable(props.model)
   if (videoPricing?.outputRows.some((row) => row.durationBasis)) {
+    const priceOptions = {
+      tokenUnit,
+      priceRate: options.priceRate,
+      usdExchangeRate: options.usdExchangeRate,
+      showRechargePrice: options.showRechargePrice,
+      groupRatioMultiplier: getDynamicDisplayGroupRatio(
+        props.model,
+        options.selectedGroup
+      ),
+    }
     return (
       <span className='block space-y-1 whitespace-normal'>
         {videoPricing.outputRows.map((row) => (
@@ -133,21 +165,20 @@ export function ModelPriceCell(props: {
               )}
             </span>{' '}
             {row.resolution}{' '}
-            <span className='font-mono tabular-nums'>
-              {formatTaskUsageUnitPrice(row.amountUSD, {
-                tokenUnit,
-                priceRate: options.priceRate,
-                usdExchangeRate: options.usdExchangeRate,
-                showRechargePrice: options.showRechargePrice,
-                groupRatioMultiplier: getDynamicDisplayGroupRatio(
-                  props.model,
-                  options.selectedGroup
-                ),
-              })}
-            </span>{' '}
+            <AgencyPriceAmount
+              current={formatTaskUsageUnitPrice(row.amountUSD, priceOptions)}
+              standard={
+                baseline &&
+                formatTaskUsageUnitPrice(row.amountUSD, {
+                  ...priceOptions,
+                  groupRatioMultiplier: 1,
+                })
+              }
+            />{' '}
             / {row.rule === 'second' ? t('s') : t('request')}
           </span>
         ))}
+        {discountBadge}
       </span>
     )
   }
@@ -198,6 +229,9 @@ export function ModelPriceCell(props: {
     metrics = dynamic.primaryEntries
       .slice(0, hasRequestPrice ? 3 : 2)
       .map((entry) => {
+        const standard = standardDynamic?.primaryEntries.find(
+          (item) => item.key === entry.key
+        )
         const unit = getDynamicPriceUnitLabelKey(entry)
         const unitLabel = taskUsageUnitLabel(
           entry,
@@ -214,6 +248,9 @@ export function ModelPriceCell(props: {
               ? entry.shortLabel
               : t(entry.shortLabel),
           value: `${entry.formattedRange ?? entry.formatted}${suffix}`,
+          standard:
+            standard &&
+            `${standard.formattedRange ?? standard.formatted}${suffix}`,
         }
       })
     if (metrics.length === 0) {
@@ -263,46 +300,43 @@ export function ModelPriceCell(props: {
       )
     }
     if (tokenBased) {
-      metrics = [
-        {
-          label: t('Input'),
-          value: formatPrice(
-            props.model,
-            'input',
+      const units = [
+        ['input', t('Input')],
+        ['output', t('Output')],
+      ] as const
+      metrics = units.map(([type, label]) => {
+        const price = (model: PricingModel) =>
+          formatPrice(
+            model,
+            type,
             tokenUnit,
             options.showRechargePrice,
             options.priceRate,
             options.usdExchangeRate,
             options.selectedGroup,
             false
-          ),
-        },
-        {
-          label: t('Output'),
-          value: formatPrice(
-            props.model,
-            'output',
-            tokenUnit,
-            options.showRechargePrice,
-            options.priceRate,
-            options.usdExchangeRate,
-            options.selectedGroup,
-            false
-          ),
-        },
-      ]
+          )
+        return {
+          label,
+          value: price(props.model),
+          standard: baseline && price(baseline),
+        }
+      })
     } else {
+      const price = (model: PricingModel) =>
+        formatRequestPrice(
+          model,
+          options.showRechargePrice,
+          options.priceRate,
+          options.usdExchangeRate,
+          options.selectedGroup,
+          false
+        )
       metrics = [
         {
           label: t('Per-request'),
-          value: formatRequestPrice(
-            props.model,
-            options.showRechargePrice,
-            options.priceRate,
-            options.usdExchangeRate,
-            options.selectedGroup,
-            false
-          ),
+          value: price(props.model),
+          standard: baseline && price(baseline),
         },
       ]
       caption = `${currencyLabel} / ${t('request')}`
@@ -310,12 +344,16 @@ export function ModelPriceCell(props: {
   }
   return (
     <span
-      role='img'
-      aria-label={metrics
-        .map((metric) =>
-          metric.value.startsWith('$') ? metric.value : `$${metric.value}`
-        )
-        .join(' / ')}
+      role={baseline ? undefined : 'img'}
+      aria-label={
+        baseline
+          ? undefined
+          : metrics
+              .map((metric) =>
+                metric.value.startsWith('$') ? metric.value : `$${metric.value}`
+              )
+              .join(' / ')
+      }
       className='block w-full max-w-full min-w-0 space-y-1.5'
     >
       <span
@@ -332,15 +370,23 @@ export function ModelPriceCell(props: {
             >
               {metric.label}
             </span>
-            <span
-              className='min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums'
-              title={metric.value}
-            >
-              {metric.value}
-            </span>
+            {baseline ? (
+              <AgencyPriceAmount
+                current={metric.value}
+                standard={metric.standard}
+              />
+            ) : (
+              <span
+                className='min-w-0 font-mono text-sm break-words whitespace-normal tabular-nums'
+                title={metric.value}
+              >
+                {metric.value}
+              </span>
+            )}
           </span>
         ))}
       </span>
+      {discountBadge}
       <span
         className='text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate'
         title={caption}

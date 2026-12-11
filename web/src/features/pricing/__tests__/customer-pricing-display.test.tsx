@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   CustomerPricingNotice,
@@ -11,6 +11,8 @@ import { ModelCard } from '../components/model-card'
 import { ModelDetailsContent } from '../components/model-details'
 import { PricingTable } from '../components/pricing-table'
 import type { PricingModel } from '../types'
+
+vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
 
 const customer: PricingModel = {
   id: 1,
@@ -67,9 +69,9 @@ describe('customer pricing display', () => {
       />
     )
 
-    await userEvent.setup().click(
-      screen.getByRole('button', { name: 'View exclusive pricing' })
-    )
+    await userEvent
+      .setup()
+      .click(screen.getByRole('button', { name: 'View exclusive pricing' }))
 
     expect(screen.getByRole('dialog')).toHaveTextContent(
       'Agency-exclusive pricing details'
@@ -81,11 +83,10 @@ describe('customer pricing display', () => {
     expect(screen.getByRole('dialog')).not.toHaveTextContent('%90.00%')
     expect(screen.getByRole('dialog')).toHaveTextContent('10.00%')
     expect(
-      screen.getByRole('region', { name: 'Agency pricing model list' })
-    ).toHaveClass('overflow-x-auto')
-    expect(screen.getByRole('dialog').querySelector('[style]')).toHaveStyle({
-      '--dialog-content-height': 'min(520px, calc(100dvh - 14rem))',
-    })
+      within(
+        screen.getByRole('region', { name: 'Agency pricing model list' })
+      ).getByRole('row', { name: /hy3.*90\.00%.*10\.00%/ })
+    ).toBeVisible()
   })
 
   it('shows agency input/output prices in both card and table, not ordinary group prices', () => {
@@ -98,14 +99,32 @@ describe('customer pricing display', () => {
     )
     expect(within(card.container).getByText('$3.6')).toBeInTheDocument()
     expect(within(card.container).getByText('$10.8')).toBeInTheDocument()
+    expect(within(card.container).getByText('$4').tagName).toBe('DEL')
+    expect(within(card.container).getByText('$12').tagName).toBe('DEL')
+    expect(within(card.container).getByText('Save 10%')).toBeVisible()
     expect(within(card.container).queryByText('$8')).not.toBeInTheDocument()
     card.unmount()
     render(<PricingTable models={[customer]} selectedGroup='default' />)
-    expect(
-      screen.getByRole('cell', { name: /\$3\.6\s*\/\s*\$10\.8/ })
-    ).toBeInTheDocument()
+    expect(screen.getByText('3.6')).toBeVisible()
+    expect(screen.getByText('10.8')).toBeVisible()
     expect(screen.queryByText('$8')).not.toBeInTheDocument()
+    expect(screen.getByText('4').tagName).toBe('DEL')
+    expect(screen.getByText('12').tagName).toBe('DEL')
   })
+
+  it.each([10000, 12500])(
+    'does not show a discount for a coefficient of %s bps',
+    (sales_bps) => {
+      const card = render(
+        <ModelCard
+          model={{ ...customer, sales_bps }}
+          onClick={() => undefined}
+        />
+      )
+      expect(card.container.querySelector('del')).not.toBeInTheDocument()
+      expect(screen.queryByText(/^Save /)).not.toBeInTheDocument()
+    }
+  )
 
   it('shows the customer price in detail overview and group price rows', () => {
     renderDetails(customer)
@@ -117,7 +136,7 @@ describe('customer pricing display', () => {
     expect(screen.getByText('0.9x')).toBeInTheDocument()
     expect(screen.queryByText('2x')).not.toBeInTheDocument()
     expect(screen.getByRole('alert')).toHaveTextContent(
-      'Prices include your agency sales policy.'
+      'You are using agency-exclusive pricing.'
     )
   })
 
@@ -127,9 +146,9 @@ describe('customer pricing display', () => {
       { ...customer, model_name: 'second-model', sales_bps: 8000 },
     ])
 
-    await userEvent.setup().click(
-      screen.getByRole('button', { name: 'View exclusive pricing' })
-    )
+    await userEvent
+      .setup()
+      .click(screen.getByRole('button', { name: 'View exclusive pricing' }))
 
     const dialog = screen.getByRole('dialog')
     expect(dialog).toHaveTextContent('hy3')
@@ -151,7 +170,8 @@ describe('customer pricing display', () => {
     const table = render(
       <PricingTable models={[model]} selectedGroup='default' />
     )
-    expect(screen.getByRole('cell', { name: /\$1\.8/ })).toBeInTheDocument()
+    expect(screen.getByText('1.8')).toBeVisible()
+    expect(screen.getByText('2').tagName).toBe('DEL')
     table.unmount()
     renderDetails(model)
     expect(screen.getAllByText('$1.8')).toHaveLength(2)
@@ -175,15 +195,16 @@ describe('customer pricing display', () => {
         onClick={() => undefined}
       />
     )
-    expect(card.container).toHaveTextContent('¥18/¥9')
+    expect(within(card.container).getByText('¥18')).toBeVisible()
+    expect(within(card.container).getByText('¥9')).toBeVisible()
+    expect(within(card.container).getByText('¥20').tagName).toBe('DEL')
     expect(card.container).not.toHaveTextContent('¥40')
     card.unmount()
     const table = render(
       <PricingTable models={[model]} selectedGroup='default' />
     )
-    expect(
-      screen.getByRole('cell', { name: /¥18\s*\/\s*¥9/ })
-    ).toBeInTheDocument()
+    expect(screen.getByText('¥18')).toBeVisible()
+    expect(screen.getByText('¥10').tagName).toBe('DEL')
     table.unmount()
     renderDetails(model)
     expect(screen.getAllByRole('cell', { name: '¥18' })).toHaveLength(2)

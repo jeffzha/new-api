@@ -26,10 +26,12 @@ import {
   scaleVideoTokenPricingTiers,
 } from '../lib/provider-pricing'
 import type { VideoTokenMatrixPricing } from '../types'
+import { AgencyPriceAmount } from './agency-price'
 
 interface VideoTokenMatrixPricingProps {
   pricing: VideoTokenMatrixPricing
   groupRatio?: number
+  compareStandard?: boolean
   variant?: 'summary' | 'table'
   maxTiers?: number
   className?: string
@@ -37,7 +39,10 @@ interface VideoTokenMatrixPricingProps {
 
 export function VideoTokenMatrixPricing(props: VideoTokenMatrixPricingProps) {
   const { t } = useTranslation()
-  const unitLabel = props.pricing.unit === 'request' ? t('CNY / request') : t('CNY / 1M video tokens')
+  const unitLabel =
+    props.pricing.unit === 'request'
+      ? t('CNY / request')
+      : t('CNY / 1M video tokens')
   const tiers = scaleVideoTokenPricingTiers(
     props.pricing,
     props.groupRatio ?? 1
@@ -49,7 +54,7 @@ export function VideoTokenMatrixPricing(props: VideoTokenMatrixPricingProps) {
     return (
       <div className={cn('min-w-0', props.className)}>
         <div className='space-y-0.5'>
-          {visibleTiers.map((tier) => (
+          {visibleTiers.map((tier, index) => (
             <div
               key={tier.resolution}
               className='grid grid-cols-[3.5rem_minmax(0,1fr)] items-baseline gap-2 text-xs'
@@ -57,13 +62,36 @@ export function VideoTokenMatrixPricing(props: VideoTokenMatrixPricingProps) {
               <span className='text-muted-foreground font-medium'>
                 {tier.resolution}
               </span>
-              <span className='text-foreground truncate font-mono font-semibold tabular-nums'>
-                {formatProviderPrice(
-                  tier.without_video,
-                  props.pricing.currency
-                )}
-                <span className='text-muted-foreground/40 mx-1'>/</span>
-                {formatProviderPrice(tier.with_video, props.pricing.currency)}
+              <span className='flex min-w-0 flex-wrap items-baseline gap-x-1'>
+                <AgencyPriceAmount
+                  current={formatProviderPrice(
+                    tier.without_video,
+                    props.pricing.currency
+                  )}
+                  standard={
+                    props.compareStandard
+                      ? formatProviderPrice(
+                          props.pricing.tiers[index].without_video,
+                          props.pricing.currency
+                        )
+                      : undefined
+                  }
+                />
+                <span className='text-muted-foreground/60'>/</span>
+                <AgencyPriceAmount
+                  current={formatProviderPrice(
+                    tier.with_video,
+                    props.pricing.currency
+                  )}
+                  standard={
+                    props.compareStandard
+                      ? formatProviderPrice(
+                          props.pricing.tiers[index].with_video,
+                          props.pricing.currency
+                        )
+                      : undefined
+                  }
+                />
               </span>
             </div>
           ))}
@@ -73,7 +101,7 @@ export function VideoTokenMatrixPricing(props: VideoTokenMatrixPricingProps) {
             </div>
           )}
         </div>
-        <div className='text-muted-foreground/60 mt-1 truncate text-[10px]'>
+        <div className='text-muted-foreground mt-1 text-[10px] whitespace-normal'>
           {t('Without input video')} / {t('With input video')} {'\u00b7'}{' '}
           {unitLabel}
         </div>

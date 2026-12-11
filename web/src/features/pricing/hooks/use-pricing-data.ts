@@ -55,7 +55,9 @@ export function usePricingData(enabled = true, preferListPrices = false) {
 
   // Editors and usage-log explanations also use this hook. Only the model
   // catalog opts into OPS display prices; all other consumers keep local data.
-  const listPricing = preferListPrices && effectiveData?.list_price_data != null
+  const agencyPricing = effectiveData?.pricing_scope === 'agency'
+  const listPricing =
+    preferListPrices && !agencyPricing && effectiveData?.list_price_data != null
   const groupRatio = useMemo(() => {
     const ratios = effectiveData?.group_ratio ?? {}
     return listPricing
@@ -86,8 +88,6 @@ export function usePricingData(enabled = true, preferListPrices = false) {
       }
     })
   }, [effectiveData, error, groupRatio, listPricing])
-  const agencyPricing =
-    !listPricing && effectiveData?.pricing_scope === 'agency'
 
   return {
     models,

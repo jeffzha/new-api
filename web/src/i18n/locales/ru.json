@@ -7227,6 +7227,9 @@
     "Product visuals": "Визуализация товаров",
     "Continue with platform session": "Продолжить с сессией платформы",
     "Show password": "Показать пароль",
-    "Hide password": "Скрыть пароль"
+    "Hide password": "Скрыть пароль",
+    "Go to Agency Center sign-in": "Перейти ко входу в кабинет партнёра",
+    "Go to API Platform sign-in": "Перейти ко входу на платформу API",
+    "LLM Token Aggregation and Scheduling Platform": "Платформа агрегации и распределения токенов LLM"
   }
 }

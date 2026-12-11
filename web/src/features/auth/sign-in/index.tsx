@@ -17,14 +17,20 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link, useSearch } from '@tanstack/react-router'
-import { Building2, Layers, ShieldCheck } from 'lucide-react'
+import { ArrowRight, Building2, Layers, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { Button, buttonVariants } from '@/components/ui/button'
+import { Button } from '@/components/ui/button'
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemMedia,
+  ItemTitle,
+} from '@/components/ui/item'
 import { useStatus } from '@/hooks/use-status'
 import { getAgencyCenterUrl } from '@/lib/agency-center'
-import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { AuthLayout } from '../auth-layout'
@@ -40,6 +46,10 @@ export function SignIn() {
   const agencyEntry = mode === 'agency'
   const loginMode = agencyEntry ? 'agency' : 'platform'
   const portalName = agencyEntry ? t('Agency Center') : t('API Platform')
+  const destinationLabel = agencyEntry
+    ? t('Go to API Platform sign-in')
+    : t('Go to Agency Center sign-in')
+  const DestinationIcon = agencyEntry ? Layers : Building2
   let destination = redirect
   if (agencyEntry) {
     destination = '/agency/?platform_login=1'
@@ -48,73 +58,6 @@ export function SignIn() {
   return (
     <AuthLayout variant='sign-in' portal={loginMode}>
       <div className='w-full space-y-6'>
-        <nav
-          aria-label={t('Platform navigation')}
-          className='bg-muted/55 grid grid-cols-2 gap-1 rounded-lg border p-1'
-        >
-          {(
-            [
-              { portal: 'platform', label: t('API Platform'), Icon: Layers },
-              { portal: 'agency', label: t('Agency Center'), Icon: Building2 },
-            ] as const
-          ).map(({ portal, label, Icon }) => {
-            const contents = (
-              <>
-                <Icon aria-hidden='true' className='size-4 shrink-0' />
-                <span>{label}</span>
-              </>
-            )
-            const className =
-              'flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-md px-2 py-1.5 text-center text-sm leading-tight break-words whitespace-normal'
-            if (portal === loginMode) {
-              return (
-                <span
-                  key={portal}
-                  aria-current='page'
-                  className={`${className} bg-background text-foreground border font-semibold shadow-xs`}
-                >
-                  {contents}
-                </span>
-              )
-            }
-            if (pending) {
-              return (
-                <span
-                  key={portal}
-                  aria-disabled='true'
-                  className={`${className} text-muted-foreground opacity-50`}
-                >
-                  {contents}
-                </span>
-              )
-            }
-            return (
-              <Link
-                key={portal}
-                to='/sign-in'
-                search={
-                  portal === 'agency'
-                    ? { mode: 'agency', agency_signed_out: true }
-                    : {}
-                }
-                activeOptions={{
-                  exact: true,
-                  includeSearch: true,
-                  explicitUndefined: true,
-                }}
-                inactiveProps={{ 'aria-current': undefined }}
-                activeProps={{ 'aria-current': undefined }}
-                className={cn(
-                  buttonVariants({ variant: 'ghost' }),
-                  className,
-                  'text-muted-foreground h-auto'
-                )}
-              >
-                {contents}
-              </Link>
-            )
-          })}
-        </nav>
         <div className='flex min-w-0 items-center gap-3 pb-2'>
           <span className='bg-primary/10 text-primary inline-flex size-12 shrink-0 items-center justify-center rounded-lg'>
             {agencyEntry ? (
@@ -152,7 +95,7 @@ export function SignIn() {
         {!agencyEntry &&
           !status?.self_use_mode_enabled &&
           status?.register_enabled !== false && (
-            <p className='text-muted-foreground border-t pt-5 text-center text-sm'>
+            <p className='text-muted-foreground text-center text-sm'>
               {t("Don't have an account?")}{' '}
               <Link
                 to='/sign-up'
@@ -162,6 +105,40 @@ export function SignIn() {
               </Link>
             </p>
           )}
+
+        <nav aria-label={t('Platform navigation')}>
+          <Item
+            variant='outline'
+            className='[a]:hover:border-primary/40 min-h-14 flex-nowrap gap-3 p-3 aria-disabled:opacity-50'
+            aria-disabled={pending || undefined}
+            render={
+              pending ? undefined : (
+                <Link
+                  to='/sign-in'
+                  search={
+                    agencyEntry
+                      ? {}
+                      : { mode: 'agency', agency_signed_out: true }
+                  }
+                  preload={false}
+                  activeOptions={{ exact: true, explicitUndefined: true }}
+                />
+              )
+            }
+          >
+            <ItemMedia className='bg-primary/10 text-primary size-8 rounded-md'>
+              <DestinationIcon aria-hidden='true' className='size-4' />
+            </ItemMedia>
+            <ItemContent className='min-w-0'>
+              <ItemTitle className='line-clamp-none block wrap-anywhere'>
+                {destinationLabel}
+              </ItemTitle>
+            </ItemContent>
+            <ItemActions className='text-muted-foreground group-hover/item:text-primary shrink-0'>
+              <ArrowRight aria-hidden='true' className='size-4' />
+            </ItemActions>
+          </Item>
+        </nav>
 
         <TermsFooter
           variant='sign-in'

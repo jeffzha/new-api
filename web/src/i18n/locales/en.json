@@ -7389,6 +7389,9 @@
     "Product visuals": "Product visuals",
     "Continue with platform session": "Continue with platform session",
     "Show password": "Show password",
-    "Hide password": "Hide password"
+    "Hide password": "Hide password",
+    "Go to Agency Center sign-in": "Go to Agency Center sign-in",
+    "Go to API Platform sign-in": "Go to API Platform sign-in",
+    "LLM Token Aggregation and Scheduling Platform": "LLM Token Aggregation and Scheduling Platform"
   }
 }

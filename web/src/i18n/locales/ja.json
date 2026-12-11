@@ -7227,6 +7227,9 @@
     "Product visuals": "商品ビジュアル",
     "Continue with platform session": "ログイン済みのアカウントで続行",
     "Show password": "パスワードを表示",
-    "Hide password": "パスワードを隠す"
+    "Hide password": "パスワードを隠す",
+    "Go to Agency Center sign-in": "代理店センターのログインへ",
+    "Go to API Platform sign-in": "API プラットフォームのログインへ",
+    "LLM Token Aggregation and Scheduling Platform": "大規模言語モデルのトークン集約・配分サービス"
   }
 }

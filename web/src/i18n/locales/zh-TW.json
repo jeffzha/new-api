@@ -7228,6 +7228,9 @@
     "Product visuals": "商品展示",
     "Continue with platform session": "使用已登入的平台帳號繼續",
     "Show password": "顯示密碼",
-    "Hide password": "隱藏密碼"
+    "Hide password": "隱藏密碼",
+    "Go to Agency Center sign-in": "前往代理商中心登入",
+    "Go to API Platform sign-in": "前往聚合平台登入",
+    "LLM Token Aggregation and Scheduling Platform": "大型語言模型 Token 聚合調度服務平台"
   }
 }

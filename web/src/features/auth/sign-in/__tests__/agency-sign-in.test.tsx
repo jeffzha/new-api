@@ -7,7 +7,7 @@ import {
   Outlet,
   RouterProvider,
 } from '@tanstack/react-router'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
@@ -15,6 +15,7 @@ import { ThemeProvider } from '@/context/theme-provider'
 import { api } from '@/lib/api'
 import { statusQueryOptions, type StatusData } from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
+import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { SignIn } from '..'
 
@@ -38,6 +39,7 @@ function renderAgencyLogin() {
     component: SignIn,
     validateSearch: (search) => ({
       mode: search.mode === 'agency' ? ('agency' as const) : undefined,
+      agency_signed_out: search.agency_signed_out === true ? true : undefined,
     }),
   })
   const otp = createRoute({
@@ -72,10 +74,11 @@ beforeEach(() => {
 })
 afterEach(() => {
   useAuthStore.getState().auth.reset('idle')
+  useSystemConfigStore.setState(useSystemConfigStore.getInitialState())
   vi.restoreAllMocks()
 })
 
-it('switches between both portals without submitting or carrying credentials', async () => {
+it('links directly to the other login page without submitting or carrying credentials', async () => {
   const post = vi.spyOn(api, 'post')
   const user = userEvent.setup()
   const router = renderAgencyLogin()
@@ -84,17 +87,51 @@ it('switches between both portals without submitting or carrying credentials', a
   expect(
     screen.getByRole('heading', { name: 'Agency Center', level: 1 })
   ).toBeVisible()
-  await user.click(screen.getByRole('link', { name: 'API Platform' }))
+  const navigation = screen.getByRole('navigation', {
+    name: 'Platform navigation',
+  })
+  const platformLink = within(navigation).getByRole('link', {
+    name: 'Go to API Platform sign-in',
+  })
+  expect(platformLink).toHaveAttribute('href', '/sign-in')
+  expect(platformLink).not.toHaveAttribute('aria-current')
+  expect(
+    within(navigation).queryByText('Agency Center')
+  ).not.toBeInTheDocument()
+  platformLink.focus()
+  await user.keyboard('{Enter}')
   expect(
     await screen.findByRole('heading', { name: 'API Platform', level: 1 })
   ).toBeVisible()
   expect(screen.getByLabelText('Account')).toHaveValue('')
   expect(router.state.location.search).not.toHaveProperty('mode', 'agency')
-  await user.click(screen.getByRole('link', { name: 'Agency Center' }))
+  const agencyLink = within(navigation).getByRole('link', {
+    name: 'Go to Agency Center sign-in',
+  })
+  expect(agencyLink).toHaveAttribute(
+    'href',
+    '/sign-in?mode=agency&agency_signed_out=true'
+  )
+  expect(agencyLink).not.toHaveAttribute('aria-current')
+  await user.click(agencyLink)
   expect(
     await screen.findByRole('heading', { name: 'Agency Center', level: 1 })
   ).toBeVisible()
   expect(post).not.toHaveBeenCalled()
+})
+
+it('updates the old configured platform brand on auth pages', async () => {
+  const config = useSystemConfigStore.getState()
+  config.setConfig({
+    systemName: '\u7b97\u529b\u805a\u5408\u5e73\u53f0',
+  })
+  config.setLoading(false)
+  renderAgencyLogin()
+  expect(
+    await screen.findByRole('heading', {
+      name: 'LLM Token Aggregation and Scheduling Platform',
+    })
+  ).toBeVisible()
 })
 
 it('uses one server-resolved login form and preserves MFA before root agency entry', async () => {
@@ -197,6 +234,11 @@ it('locks submitted fields and prevents duplicate submission until the request f
   await user.click(screen.getByRole('button', { name: /^Sign in$/ }))
   await waitFor(() => expect(screen.getByLabelText('Account')).toBeDisabled())
   expect(screen.getByLabelText('Password', { exact: true })).toBeDisabled()
+  expect(
+    within(
+      screen.getByRole('navigation', { name: 'Platform navigation' })
+    ).queryByRole('link')
+  ).not.toBeInTheDocument()
   await user.click(screen.getByRole('button', { name: /^Sign in$/ }))
   expect(post).toHaveBeenCalledTimes(1)
   await act(async () => {
@@ -206,4 +248,7 @@ it('locks submitted fields and prevents duplicate submission until the request f
     await response
   })
   await waitFor(() => expect(screen.getByLabelText('Account')).toBeEnabled())
+  expect(
+    screen.getByRole('link', { name: 'Go to API Platform sign-in' })
+  ).toBeVisible()
 })

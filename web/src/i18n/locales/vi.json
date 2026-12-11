@@ -7227,6 +7227,9 @@
     "Product visuals": "Hình ảnh sản phẩm",
     "Continue with platform session": "Tiếp tục với phiên nền tảng",
     "Show password": "Hiện mật khẩu",
-    "Hide password": "Ẩn mật khẩu"
+    "Hide password": "Ẩn mật khẩu",
+    "Go to Agency Center sign-in": "Đến trang đăng nhập Trung tâm đại lý",
+    "Go to API Platform sign-in": "Đến trang đăng nhập Nền tảng API",
+    "LLM Token Aggregation and Scheduling Platform": "Nền tảng tổng hợp và điều phối token mô hình ngôn ngữ lớn"
   }
 }

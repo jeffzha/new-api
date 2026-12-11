@@ -7579,6 +7579,9 @@
     "Product visuals": "商品展示",
     "Continue with platform session": "使用已登录的平台账号继续",
     "Show password": "显示密码",
-    "Hide password": "隐藏密码"
+    "Hide password": "隐藏密码",
+    "Go to Agency Center sign-in": "前往代理商中心登录",
+    "Go to API Platform sign-in": "前往聚合平台登录",
+    "LLM Token Aggregation and Scheduling Platform": "大模型Token聚合调度服务平台"
   }
 }

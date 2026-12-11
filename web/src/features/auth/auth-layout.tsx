@@ -48,6 +48,10 @@ export function AuthLayout({
 }: AuthLayoutProps) {
   const { t } = useTranslation()
   const { systemName, logo, loading } = useSystemConfig()
+  const authBrandName =
+    systemName === '\u7b97\u529b\u805a\u5408\u5e73\u53f0'
+      ? t('LLM Token Aggregation and Scheduling Platform')
+      : systemName
 
   if (variant === 'sign-in') {
     const agency = portal === 'agency'
@@ -82,8 +86,8 @@ export function AuthLayout({
               {loading ? (
                 <Skeleton className='h-6 w-28' />
               ) : (
-                <span className='text-xl font-semibold break-all'>
-                  {systemName}
+                <span className='text-xl font-semibold wrap-anywhere'>
+                  {authBrandName}
                 </span>
               )}
             </Link>
@@ -93,7 +97,7 @@ export function AuthLayout({
               <span className='auth-entry-index'>
                 {agency ? '02 / AGENCY' : '01 / API'}
               </span>
-              <h2>{systemName}</h2>
+              <h2>{authBrandName}</h2>
             </div>
             <div className='auth-entry-network' aria-hidden='true'>
               <div className='auth-entry-provider-row'>
@@ -158,7 +162,7 @@ export function AuthLayout({
             <div className='auth-entry-form'>{children}</div>
           </main>
           <footer className='auth-entry-footer'>
-            <span>{systemName}</span>
+            <span>{authBrandName}</span>
             <span className='mx-2' aria-hidden='true'>
               ·
             </span>
@@ -189,7 +193,9 @@ export function AuthLayout({
         {loading ? (
           <Skeleton className='h-6 w-24' />
         ) : (
-          <h1 className='text-xl font-medium'>{systemName}</h1>
+          <h1 className='min-w-0 text-xl font-medium wrap-anywhere'>
+            {authBrandName}
+          </h1>
         )}
       </Link>
       <div className='container flex items-center pt-16 sm:pt-0'>

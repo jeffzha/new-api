@@ -7227,6 +7227,9 @@
     "Product visuals": "Visuels de produits",
     "Continue with platform session": "Continuer avec la session plateforme",
     "Show password": "Afficher le mot de passe",
-    "Hide password": "Masquer le mot de passe"
+    "Hide password": "Masquer le mot de passe",
+    "Go to Agency Center sign-in": "Accéder à la connexion Partenaires",
+    "Go to API Platform sign-in": "Accéder à la connexion de la plateforme API",
+    "LLM Token Aggregation and Scheduling Platform": "Plateforme d’agrégation et de répartition des jetons LLM"
   }
 }

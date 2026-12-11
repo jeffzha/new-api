@@ -72,6 +72,7 @@ export function AuthLayout({
           <header className='auth-entry-brand-header'>
             <Link
               to='/'
+              aria-label={loading ? authBrandName : undefined}
               className='flex min-w-0 items-center gap-3 transition-opacity hover:opacity-80'
             >
               {loading ? (
@@ -79,7 +80,7 @@ export function AuthLayout({
               ) : (
                 <img
                   src={logo}
-                  alt={t('Logo')}
+                  alt=''
                   className='size-10 shrink-0 rounded-lg object-contain'
                 />
               )}
@@ -93,12 +94,6 @@ export function AuthLayout({
             </Link>
           </header>
           <div className='auth-entry-brand-body'>
-            <div className='auth-entry-wordmark'>
-              <span className='auth-entry-index'>
-                {agency ? '02 / AGENCY' : '01 / API'}
-              </span>
-              <h2>{authBrandName}</h2>
-            </div>
             <div className='auth-entry-network' aria-hidden='true'>
               <div className='auth-entry-provider-row'>
                 {[
@@ -162,10 +157,6 @@ export function AuthLayout({
             <div className='auth-entry-form'>{children}</div>
           </main>
           <footer className='auth-entry-footer'>
-            <span>{authBrandName}</span>
-            <span className='mx-2' aria-hidden='true'>
-              ·
-            </span>
             <span>Powered by New API</span>
           </footer>
         </div>

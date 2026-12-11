@@ -95,6 +95,9 @@ it('links directly to the other login page without submitting or carrying creden
   })
   expect(platformLink).toHaveAttribute('href', '/sign-in')
   expect(platformLink).not.toHaveAttribute('aria-current')
+  expect(platformLink.compareDocumentPosition(account)).toBe(
+    Node.DOCUMENT_POSITION_FOLLOWING
+  )
   expect(
     within(navigation).queryByText('Agency Center')
   ).not.toBeInTheDocument()
@@ -113,6 +116,9 @@ it('links directly to the other login page without submitting or carrying creden
     '/sign-in?mode=agency&agency_signed_out=true'
   )
   expect(agencyLink).not.toHaveAttribute('aria-current')
+  expect(
+    agencyLink.compareDocumentPosition(screen.getByLabelText('Account'))
+  ).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
   await user.click(agencyLink)
   expect(
     await screen.findByRole('heading', { name: 'Agency Center', level: 1 })
@@ -120,18 +126,19 @@ it('links directly to the other login page without submitting or carrying creden
   expect(post).not.toHaveBeenCalled()
 })
 
-it('updates the old configured platform brand on auth pages', async () => {
+it('shows the updated platform brand once on the auth page', async () => {
   const config = useSystemConfigStore.getState()
   config.setConfig({
     systemName: '\u7b97\u529b\u805a\u5408\u5e73\u53f0',
   })
   config.setLoading(false)
   renderAgencyLogin()
-  expect(
-    await screen.findByRole('heading', {
-      name: 'LLM Token Aggregation and Scheduling Platform',
-    })
-  ).toBeVisible()
+  const brandName = 'LLM Token Aggregation and Scheduling Platform'
+  expect(await screen.findByText(brandName, { exact: true })).toBeVisible()
+  expect(screen.getByRole('link', { name: brandName })).toHaveAttribute(
+    'href',
+    '/'
+  )
 })
 
 it('uses one server-resolved login form and preserves MFA before root agency entry', async () => {

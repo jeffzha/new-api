@@ -62,23 +62,10 @@
   align-self: center;
   padding: 36px 0;
 }
-.auth-entry-index {
-  color: var(--auth-detail);
-  font:
-    12px/1.5 'Public Sans',
-    sans-serif;
-}
-.auth-entry-wordmark h2 {
-  margin: 16px 0 0;
-  font-size: 32px;
-  line-height: 1.4;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
 .auth-entry-network {
   width: 100%;
   max-width: 420px;
-  margin: 24px auto 0;
+  margin-inline: auto;
 }
 .auth-entry-provider-row {
   display: grid;
@@ -230,6 +217,7 @@
 @media (max-width: 900px) {
   .auth-entry {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
   }
   .auth-entry-brand {
     padding: 20px 24px;

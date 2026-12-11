@@ -21,16 +21,10 @@ import { ArrowRight, Building2, Layers, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { Button } from '@/components/ui/button'
-import {
-  Item,
-  ItemActions,
-  ItemContent,
-  ItemMedia,
-  ItemTitle,
-} from '@/components/ui/item'
+import { Button, buttonVariants } from '@/components/ui/button'
 import { useStatus } from '@/hooks/use-status'
 import { getAgencyCenterUrl } from '@/lib/agency-center'
+import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { AuthLayout } from '../auth-layout'
@@ -50,6 +44,17 @@ export function SignIn() {
     ? t('Go to API Platform sign-in')
     : t('Go to Agency Center sign-in')
   const DestinationIcon = agencyEntry ? Layers : Building2
+  const portalLinkClassName = cn(
+    buttonVariants({ variant: 'link' }),
+    'h-auto min-h-11 max-w-full justify-start gap-2 border-0 px-0 py-2 text-start whitespace-normal aria-disabled:opacity-50'
+  )
+  const portalLinkContent = (
+    <>
+      <DestinationIcon aria-hidden='true' className='size-4' />
+      <span className='min-w-0 wrap-anywhere'>{destinationLabel}</span>
+      <ArrowRight aria-hidden='true' className='size-4' />
+    </>
+  )
   let destination = redirect
   if (agencyEntry) {
     destination = '/agency/?platform_login=1'
@@ -75,37 +80,23 @@ export function SignIn() {
         </div>
 
         <nav aria-label={t('Platform navigation')}>
-          <Item
-            variant='outline'
-            className='[a]:hover:border-primary/40 min-h-11 flex-nowrap gap-3 px-3 py-2 aria-disabled:opacity-50'
-            aria-disabled={pending || undefined}
-            render={
-              pending ? undefined : (
-                <Link
-                  to='/sign-in'
-                  search={
-                    agencyEntry
-                      ? {}
-                      : { mode: 'agency', agency_signed_out: true }
-                  }
-                  preload={false}
-                  activeOptions={{ exact: true, explicitUndefined: true }}
-                />
-              )
-            }
-          >
-            <ItemMedia variant='icon' className='text-primary'>
-              <DestinationIcon aria-hidden='true' className='size-4' />
-            </ItemMedia>
-            <ItemContent className='min-w-0'>
-              <ItemTitle className='line-clamp-none block wrap-anywhere'>
-                {destinationLabel}
-              </ItemTitle>
-            </ItemContent>
-            <ItemActions className='text-muted-foreground group-hover/item:text-primary shrink-0'>
-              <ArrowRight aria-hidden='true' className='size-4' />
-            </ItemActions>
-          </Item>
+          {pending ? (
+            <span aria-disabled='true' className={portalLinkClassName}>
+              {portalLinkContent}
+            </span>
+          ) : (
+            <Link
+              to='/sign-in'
+              search={
+                agencyEntry ? {} : { mode: 'agency', agency_signed_out: true }
+              }
+              preload={false}
+              activeOptions={{ exact: true, explicitUndefined: true }}
+              className={portalLinkClassName}
+            >
+              {portalLinkContent}
+            </Link>
+          )}
         </nav>
 
         {agencyEntry && user?.role === 100 && (

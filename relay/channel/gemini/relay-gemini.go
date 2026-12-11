@@ -545,10 +545,13 @@ type GeminiModelsResponse struct {
 	NextPageToken string            `json:"nextPageToken"`
 }
 
-func FetchGeminiModels(baseURL, apiKey, proxyURL string) ([]string, error) {
-	client, err := service.GetHttpClientWithProxy(proxyURL)
-	if err != nil {
-		return nil, fmt.Errorf("创建HTTP客户端失败: %v", err)
+func FetchGeminiModels(ctx context.Context, baseURL, apiKey, proxyURL string, client *http.Client) ([]string, error) {
+	if client == nil {
+		var err error
+		client, err = service.GetHttpClientWithProxy(proxyURL)
+		if err != nil {
+			return nil, fmt.Errorf("创建HTTP客户端失败: %v", err)
+		}
 	}
 
 	allModels := make([]string, 0)
@@ -561,8 +564,8 @@ func FetchGeminiModels(baseURL, apiKey, proxyURL string) ([]string, error) {
 			url = fmt.Sprintf("%s?pageToken=%s", url, nextPageToken)
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		request, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		pageCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		request, err := http.NewRequestWithContext(pageCtx, http.MethodGet, url, nil)
 		if err != nil {
 			cancel()
 			return nil, fmt.Errorf("创建请求失败: %v", err)

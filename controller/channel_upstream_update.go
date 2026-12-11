@@ -332,8 +332,8 @@ func sanitizeAdvancedCustomRequestError(err error, key string, requestURL string
 	return errors.New(message)
 }
 
-func getFetchModelsResponseBody(method string, requestURL string, channel *model.Channel, headers http.Header) ([]byte, error) {
-	request, err := http.NewRequest(method, requestURL, nil)
+func getFetchModelsResponseBody(ctx context.Context, requestURL string, channel *model.Channel, headers http.Header, client *http.Client) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -345,9 +345,11 @@ func getFetchModelsResponseBody(method string, requestURL string, channel *model
 			request.Host = headers.Get(name)
 		}
 	}
-	client, err := service.NewProxyHttpClient(channel.GetSetting().Proxy)
-	if err != nil {
-		return nil, err
+	if client == nil {
+		client, err = service.NewProxyHttpClient(channel.GetSetting().Proxy)
+		if err != nil {
+			return nil, err
+		}
 	}
 	response, err := client.Do(request)
 	if err != nil {
@@ -361,6 +363,11 @@ func getFetchModelsResponseBody(method string, requestURL string, channel *model
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
+	return fetchChannelUpstreamModelIDsWithClient(context.Background(), channel, nil)
+}
+
+// A non-nil client restricts all outbound requests made for draft channel previews.
+func fetchChannelUpstreamModelIDsWithClient(ctx context.Context, channel *model.Channel, client *http.Client) ([]string, error) {
 	baseURL := constant.GetChannelBaseURL(channel.Type)
 	if channel.GetBaseURL() != "" {
 		baseURL = channel.GetBaseURL()
@@ -368,7 +375,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 
 	if channel.Type == constant.ChannelTypeOllama {
 		key := strings.TrimSpace(strings.Split(channel.Key, "\n")[0])
-		models, err := ollama.FetchOllamaModels(baseURL, key)
+		models, err := ollama.FetchOllamaModels(ctx, baseURL, key, client)
 		if err != nil {
 			return nil, err
 		}
@@ -383,7 +390,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 			return nil, fmt.Errorf("获取渠道密钥失败: %w", apiErr)
 		}
 		key = strings.TrimSpace(key)
-		models, err := gemini.FetchGeminiModels(baseURL, key, channel.GetSetting().Proxy)
+		models, err := gemini.FetchGeminiModels(ctx, baseURL, key, channel.GetSetting().Proxy, client)
 		if err != nil {
 			return nil, err
 		}
@@ -391,11 +398,11 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 	}
 
 	if constant.IsAdvancedCustomChannel(channel.Type) {
-		return fetchAdvancedCustomUpstreamModelIDs(channel, baseURL)
+		return fetchAdvancedCustomUpstreamModelIDs(ctx, channel, baseURL, client)
 	}
 
 	if channel.Type == constant.ChannelTypeCodex {
-		return service.FetchCodexChannelModels(channel)
+		return service.FetchCodexChannelModels(ctx, channel, client)
 	}
 
 	var url string
@@ -438,7 +445,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		return nil, sanitizeFetchModelsError(err, key)
 	}
 
-	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
+	body, err := getFetchModelsResponseBody(ctx, url, channel, headers, client)
 	if err != nil {
 		return nil, sanitizeAdvancedCustomRequestError(err, key, url)
 	}
@@ -456,14 +463,32 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 	return normalizeModelNames(ids), nil
 }
 
-func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string) ([]string, error) {
+func fetchAdvancedCustomUpstreamModelIDs(ctx context.Context, channel *model.Channel, baseURL string, client *http.Client) ([]string, error) {
 	key, _, apiErr := channel.GetNextEnabledKey()
 	if apiErr != nil {
 		return nil, fmt.Errorf("获取渠道密钥失败: %w", apiErr)
 	}
 	key = strings.TrimSpace(key)
 
-	info := &relaycommon.RelayInfo{
+	info := advancedCustomModelListInfo(channel, baseURL, key)
+	adaptor := &advancedcustom.Adaptor{}
+	requestURL, headers, err := adaptor.BuildModelListRequest(info)
+	if err != nil {
+		return nil, sanitizeFetchModelsError(err, key)
+	}
+	if err := applyFetchModelsHeaderOverrides(channel, key, headers); err != nil {
+		return nil, sanitizeFetchModelsError(err, key)
+	}
+
+	body, err := getFetchModelsResponseBody(ctx, requestURL, channel, headers, client)
+	if err != nil {
+		return nil, sanitizeAdvancedCustomRequestError(err, key, requestURL)
+	}
+	return parseOpenAIModelIDs(body)
+}
+
+func advancedCustomModelListInfo(channel *model.Channel, baseURL, key string) *relaycommon.RelayInfo {
+	return &relaycommon.RelayInfo{
 		RelayFormat:    types.RelayFormatOpenAI,
 		RelayMode:      relayconstant.RelayModeUnknown,
 		RequestURLPath: dto.AdvancedCustomModelListPath,
@@ -474,21 +499,17 @@ func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string)
 			ChannelOtherSettings: channel.GetOtherSettings(),
 		},
 	}
+}
 
-	adaptor := &advancedcustom.Adaptor{}
-	url, headers, err := adaptor.BuildModelListRequest(info)
-	if err != nil {
-		return nil, sanitizeFetchModelsError(err, key)
+func sameModelListOrigin(savedURL, previewURL string) bool {
+	parsedSaved, savedErr := url.Parse(savedURL)
+	parsedPreview, previewErr := url.Parse(previewURL)
+	if savedErr != nil || previewErr != nil {
+		return false
 	}
-	if err := applyFetchModelsHeaderOverrides(channel, key, headers); err != nil {
-		return nil, sanitizeFetchModelsError(err, key)
-	}
-
-	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
-	if err != nil {
-		return nil, sanitizeFetchModelsError(err, key)
-	}
-	return parseOpenAIModelIDs(body)
+	saved, savedErr := common.NormalizeOrigin(parsedSaved.Scheme + "://" + parsedSaved.Host)
+	preview, previewErr := common.NormalizeOrigin(parsedPreview.Scheme + "://" + parsedPreview.Host)
+	return savedErr == nil && previewErr == nil && saved == preview
 }
 
 func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.ChannelOtherSettings, updateModels bool) error {

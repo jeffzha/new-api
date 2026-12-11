@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/advancedcustom"
 	"github.com/QuantumNous/new-api/relay/channel/ollama"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -1341,8 +1342,11 @@ type fetchModelsRequest struct {
 	Proxy          *string `json:"proxy"`
 }
 
+var errPreviewChannelOriginChanged = errors.New("save the new channel origin before previewing with its saved credential")
+
 func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Channel, error) {
 	var channel *model.Channel
+	var savedModelListURL string
 	if req.ChannelID > 0 {
 		savedChannel, err := model.GetChannelById(req.ChannelID, true)
 		if err != nil {
@@ -1352,6 +1356,10 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 			return nil, fmt.Errorf("channel %d is not an advanced custom channel", req.ChannelID)
 		}
 		channel = savedChannel
+		savedModelListURL, _, err = (&advancedcustom.Adaptor{}).BuildModelListRequest(advancedCustomModelListInfo(channel, channel.GetBaseURL(), ""))
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		key := strings.TrimSpace(req.Key)
 		if key != "" {
@@ -1406,10 +1414,20 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 	if err := validateChannel(channel, false); err != nil {
 		return nil, err
 	}
+	if req.ChannelID > 0 {
+		previewURL, _, err := (&advancedcustom.Adaptor{}).BuildModelListRequest(advancedCustomModelListInfo(channel, channel.GetBaseURL(), ""))
+		if err != nil || !sameModelListOrigin(savedModelListURL, previewURL) {
+			return nil, errPreviewChannelOriginChanged
+		}
+	}
 	return channel, nil
 }
 
 func FetchModels(c *gin.Context) {
+	fetchModelsPreview(c, service.ManagementDiscoveryHTTPClient)
+}
+
+func fetchModelsPreview(c *gin.Context, client *http.Client) {
 	var req fetchModelsRequest
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -1425,10 +1443,11 @@ func FetchModels(c *gin.Context) {
 		var err error
 		channel, err = buildAdvancedCustomModelPreviewChannel(req)
 		if err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": err.Error(),
-			})
+			if errors.Is(err, errPreviewChannelOriginChanged) {
+				common.ApiErrorMsg(c, "渠道上游地址已变更，请保存渠道后再获取模型")
+				return
+			}
+			common.ApiErrorMsg(c, "无法预览模型，请检查渠道草稿配置")
 			return
 		}
 	} else {
@@ -1451,11 +1470,17 @@ func FetchModels(c *gin.Context) {
 		}
 	}
 
-	models, err := fetchChannelUpstreamModelIDs(channel)
+	if channel.GetSetting().Proxy != "" || (req.Proxy != nil && strings.TrimSpace(*req.Proxy) != "") {
+		common.ApiErrorMsg(c, "渠道草稿仅支持直连 HTTPS；如需代理，请保存渠道后再获取模型")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 20*time.Second)
+	defer cancel()
+	models, err := fetchChannelUpstreamModelIDsWithClient(ctx, channel, client)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
-			"message": fmt.Sprintf("获取模型列表失败: %s", err.Error()),
+			"message": "获取模型列表失败，请检查 HTTPS 渠道地址、密钥和模型列表配置",
 		})
 		return
 	}

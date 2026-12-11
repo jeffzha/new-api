@@ -3,9 +3,11 @@ package controller
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -228,7 +230,7 @@ func TestFetchModelsAdvancedCustomCreatePreview(t *testing.T) {
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
 	ctx.Request.Header.Set("Content-Type", "application/json")
-	FetchModels(ctx)
+	fetchModelsPreview(ctx, server.Client())
 
 	var response struct {
 		Success bool     `json:"success"`
@@ -250,7 +252,7 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	}))
 	defer server.Close()
 
-	savedChannel := newAdvancedCustomModelListChannel("http://127.0.0.1:1", "disabled-saved-key\nenabled-saved-key", "/saved/models", nil)
+	savedChannel := newAdvancedCustomModelListChannel(server.URL, "disabled-saved-key\nenabled-saved-key", "/saved/models", nil)
 	savedChannel.Name = "saved advanced channel"
 	savedChannel.Models = "old-model"
 	savedChannel.ChannelInfo = model.ChannelInfo{
@@ -267,7 +269,7 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 
 	preserved, err := buildAdvancedCustomModelPreviewChannel(fetchModelsRequest{ChannelID: savedChannel.Id})
 	require.NoError(t, err)
-	require.Equal(t, "http://127.0.0.1:1", preserved.GetBaseURL())
+	require.Equal(t, server.URL, preserved.GetBaseURL())
 	require.Equal(t, savedHeaderOverride, *preserved.HeaderOverride)
 	require.Equal(t, "http://127.0.0.1:1", preserved.GetSetting().Proxy)
 
@@ -292,17 +294,19 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	}
 	cleared, err := buildAdvancedCustomModelPreviewChannel(fetchModelsRequest{
 		ChannelID:      savedChannel.Id,
-		BaseURL:        &explicitEmpty,
 		AdvancedCustom: &rawConfig,
 		HeaderOverride: &explicitEmpty,
 		Proxy:          &explicitEmpty,
 	})
 	require.NoError(t, err)
 	require.NotNil(t, cleared.BaseURL)
-	require.Empty(t, *cleared.BaseURL)
+	require.Equal(t, server.URL, *cleared.BaseURL)
 	require.NotNil(t, cleared.HeaderOverride)
 	require.Empty(t, *cleared.HeaderOverride)
 	require.Empty(t, cleared.GetSetting().Proxy)
+	otherURL := "https://different.example"
+	_, err = buildAdvancedCustomModelPreviewChannel(fetchModelsRequest{ChannelID: savedChannel.Id, BaseURL: &otherURL})
+	require.ErrorContains(t, err, "save the new channel origin")
 
 	body, err := common.Marshal(req)
 	require.NoError(t, err)
@@ -311,7 +315,7 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
 	ctx.Request.Header.Set("Content-Type", "application/json")
-	FetchModels(ctx)
+	fetchModelsPreview(ctx, server.Client())
 
 	var response struct {
 		Success bool     `json:"success"`
@@ -388,10 +392,59 @@ func TestFetchModelsUsesSharedChannelFetchBehavior(t *testing.T) {
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
 	ctx.Request.Header.Set("Content-Type", "application/json")
 
-	FetchModels(ctx)
+	fetchModelsPreview(ctx, server.Client())
 
 	require.Equal(t, http.StatusOK, recorder.Code)
 	require.JSONEq(t, `{"success":true,"message":"","data":["claude-sonnet"]}`, recorder.Body.String())
+}
+
+func TestCustomOAuthDiscoveryReturnsOnlyFormMetadata(t *testing.T) {
+	const issuer = "https://identity.example/realm"
+	const document = `{"issuer":"` + issuer + `","authorization_endpoint":"` + issuer + `/auth","token_endpoint":"` + issuer + `/token","scopes_supported":["openid","provider-extra"],"unrelated":"fixture-private"}`
+	for _, tc := range []struct {
+		name string
+		body string
+		code int
+		ok   bool
+	}{
+		{"form metadata", document, http.StatusOK, true},
+		{"other document", `{"note":"fixture-private"}`, http.StatusOK, false},
+		{"upstream error", `fixture-private`, http.StatusForbidden, false},
+		{"different issuer", strings.Replace(document, issuer, "https://elsewhere.example", 1), http.StatusOK, false},
+		{"oversized document", document + strings.Repeat(" ", 128<<10), http.StatusOK, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: oauthDiscoveryTestTransport(func(request *http.Request) (*http.Response, error) {
+				assert.Equal(t, issuer+oidcDiscoverySuffix, request.URL.String())
+				return &http.Response{StatusCode: tc.code, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})}
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/api/custom-oauth-provider/discovery", strings.NewReader(`{"issuer_url":"`+issuer+`"}`))
+			fetchCustomOAuthDiscovery(ctx, client)
+			assert.NotContains(t, recorder.Body.String(), "fixture-private")
+			assert.NotContains(t, recorder.Body.String(), "provider-extra")
+			var result struct {
+				Success bool `json:"success"`
+				Data    struct {
+					Discovery struct {
+						TokenEndpoint string `json:"token_endpoint"`
+					} `json:"discovery"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &result))
+			assert.Equal(t, tc.ok, result.Success)
+			if tc.ok {
+				assert.Equal(t, issuer+"/token", result.Data.Discovery.TokenEndpoint)
+			}
+		})
+	}
+}
+
+type oauthDiscoveryTestTransport func(*http.Request) (*http.Response, error)
+
+func (transport oauthDiscoveryTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
 }
 
 func TestFetchNewAPIModelsUsesOpenAIContract(t *testing.T) {

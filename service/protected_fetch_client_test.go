@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 
@@ -15,6 +18,57 @@ import (
 )
 
 type staticSSRFResolver map[string][]net.IPAddr
+
+func TestManagementDiscoveryUsesOnlyValidatedDirectHTTPS(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/unexpected", http.StatusFound)
+			return
+		}
+		if r.URL.Path != "/allowed" {
+			t.Error("unexpected upstream request")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	const approved = "8.8.8.8"
+	client := newManagementDiscoveryHTTPClient(staticSSRFResolver{
+		"approved.example": {{IP: net.ParseIP(approved)}},
+		"mixed.example":    {{IP: net.ParseIP(approved)}, {IP: net.ParseIP("10.0.0.2")}},
+	}, func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address != approved+":443" {
+			t.Errorf("unexpected outbound address %s", address)
+			return nil, errors.New("unexpected outbound address")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	})
+	// A trusted test certificate with a deliberate hostname mismatch must fail.
+	transport := client.Transport.(managementDiscoveryTransport).Transport
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+	_, err := client.Get("https://approved.example/allowed")
+	var hostnameErr x509.HostnameError
+	require.ErrorAs(t, err, &hostnameErr)
+	transport.CloseIdleConnections()
+	// Only the TLS fixture gets a fixed verified name; URL policy is unchanged.
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots, ServerName: "example.com"}
+	for _, path := range []string{"allowed", "redirect"} {
+		resp, err := client.Get("https://approved.example/" + path)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		if path == "redirect" {
+			require.Equal(t, http.StatusFound, resp.StatusCode)
+		} else {
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+		}
+	}
+	for _, target := range []string{"http://approved.example/", "https://mixed.example/", "https://127.0.0.1/", "https://approved.example:12345/"} {
+		resp, err := client.Get(target)
+		require.Error(t, err)
+		require.Nil(t, resp)
+	}
+}
 
 func (r staticSSRFResolver) LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error) {
 	if ips, ok := r[host]; ok {

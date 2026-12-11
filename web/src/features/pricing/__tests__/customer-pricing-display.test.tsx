@@ -89,7 +89,7 @@ describe('customer pricing display', () => {
     ).toBeVisible()
   })
 
-  it('shows agency input/output prices in both card and table, not ordinary group prices', () => {
+  it('shows agency input/output prices in both card and table without a savings badge', () => {
     const card = render(
       <ModelCard
         model={customer}
@@ -101,7 +101,7 @@ describe('customer pricing display', () => {
     expect(within(card.container).getByText('$10.8')).toBeInTheDocument()
     expect(within(card.container).getByText('$4').tagName).toBe('DEL')
     expect(within(card.container).getByText('$12').tagName).toBe('DEL')
-    expect(within(card.container).getByText('Save 10%')).toBeVisible()
+    expect(within(card.container).queryByText(/^Save /)).not.toBeInTheDocument()
     expect(within(card.container).queryByText('$8')).not.toBeInTheDocument()
     card.unmount()
     render(<PricingTable models={[customer]} selectedGroup='default' />)
@@ -110,6 +110,7 @@ describe('customer pricing display', () => {
     expect(screen.queryByText('$8')).not.toBeInTheDocument()
     expect(screen.getByText('4').tagName).toBe('DEL')
     expect(screen.getByText('12').tagName).toBe('DEL')
+    expect(screen.queryByText(/^Save /)).not.toBeInTheDocument()
   })
 
   it.each([10000, 12500])(

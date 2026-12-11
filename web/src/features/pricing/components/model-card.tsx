@@ -54,7 +54,7 @@ import {
 import { OfficialPrice } from '../ops-list-prices/official-price'
 import { getOfficialRows } from '../ops-list-prices/official-price-data'
 import type { PricingModel, TokenUnit } from '../types'
-import { AgencyDiscountBadge, AgencyPriceAmount } from './agency-price'
+import { AgencyPriceAmount } from './agency-price'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
 import { ModelPerfBadge, type ModelPerfBadgeData } from './model-perf-badge'
 import { VideoTokenMatrixPricing } from './video-token-matrix-pricing'
@@ -351,7 +351,6 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
 
       <div className='mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm sm:mt-3'>
         {priceSummary}
-        {baseline && <AgencyDiscountBadge salesBps={props.model.sales_bps} />}
       </div>
 
       {catalogMetadata && (

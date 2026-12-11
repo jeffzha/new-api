@@ -43,7 +43,7 @@ import {
 import { OfficialPrice } from '../ops-list-prices/official-price'
 import { getOfficialRows } from '../ops-list-prices/official-price-data'
 import type { PricingModel, TokenUnit } from '../types'
-import { AgencyDiscountBadge, AgencyPriceAmount } from './agency-price'
+import { AgencyPriceAmount } from './agency-price'
 import { VideoTokenMatrixPricing } from './video-token-matrix-pricing'
 
 export type ModelPriceCellOptions = {
@@ -109,9 +109,6 @@ export function ModelPriceCell(props: {
     ]
   )
   const baseline = getDiscountBaseline(props.model)
-  const discountBadge = baseline && (
-    <AgencyDiscountBadge salesBps={props.model.sales_bps} />
-  )
   let metrics: Array<{ label: string; value: string; standard?: string }>
   if (getOfficialRows(props.model)) {
     return (
@@ -126,18 +123,15 @@ export function ModelPriceCell(props: {
   }
   if (providerVideoPricing) {
     return (
-      <div className='space-y-1.5'>
-        <VideoTokenMatrixPricing
-          pricing={providerVideoPricing}
-          groupRatio={getDynamicDisplayGroupRatio(
-            props.model,
-            options.selectedGroup
-          )}
-          compareStandard={Boolean(baseline)}
-          variant='summary'
-        />
-        {discountBadge}
-      </div>
+      <VideoTokenMatrixPricing
+        pricing={providerVideoPricing}
+        groupRatio={getDynamicDisplayGroupRatio(
+          props.model,
+          options.selectedGroup
+        )}
+        compareStandard={Boolean(baseline)}
+        variant='summary'
+      />
     )
   }
   const videoPricing = getVideoPricingTable(props.model)
@@ -178,7 +172,6 @@ export function ModelPriceCell(props: {
             / {row.rule === 'second' ? t('s') : t('request')}
           </span>
         ))}
-        {discountBadge}
       </span>
     )
   }
@@ -386,7 +379,6 @@ export function ModelPriceCell(props: {
           </span>
         ))}
       </span>
-      {discountBadge}
       <span
         className='text-muted-foreground block text-xs font-normal break-words whitespace-normal sm:truncate'
         title={caption}

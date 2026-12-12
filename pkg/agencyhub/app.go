@@ -364,6 +364,9 @@ func (a *App) agencySchemaStatus() (gin.H, error) {
 			missingIndexes = append(missingIndexes, "idx_agency_ops_state_due")
 		}
 	}
+	if err := model.ValidateDomesticCommissionClaims(a.db); err != nil {
+		missingIndexes = append(missingIndexes, "agency_hub_domestic_commission_claims")
+	}
 	for _, spec := range []struct {
 		item  any
 		index string
@@ -401,7 +404,7 @@ func (a *App) agencyCapabilities() gin.H {
 }
 
 func (a *App) agencyBacklogStatus(ctx context.Context) (gin.H, error) {
-	statuses := []string{"pending", "retry", "claimed", "poison"}
+	statuses := []string{"pending", "retry", "claimed", "poison", model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry, model.DomesticCommissionDeliveryClaimed}
 	deliveries := gin.H{}
 	for _, status := range statuses {
 		var count int64

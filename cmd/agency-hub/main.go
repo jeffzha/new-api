@@ -56,6 +56,25 @@ func run() error {
 		common.SysLog("Agency Hub writer fence migration completed")
 		return nil
 	}
+	if command == "prepare-domestic-commission" {
+		if os.Getenv("OPS_GATEWAY_ID") != "gateway-production" {
+			return errors.New("domestic commission preparation requires the exact domestic gateway")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		db := model.DB.WithContext(ctx)
+		return db.Transaction(func(tx *gorm.DB) error {
+			if tx.Dialector.Name() == "postgres" {
+				if err := tx.Exec("SET LOCAL lock_timeout = '500ms'; SET LOCAL statement_timeout = '8s'").Error; err != nil {
+					return err
+				}
+				if err := tx.Exec("SELECT pg_advisory_xact_lock(72432027)").Error; err != nil {
+					return err
+				}
+			}
+			return model.PrepareDomesticCommissionClaims(tx)
+		})
+	}
 	if command == "migrate-consumer-prefix" {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()

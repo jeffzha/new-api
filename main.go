@@ -242,6 +242,24 @@ func main() {
 		}()
 	}
 	service.StartAgencyCommandWorker(commandWorkerCtx)
+	commissionSource, err := service.StartConfiguredDomesticCommissionSource()
+	if err != nil {
+		common.SysError("domestic commission source listener disabled: " + err.Error())
+	}
+	if commissionSource != nil {
+		go func() {
+			if err := <-commissionSource.Errors(); err != nil {
+				common.SysError("domestic commission source listener stopped: " + err.Error())
+			}
+		}()
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			if err := commissionSource.Shutdown(ctx); err != nil {
+				common.SysError("domestic commission source shutdown: " + err.Error())
+			}
+		}()
+	}
 
 	// Realign historical agency charges whose usage record still disagrees with
 	// the funding the wallet paid. Opt-in, idempotent and audited: it keeps every
@@ -429,6 +447,14 @@ func InitResources() error {
 	if err != nil {
 		common.FatalLog("failed to initialize database: " + err.Error())
 		return err
+	}
+	if model.DomesticCommissionPlanningEnabled() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		err := model.ValidateDomesticCommissionClaims(model.DB.WithContext(ctx))
+		cancel()
+		if err != nil {
+			return fmt.Errorf("domestic commission settlement schema is not ready: %w", err)
+		}
 	}
 	if err = authz.Init(model.DB); err != nil {
 		common.FatalLog("failed to initialize authorization: " + err.Error())

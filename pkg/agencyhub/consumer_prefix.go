@@ -25,7 +25,7 @@ func (a *App) WarmConsumerPrefixes(ctx context.Context) error {
 	err := a.db.WithContext(ctx).Table((model.AgencyBillingOutbox{}).TableName()+" AS outbox").
 		Select("outbox.user_id, MIN(outbox.money_seq) AS money_seq").
 		Joins("JOIN "+(model.AgencyEventDelivery{}).TableName()+" AS delivery ON delivery.event_id=outbox.event_id").
-		Where("delivery.status IN ? AND outbox.money_seq>1", []string{"pending", "retry"}).
+		Where("delivery.status IN ? AND outbox.money_seq>1", []string{"pending", "retry", model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry}).
 		Group("outbox.user_id").Limit(128).Scan(&targets).Error
 	if err != nil {
 		return err

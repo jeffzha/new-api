@@ -249,7 +249,7 @@ func (a *App) processBillingPayloadWithLease(ctx context.Context, event agencyco
 		var current model.AgencyEventDelivery
 		if err := model.AgencyLockForUpdate(tx).Where(
 			"id = ? AND status = ? AND lease_owner = ? AND lease_token = ? AND lease_until >= ?",
-			delivery.ID, "claimed", delivery.LeaseOwner, delivery.LeaseToken, time.Now().Unix(),
+			delivery.ID, delivery.Status, delivery.LeaseOwner, delivery.LeaseToken, time.Now().Unix(),
 		).First(&current).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return errors.New("agency event delivery lease lost")
@@ -342,6 +342,11 @@ func (a *App) processBillingEventTx(tx *gorm.DB, event agencycontract.BillingEve
 	if isCorrection && len(event.Components) > 1 {
 		return errors.New("multi component billing corrections are not supported")
 	}
+	assigned, err := model.DomesticCommissionAssigned(tx, event)
+	if err != nil {
+		return err
+	}
+	commissionEnabled = commissionEnabled && !assigned
 	amount := int64(0)
 	if !isFundingOnly {
 		baseline := correctionUsageBaseline{}
@@ -393,7 +398,7 @@ func (a *App) processBillingEventTx(tx *gorm.DB, event agencycontract.BillingEve
 	}
 	commissionAmountPending := event.CommissionAmountMicros > 0 || event.ReversedCommissionAmountMicros > 0 ||
 		(isCorrection && event.CommissionEligible)
-	if !commissionEnabled && event.AgencyID != nil && event.CommissionEligible && commissionAmountPending && !isFundingOnly {
+	if !commissionEnabled && !assigned && event.AgencyID != nil && event.CommissionEligible && commissionAmountPending && !isFundingOnly {
 		if err := a.ensureCommissionJobTx(tx, event, payload, payloadHash, now); err != nil {
 			return err
 		}
@@ -455,8 +460,14 @@ func (a *App) processCommissionJobTx(tx *gorm.DB, job *model.AgencyCommissionJob
 			return err
 		}
 	}
+	assigned, err := model.DomesticCommissionAssigned(tx, event)
+	if err != nil {
+		return err
+	}
 	amount := int64(0)
-	if event.SchemaVersion == agencycontract.ComponentSchemaVersion && len(event.Components) > 0 {
+	if assigned {
+		return errors.New("assigned domestic commission cannot have a Gateway commission job")
+	} else if event.SchemaVersion == agencycontract.ComponentSchemaVersion && len(event.Components) > 0 {
 		for _, component := range event.Components {
 			part, err := a.projectBillingComponentMode(tx, agencycontract.ComponentEvent(event, component), component.ComponentID, now, false, true)
 			if err != nil {
@@ -1444,6 +1455,18 @@ func (a *App) createWithdrawal(c *gin.Context) {
 	identity := currentIdentity(c)
 	var withdrawal model.AgencyWithdrawal
 	err := model.AgencyOpsTransaction(a.db, func(tx *gorm.DB) error {
+		// A request admitted by middleware before a writer change must not
+		// create an order after that change commits. Lock before the account,
+		// like the delegated create path.
+		if retainedOpsWithdrawalsEnabled() {
+			var writer model.AgencyOpsWriterState
+			if err := model.AgencyLockForUpdate(tx).First(&writer, 1).Error; err != nil {
+				return err
+			}
+			if writer.Mode != model.AgencyWriterSourcePrimary && writer.Mode != model.AgencyWriterShadow && writer.Mode != model.AgencyWriterRolledBack {
+				return errors.New("source financial writer inactive")
+			}
+		}
 		var account model.AgencyWithdrawalAccount
 		if model.AgencyLockForUpdate(tx).Where("id = ? AND agency_id = ? AND status = ?", accountID, agency.ID, "active").First(&account).Error != nil {
 			return errors.New("withdrawal account is invalid")

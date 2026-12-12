@@ -81,6 +81,9 @@ func MigrateAgency(db *gorm.DB) error {
 	if err := migrateAgencyComponentIdentities(db); err != nil {
 		return err
 	}
+	if err := PrepareDomesticCommissionClaims(db); err != nil {
+		return err
+	}
 	// A user can have multiple historical failed/cancelled attempts. Active
 	// jobs are serialized under the core user row lock, not by (user,status):
 	// that old uniqueness constraint made a second cancellation impossible.

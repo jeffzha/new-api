@@ -53,6 +53,29 @@
 
 ## 自动校验与约束范围
 
+### 2026-12-10 国内产品代理商佣金逐笔归属（本地演练）
+
+- 国内聚合同区域共享代理商主库新增 `agency_hub_domestic_commission_claims`，主键为 `event_id`（PostgreSQL `agency_hub_domestic_commission_claims_pkey`、MySQL `PRIMARY`、SQLite 表主键）。一笔已提交的人民币 v2 原结算事件只能绑定一次归属；日志库、OPS 库不执行此结构。
+- 定义见 `model/agency_domestic_commission_claim.go` 和 `model/agency_domestic_commission_schema.go`。`MigrateAgency` 补建缺失的表与三个保护触发器，Hub readiness 验证主键和触发器；冲突阻断，不能重建或降级来绕过旧 Hub 的账本写入保护。此准备只增结构；创建归属仍要求独立启用判断与逐笔证据。本地演练没有公开 API、自动认领或付款入口。
+- 真实 SQLite 3.50.4、MySQL 8.4.8、PostgreSQL 16.16 上以 `go test -p 2 ./pkg/agencyhub -run TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects -v -count=1` 验证旧结构升级、重复准备、归属回滚与旧式写入阻断。MySQL/PostgreSQL 另外核对原结算及后续退款的持久化版本；SQLite 的普通业务功能不变，缺少行锁时明确拒绝源端锁定核对。
+- 验证仅在本机隔离测试库，未向正式分支提交、未推送、未部署、未开启接管；目标数据库无新增、跳过或索引就绪回执。将来发布需验证完整触发器定义、旧 writer 与候选共存，并单独核对资金、在途付款与余额快照读取方。
+
+#### 2026-12-11 首笔结算前选定与旧程序共库（本地修复）
+
+- 取代结算后的可写认领命令：`cmd/agency-commission-claim` 默认只读预检，显式 apply 只允许登记尚处于 reserved/submitted 的准确 charge、user、冻结单层 agency、租户/收款分销商绑定的复核哈希、版本和最多24小时有效窗。已结算事件只能诊断，不能事后改归属；关闭登记开关不撤销已提交计划。
+- 新增 `agency_hub_domestic_commission_plans`，主键 `charge_id`；归属表新增唯一 B-tree `uidx_agency_dcc_charge(charge_id)`，无前缀、表达式、过滤条件。两表均归国内共享代理商主库，支持 SQLite/MySQL/PostgreSQL，OPS 库和日志库不执行。索引由模型和 `PrepareDomesticCommissionClaims` 定义、补建并读取实际目录校验；冲突定义阻断，重复准备只校验跳过。
+- `agency_dcp_assign_source` 在原始 billing_outbox 插入的同一个结算事务中，核对已提交计划、原 journal/operation、CNY/v2/success/正佣金/单层及有效窗后写唯一归属。因此旧版 producer 也不能绕过已登记选择。原结算失败或回滚，归属、outbox、delivery 一起回滚；未选、过期、不合资格业务保留原路径。原始事件正文、哈希、资金分摊和普通扣款计算未变。
+- 共8项触发器：claims 与 plans 各自禁止 UPDATE/DELETE（4项），原 outbox 结算归属（1项），旧佣金 ledger INSERT 防重复（1项），delivery INSERT 路由与 UPDATE 防降级（2项）。定义全文、所属表、执行时机及启用状态均在 readiness 校验。已选原结算及退款进入 commission_pending/retry/claimed；兼容消费者完成真实事实回执，旧消费者只继续原 pending/retry/claimed，不伪造成功、不删除原事件。
+- 启用顺序：先在零流量候选核验实际运行角色的原表权限及 claims INSERT/SELECT、plans SELECT、触发器执行权限，再串行准备结构和索引，验收兼容消费者职责及原账接口，最后开放受保护操作端的逐笔登记。不能让普通HTTP启动反复建触发器/索引，也不能让无权限的角色先承接流量。`AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED` 默认不启用，且限 `OPS_GATEWAY_ID=gateway-production`。
+- 回退先停止新增登记；已选业务必须保留至少一个已验收兼容消费者和原账查单/凭证补录入口，直至原单及后续退款处理完成。旧HTTP/普通worker可以继续运行；不能删除触发器、计划/归属、原账和旧快照来全退到不识别归属的金融worker。本地证明旧程序能继续普通佣金，不代表可以停掉兼容任务。
+- 本地实测：SQLite3.50.4、MySQL8.4.8、PostgreSQL16.16 的新建/旧结构升级/连续准备、错误触发器和同名错误索引拒绝、原事务回滚、幂等登记与结算、部分退款和兼容重试通过。另从正式聚合基线 `8a2cb62e2673b00950c879f56f9813a565afeedb` 构建未改生产代码的旧结算/退款/worker，与候选共用隔离PG，验证旧事务先建立读取快照、登记锁超时后无残留、关闭登记后旧结算/退款仍保留归属、旧worker不领取选中事件且正常完成普通佣金及同用户后续业务。源码、命令和完整日志保留在本机受保护交接目录；尚无线上角色权限/索引/触发器就绪证明，未部署、未启用、未真实汇款。
+
+#### 2026-12-12 版本化发布准备
+
+- 从本次提交构建 `cmd/agency-hub`，使用受保护的国内主库配置运行 `agency-hub prepare-domestic-commission`。命令拒绝非 `gateway-production`，仅准备并校验上述两表、唯一索引与8项触发器；不运行全量代理商迁移、不登记计划、不启动消费任务。PostgreSQL 持有独立维护锁 `72432027`，事务锁等待500毫秒、语句8秒、命令上下文10秒；超时应先查实际目录，不能删除结构或暂停客户请求。
+- 本地真实 PostgreSQL16.16 连续准备两次、旧业务表全行哈希保持、计划和归属为空及竞争DDL锁短超时已验证。发布时仍须独立读取目标库索引与完整触发器定义、运行角色权限，并保存实际创建与跳过项；本地记录不替代生产回执。
+- 一期发布仅国内单级CNY单笔原结算，不包含普通多级佣金component key或多级退款排序变更。结算前登记、OPS新受理保持默认关闭；旧佣金快照、原始金融事实及已有同步继续。能力部署不代表历史财务差额已经核销、全量接管或磁盘回收。
+
 ### 2026-12-08 历史充值来源关联（国内已发布，历史关联逐笔执行）
 
 - 国内同区域共享主库新增 `agency_hub_recharge_provenance`，只关联已核验充值和旧期初资金批次，不改余额、原资金桶、扣费流水、佣金或付款事件；日志库和 OPS 库不适用。

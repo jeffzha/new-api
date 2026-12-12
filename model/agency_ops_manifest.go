@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -207,6 +208,12 @@ func TransitionAgencyOpsWriter(ctx context.Context, db *gorm.DB, commandID, targ
 			return nil
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
+		}
+		// OPS can no longer issue these transitions for the domestic product,
+		// but an older OPS instance may already have leased one. Reject a new
+		// change on the Gateway too, while still returning committed receipts.
+		if os.Getenv("OPS_GATEWAY_ID") == "gateway-production" && (target == AgencyWriterDraining || target == AgencyWriterOpsSingle) {
+			return errors.New("domestic_commission_handoff_not_ready")
 		}
 		if state.FenceVersion != expectedFence {
 			return errors.New("writer fence version conflict")

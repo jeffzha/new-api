@@ -120,6 +120,7 @@ func TestOpsExtensionsAcrossDatabases(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, 8100, quote.SettlementBPS)
 			runOpsWithdrawalLifecycle(t, app, int64(root.Id), agency.ID)
+			runRetainedOpsWithdrawalLifecycle(t, app, int64(root.Id), agency.ID)
 			runOpsIdentityLifecycle(t, app, int64(root.Id), agency.ID)
 		})
 	}
@@ -221,4 +222,127 @@ func runOpsWithdrawalLifecycle(t *testing.T, app *App, root, agency int64) {
 	var count int64
 	require.NoError(t, app.db.Model(&model.AgencyWithdrawalPaymentReference{}).Count(&count).Error)
 	assert.EqualValues(t, 1, count)
+}
+
+func runRetainedOpsWithdrawalLifecycle(t *testing.T, app *App, root, agency int64) {
+	t.Helper()
+	t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+	var account model.AgencyWithdrawalAccount
+	require.NoError(t, app.db.Where("agency_id = ?", agency).First(&account).Error)
+	create := OpsWithdrawalCommand{RootID: root, AgencyID: agency, AccountID: account.ID, AccountVersion: 1,
+		AmountMicros: 2000000, Currency: "CNY", CommandID: "retained-create"}
+	_, err := ApplyOpsWithdrawal(app.db, create, app.config)
+	require.NoError(t, err)
+	var w model.AgencyWithdrawal
+	require.NoError(t, app.db.Where("agency_id = ? AND status = ?", agency, "submitted").First(&w).Error)
+	var state model.AgencyOpsWriterState
+	require.NoError(t, app.db.First(&state, 1).Error)
+	transition := func(id, target string, evidence map[string]any) {
+		t.Helper()
+		var err error
+		state, err = model.TransitionAgencyOpsWriter(t.Context(), app.db, id, target, state.FenceVersion,
+			"isolated fixture only", evidence, model.AgencyOpsDeliveryHealth{})
+		require.NoError(t, err)
+	}
+	transition("retained-shadow", model.AgencyWriterShadow, map[string]any{"fixture": true})
+	// Seed the receipt an older deployment could have committed. The domestic
+	// executor now blocks new transitions while commission ownership is open.
+	t.Setenv("OPS_GATEWAY_ID", "isolated-other-gateway")
+	transition("retained-draining", model.AgencyWriterDraining, map[string]any{"fixture": true})
+	apply := func(c OpsWithdrawalAction) (map[string]any, error) {
+		return ApplyOpsWithdrawalAction(app.db, c, app.config)
+	}
+	cmd := OpsWithdrawalAction{RootID: root, AgencyID: agency, WithdrawalID: w.ID, ExpectedVersion: 1,
+		ActorKey: "local:reviewer", CommandID: "retained-review", Target: "reviewing", Reason: "fixture"}
+	t.Setenv("AGENCY_HUB_RETAINED_WITHDRAWALS_ENABLED", "true")
+	_, err = apply(cmd)
+	require.ErrorContains(t, err, "source financial writer inactive")
+	// Freeze an exact original-order identity into the immutable cutover receipt.
+	require.NoError(t, app.db.Model(&w).Update("created_at_ms", w.CreatedAtMS-10000).Error)
+	transition("retained-single", model.AgencyWriterOpsSingle, map[string]any{
+		"retainedWithdrawalsV1": map[string]any{stringID(w.ID): map[string]any{
+			"agencyId": stringID(agency), "requestNo": w.RequestNo, "currency": "CNY", "amountMicros": "2000000",
+		}},
+	})
+	t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+	t.Setenv("AGENCY_HUB_RETAINED_WITHDRAWALS_ENABLED", "false")
+	_, err = apply(cmd)
+	require.ErrorContains(t, err, "source financial writer inactive")
+	t.Setenv("AGENCY_HUB_RETAINED_WITHDRAWALS_ENABLED", "true")
+	create.CommandID = "retained-no-new-orders"
+	_, err = ApplyOpsWithdrawal(app.db, create, app.config)
+	require.ErrorContains(t, err, "source financial writer inactive")
+	// Invoke the handler after its middleware would have admitted the request.
+	// It must check the new writer inside the withdrawal transaction as well.
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/agency/api/v1/withdrawals",
+		strings.NewReader(`{"currency_code":"CNY","amount_micros":"10000","account_id":"`+stringID(account.ID)+`"}`))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	ctx.Set("agency_identity", &Identity{ActorType: ActorTypeRoot, ActorID: root, AgencyID: &agency})
+	app.createWithdrawal(ctx)
+	require.Equal(t, http.StatusUnprocessableEntity, recorder.Code, recorder.Body.String())
+	require.Contains(t, recorder.Body.String(), "source financial writer inactive")
+	wrongAgency := cmd
+	wrongAgency.AgencyID++
+	_, err = apply(wrongAgency)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	t.Setenv("OPS_GATEWAY_ID", "different-gateway")
+	_, err = apply(cmd)
+	require.ErrorContains(t, err, "source financial writer inactive")
+	t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+	stateRow := app.db.Model(&model.AgencyOpsWriterState{}).Where("id = ?", state.ID)
+	require.NoError(t, stateRow.Update("fence_version", state.FenceVersion+1).Error)
+	_, err = apply(cmd)
+	require.ErrorContains(t, err, "source financial writer inactive")
+	require.NoError(t, stateRow.Update("fence_version", state.FenceVersion).Error)
+	orderRow := app.db.Model(&model.AgencyWithdrawal{}).Where("id = ?", w.ID)
+	require.NoError(t, orderRow.Update("request_no", "different-order").Error)
+	_, err = apply(cmd)
+	require.ErrorContains(t, err, "source financial writer inactive")
+	require.NoError(t, orderRow.Update("request_no", w.RequestNo).Error)
+	var balance model.AgencyCommissionBalance
+	require.NoError(t, app.db.Where("agency_id = ?", agency).First(&balance).Error)
+	balanceRow := app.db.Model(&model.AgencyCommissionBalance{}).Where("id = ?", balance.ID)
+	require.NoError(t, balanceRow.Update("locked_micros", 1).Error)
+	_, err = apply(cmd)
+	require.ErrorContains(t, err, "source financial writer inactive")
+	require.NoError(t, balanceRow.Update("locked_micros", balance.LockedMicros).Error)
+	for _, target := range []string{"reviewing", "approved", "paying", "payment_unknown"} {
+		cmd.Target, cmd.CommandID = target, "retained-"+target
+		_, err = apply(cmd)
+		require.NoError(t, err)
+		cmd.ExpectedVersion++
+	}
+	unsafeRetry := cmd
+	unsafeRetry.CommandID, unsafeRetry.Target, unsafeRetry.ExpectedVersion = "retained-stale", "on_hold", cmd.ExpectedVersion-1
+	_, err = apply(unsafeRetry)
+	require.ErrorContains(t, err, "withdrawal version conflict")
+	unsafeRetry = cmd
+	unsafeRetry.CommandID, unsafeRetry.Target = "retained-retry-unproven", "approved"
+	_, err = apply(unsafeRetry)
+	require.ErrorContains(t, err, "structured bank evidence")
+	cmd.CommandID, cmd.Target = "retained-paid", "paid"
+	cmd.PaymentChannel, cmd.PaymentReference = "bank", "fixture-retained-confirmation"
+	result, err := apply(cmd)
+	require.NoError(t, err)
+	replay, err := apply(cmd)
+	require.NoError(t, err)
+	assert.Equal(t, "paid", result["record"].(map[string]any)["status"])
+	assert.Equal(t, "paid", replay["record"].(map[string]any)["status"])
+	tampered := cmd
+	tampered.PaymentReference = "different-reference"
+	_, err = apply(tampered)
+	require.ErrorContains(t, err, "withdrawal action identity conflict")
+	cmd.ExpectedVersion, cmd.CommandID = 1, "retained-not-listed"
+	cmd.WithdrawalID--
+	_, err = apply(cmd)
+	require.ErrorContains(t, err, "source financial writer inactive")
+	require.NoError(t, app.db.First(&balance, balance.ID).Error)
+	assert.Zero(t, balance.LockedMicros)
+	assert.EqualValues(t, 12000000, balance.PaidMicros)
+	assert.EqualValues(t, 88000000, balance.AvailableMicros)
+	var references int64
+	require.NoError(t, app.db.Model(&model.AgencyWithdrawalPaymentReference{}).Where("withdrawal_id = ?", w.ID).Count(&references).Error)
+	assert.EqualValues(t, 1, references)
 }

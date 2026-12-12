@@ -183,6 +183,8 @@ func (a *App) resolveReconciliationIssue(c *gin.Context) {
 				delivery.Status = "done"
 				delivery.ProcessedAt = &now
 			}
+			// The database routing trigger preserves the original commission
+			// owner even when a legacy repair requests pending here.
 			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "event_id"}}, DoNothing: true}).Create(&delivery).Error; err != nil {
 				return err
 			}

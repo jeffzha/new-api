@@ -2,6 +2,7 @@ package agencyhub
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -13,7 +14,238 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := reconciliationConcurrentDB(t, dialect)
+			// Restore the pre-claim schema and exercise the additive upgrade twice.
+			trigger := "DROP TRIGGER agency_dcc_block_ledger"
+			if dialect == "postgres" {
+				trigger += " ON " + (model.AgencyCommissionLedger{}).TableName()
+			}
+			require.NoError(t, db.Exec(trigger).Error)
+			ledger := (model.AgencyCommissionLedger{}).TableName()
+			noop := "CREATE TRIGGER agency_dcc_block_ledger BEFORE INSERT ON " + ledger + " FOR EACH ROW "
+			switch dialect {
+			case "postgres":
+				require.NoError(t, db.Exec(`CREATE FUNCTION local_commission_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$`).Error)
+				noop += "EXECUTE PROCEDURE local_commission_noop()"
+			case "mysql":
+				noop += "BEGIN SET @commission_noop=1; END"
+			default:
+				noop += "BEGIN SELECT 1; END"
+			}
+			require.NoError(t, db.Exec(noop).Error)
+			require.ErrorContains(t, model.ValidateDomesticCommissionClaims(db), "agency_dcc_block_ledger conflicts")
+			require.ErrorContains(t, model.PrepareDomesticCommissionClaims(db), "agency_dcc_block_ledger conflicts")
+			require.NoError(t, db.Exec(trigger).Error)
+			if dialect == "postgres" {
+				require.NoError(t, db.Exec(`DROP FUNCTION local_commission_noop()`).Error)
+			}
+			require.NoError(t, db.Migrator().DropTable(&model.DomesticCommissionPlan{}))
+			require.NoError(t, db.Migrator().DropTable(&model.DomesticCommissionClaim{}))
+			oldLedger := model.AgencyCommissionLedger{EventID: common.GetUUID(), ComponentID: "old", EntryType: "earned", AgencyID: 718392, CurrencyCode: "CNY", AmountMicros: 300}
+			require.NoError(t, db.Create(&oldLedger).Error)
+			for range 2 {
+				require.NoError(t, model.MigrateAgency(db))
+				require.NoError(t, model.ValidateDomesticCommissionClaims(db))
+			}
+			var persisted model.AgencyCommissionLedger
+			require.NoError(t, db.First(&persisted, oldLedger.ID).Error)
+			require.Equal(t, oldLedger, persisted)
+			// A same-named non-unique index must not silently pass readiness.
+			require.NoError(t, db.Migrator().DropIndex(&model.DomesticCommissionClaim{}, "uidx_agency_dcc_charge"))
+			require.NoError(t, db.Exec("CREATE INDEX uidx_agency_dcc_charge ON "+(model.DomesticCommissionClaim{}).TableName()+" (charge_id)").Error)
+			require.ErrorContains(t, model.ValidateDomesticCommissionClaims(db), "charge index is missing or conflicting")
+			require.ErrorContains(t, model.PrepareDomesticCommissionClaims(db), "charge index is missing or conflicting")
+			require.NoError(t, db.Migrator().DropIndex(&model.DomesticCommissionClaim{}, "uidx_agency_dcc_charge"))
+			for range 2 {
+				require.NoError(t, model.PrepareDomesticCommissionClaims(db))
+			}
+
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}))
+			tx := db.Begin()
+			require.NoError(t, tx.Error)
+			oldDB, oldRedis := model.DB, common.RedisEnabled
+			oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+			model.DB, common.RedisEnabled = tx, false
+			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
+			t.Cleanup(func() {
+				model.DB, common.RedisEnabled = oldDB, oldRedis
+				common.SetDatabaseTypes(oldMain, oldLog)
+				require.NoError(t, tx.Rollback().Error)
+			})
+			t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+			t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "false")
+			key := common.GetUUID()[:12]
+			agency := model.Agency{Code: key, DisplayName: "Local enrolled charge", InviteCode: key, Status: "active", Version: 1}
+			require.NoError(t, tx.Create(&agency).Error)
+			user := model.User{Username: key, AffCode: key, Status: common.UserStatusEnabled,
+				BillingMode: model.AgencyDurableBillingMode, FundingVersion: 1, Quota: 400}
+			require.NoError(t, tx.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: key, RemainQuota: 400, Status: common.TokenStatusEnabled}
+			require.NoError(t, tx.Create(&token).Error)
+			require.NoError(t, tx.Create(&model.AgencyFundingAccount{UserID: int64(user.Id), Version: 1}).Error)
+			require.NoError(t, model.RecordAgencyTopup(tx, int64(user.Id), "payment", key, "payment_callback", 400, 0))
+			reserve := func(label string) agencycontract.BillingEvent {
+				charge := key + "-" + label
+				snapshot := agencycontract.PricingSnapshot{AgencyID: agency.ID, BindingID: 1, CommissionEligible: true,
+					CurrencyCode: "CNY", QuotaPerUnit: "1000000", ExchangeRate: "1"}
+				_, err := model.TryReserveAgencyWalletAndTokenWithSnapshot(user.Id, token.Id, 100, token.Key, charge, 100, false, &snapshot)
+				require.NoError(t, err)
+				return agencycontract.BillingEvent{FinancialChargeID: charge, UserID: int64(user.Id), BusinessStatus: "success",
+					StandardQuota: 100, ChargedTotalQuota: 100, CommissionableQuota: 100, SettlementCostQuota: 60, TheoreticalCommissionQuota: 40,
+					Components: []agencycontract.BillingComponent{{ComponentID: "model", StandardQuota: 100, ChargedTotalQuota: 100,
+						CommissionableQuota: 100, SettlementCostQuota: 60, TheoreticalCommissionQuota: 40, CommissionEligible: true}}}
+			}
+			selected, ordinary, outside, cancelled := reserve("selected"), reserve("ordinary"), reserve("outside-window"), reserve("cancelled")
+			plan := model.DomesticCommissionPlan{ChargeID: selected.FinancialChargeID, UserID: selected.UserID, AgencyID: agency.ID,
+				EvidenceHash: model.AgencyComponentKey("review fixture"), CutoverVersion: 7, EffectiveAtMS: time.Now().Add(-time.Minute).UnixMilli(),
+				ExpiresAtMS: time.Now().Add(time.Hour).UnixMilli()}
+			enroll := func(plan model.DomesticCommissionPlan, apply bool) error {
+				return model.EnrollDomesticCommissionPlan(t.Context(), tx, plan, apply)
+			}
+			require.ErrorContains(t, enroll(plan, true), "disabled")
+			t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "true")
+			wrong := plan
+			wrong.AgencyID++
+			require.ErrorContains(t, enroll(wrong, true), "frozen single-level")
+			wrong = plan
+			wrong.ExpiresAtMS = time.Now().Add(-time.Second).UnixMilli()
+			require.ErrorContains(t, enroll(wrong, true), "unsettled and eligible")
+			t.Setenv("OPS_GATEWAY_ID", "gateway-overseas")
+			require.ErrorContains(t, enroll(plan, true), "disabled")
+			t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+			require.NoError(t, enroll(plan, false))
+			var count int64
+			require.NoError(t, tx.Model(&model.DomesticCommissionPlan{}).Count(&count).Error)
+			require.Zero(t, count)
+			require.NoError(t, enroll(plan, true))
+			require.NoError(t, enroll(plan, true))
+			wrong = plan
+			wrong.CutoverVersion++
+			require.ErrorContains(t, enroll(wrong, true), "committed review")
+			require.ErrorContains(t, tx.Transaction(func(y *gorm.DB) error {
+				return y.Model(&model.DomesticCommissionPlan{}).Where("charge_id = ?", plan.ChargeID).Update("cutover_version", 8).Error
+			}), "ownership is immutable")
+			future := plan
+			future.ChargeID, future.EffectiveAtMS = outside.FinancialChargeID, time.Now().Add(time.Minute).UnixMilli()
+			require.NoError(t, enroll(future, true))
+			cancelPlan := plan
+			cancelPlan.ChargeID = cancelled.FinancialChargeID
+			require.NoError(t, enroll(cancelPlan, true))
+			t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "false")
+			rolledBack := errors.New("rehearse rollback")
+			var original agencycontract.BillingEvent
+			require.ErrorIs(t, tx.Transaction(func(y *gorm.DB) error {
+				var err error
+				original, err = model.AgencyCommitWalletChargeTx(y, selected, token.Key)
+				require.NoError(t, err)
+				return rolledBack
+			}), rolledBack)
+			for _, target := range []any{&model.DomesticCommissionClaim{}, &model.AgencyBillingOutbox{}, &model.AgencyEventDelivery{}} {
+				require.NoError(t, tx.Model(target).Where("event_id = ?", original.EventID).Count(&count).Error)
+				require.Zero(t, count, "rolled back settlement must not publish ownership or financial facts: %T", target)
+			}
+			original, err := model.AgencyCommitWalletCharge(selected, token.Key)
+			require.NoError(t, err)
+			replay, err := model.AgencyCommitWalletCharge(selected, token.Key)
+			require.NoError(t, err)
+			assert.Equal(t, original, replay)
+			legacy, err := model.AgencyCommitWalletCharge(ordinary, token.Key)
+			require.NoError(t, err)
+			other, err := model.AgencyCommitWalletCharge(outside, token.Key)
+			require.NoError(t, err)
+			cancelled = agencycontract.BillingEvent{FinancialChargeID: cancelled.FinancialChargeID, UserID: cancelled.UserID, BusinessStatus: "cancelled"}
+			cancel, err := model.AgencyCommitWalletCharge(cancelled, token.Key)
+			require.NoError(t, err)
+			require.Equal(t, "cancelled", cancel.BillingStatus)
+			t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "true")
+			late := plan
+			late.ChargeID = legacy.FinancialChargeID
+			require.ErrorContains(t, enroll(late, true), "unsettled and eligible")
+			proof, err := agencycontract.CanonicalHash(original)
+			require.NoError(t, err)
+			var claim model.DomesticCommissionClaim
+			require.NoError(t, tx.Where("event_id = ?", original.EventID).Take(&claim).Error)
+			assert.Equal(t, model.DomesticCommissionClaim{EventID: original.EventID, ChargeID: plan.ChargeID, UserID: plan.UserID,
+				SourceHash: proof, EvidenceHash: plan.EvidenceHash, CutoverVersion: plan.CutoverVersion, EffectiveAtMS: plan.EffectiveAtMS}, claim)
+			require.NoError(t, tx.Model(&model.DomesticCommissionClaim{}).Count(&count).Error)
+			require.EqualValues(t, 1, count)
+			require.ErrorContains(t, tx.Transaction(func(y *gorm.DB) error { return y.Delete(&claim).Error }), "ownership is immutable")
+			require.ErrorContains(t, tx.Transaction(func(y *gorm.DB) error {
+				return y.Create(&model.AgencyCommissionLedger{EventID: original.EventID, ComponentID: "model",
+					EntryType: "earned", AgencyID: agency.ID, CurrencyCode: "CNY", AmountMicros: 40}).Error
+			}), "ownership is immutable")
+			refundInput := model.AgencyComponentRefundInput{UserID: original.UserID, ChargeID: plan.ChargeID,
+				ComponentID: "model", RefundID: "partial-after-selection", CumulativeQuota: 50, Reason: "fixture refund"}
+			refund, err := model.AgencyRefundWalletCharge(refundInput, token.Key)
+			require.NoError(t, err)
+			assert.EqualValues(t, 20, refund.ReversedCommissionAmountMicros)
+			refundReplay, err := model.AgencyRefundWalletCharge(refundInput, token.Key)
+			require.NoError(t, err)
+			assert.Equal(t, refund, refundReplay)
+			for _, event := range []agencycontract.BillingEvent{original, refund} {
+				var delivery model.AgencyEventDelivery
+				require.NoError(t, tx.Where("event_id = ?", event.EventID).Take(&delivery).Error)
+				require.Equal(t, model.DomesticCommissionDeliveryPending, delivery.Status)
+				require.ErrorContains(t, tx.Transaction(func(y *gorm.DB) error {
+					return y.Model(&model.AgencyEventDelivery{}).Where("id = ?", delivery.ID).Update("status", "pending").Error
+				}), "ownership is immutable")
+			}
+			// Rebuilding via the old producer's pending shape must not let an
+			// unmodified worker pick up the refund of an OPS-owned settlement.
+			require.NoError(t, tx.Where("event_id = ?", refund.EventID).Delete(&model.AgencyEventDelivery{}).Error)
+			require.NoError(t, tx.Create(&model.AgencyEventDelivery{EventID: refund.EventID, Status: "pending", NextRetryAt: time.Now().Unix(), CreatedAt: time.Now().Unix()}).Error)
+			var repaired model.AgencyEventDelivery
+			require.NoError(t, tx.Where("event_id = ?", refund.EventID).Take(&repaired).Error)
+			require.Equal(t, model.DomesticCommissionDeliveryPending, repaired.Status)
+			if dialect == "sqlite" {
+				require.ErrorContains(t, model.WithDomesticCommissionHead(t.Context(), tx, claim.EventID, func(model.DomesticCommissionHead) error {
+					t.Fatal("SQLite cannot provide the payout row lock")
+					return nil
+				}), "locking source transaction")
+			} else {
+				refundHash, err := agencycontract.CanonicalHash(refund)
+				require.NoError(t, err)
+				require.NoError(t, model.WithDomesticCommissionHead(t.Context(), tx, claim.EventID, func(head model.DomesticCommissionHead) error {
+					assert.Equal(t, claim, head.Claim)
+					assert.Equal(t, refund.JournalRevision, head.Revision)
+					assert.Equal(t, model.AgencyComponentKey(proof+refundHash), head.TimelineHash)
+					return nil
+				}))
+			}
+			app := New(tx, tx, Config{InstanceID: "compatible-consumer", FactProjectionEnabled: true, CommissionEnabled: true})
+			var delivery model.AgencyEventDelivery
+			require.NoError(t, tx.Where("event_id = ?", original.EventID).Take(&delivery).Error)
+			leasing, lease, err := app.claimDelivery(delivery)
+			require.NoError(t, err)
+			require.True(t, leasing)
+			delivery.Status, delivery.LeaseOwner, delivery.LeaseToken = model.DomesticCommissionDeliveryClaimed, app.config.InstanceID, lease
+			require.NoError(t, app.markDelivery(delivery, "retry", errors.New("fixture transient error")))
+			require.NoError(t, tx.Where("event_id = ?", original.EventID).Take(&delivery).Error)
+			require.Equal(t, model.DomesticCommissionDeliveryRetry, delivery.Status)
+			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id = ?", original.EventID).Update("next_retry_at", time.Now().Unix()).Error)
+			for range 2 {
+				require.NoError(t, app.RunConsumerOnce(t.Context(), 50))
+			}
+			for _, target := range []any{&model.AgencyCommissionLedger{}, &model.AgencyCommissionJob{}} {
+				require.NoError(t, tx.Model(target).Where("event_id IN ?", []string{original.EventID, refund.EventID}).Count(&count).Error)
+				assert.Zero(t, count)
+			}
+			require.NoError(t, tx.Model(&model.AgencySourceEvent{}).Where("event_id IN ? AND processing_status = 'done'",
+				[]string{original.EventID, refund.EventID, legacy.EventID, other.EventID, cancel.EventID}).Count(&count).Error)
+			assert.EqualValues(t, 4, count, "non-component cancellation may be skipped")
+			require.NoError(t, tx.Model(&model.AgencyUsageFact{}).Where("event_id = ?", original.EventID).Count(&count).Error)
+			assert.EqualValues(t, 1, count)
+			require.NoError(t, tx.Model(&model.AgencyCommissionLedger{}).Where("event_id IN ? AND entry_type = 'earned'", []string{legacy.EventID, other.EventID}).Count(&count).Error)
+			assert.EqualValues(t, 2, count)
+		})
+	}
+}
 
 // This crosses the real wallet transaction, immutable outbox, worker, reports
 // and refund transaction. It does not manufacture committed financial events.
@@ -138,8 +370,6 @@ func TestComponentGatewayRefundAndProjectionAcrossDialects(t *testing.T) {
 	}
 }
 
-// Reuse the real gateway lifecycle to verify evidence across all supported
-// dialects before and after each cumulative refund, including full fee refunds.
 func verifyComponentFundingEvidence(t *testing.T, app *App, chargeID string) {
 	t.Helper()
 	var operations []model.AgencyBillingOperation

@@ -360,7 +360,8 @@ func reconciliationEvidence(tx *gorm.DB, issue model.AgencyReconciliationIssue, 
 		if deliveryErr == nil {
 			v.check("delivery_id", stringID(delivery.ID), stringID(delivery.ID))
 			v.check("delivery_state", delivery.Status, delivery.Status)
-			validState := delivery.Status == "pending" || delivery.Status == "retry" || delivery.Status == "claimed" || delivery.Status == "done"
+			validState := delivery.Status == "pending" || delivery.Status == "retry" || delivery.Status == "claimed" || delivery.Status == "done" ||
+				delivery.Status == model.DomesticCommissionDeliveryPending || delivery.Status == model.DomesticCommissionDeliveryRetry || delivery.Status == model.DomesticCommissionDeliveryClaimed
 			v.check("delivery_state_valid", "true", strconv.FormatBool(validState))
 			if delivery.Status == "done" {
 				v.check("done_delivery_has_receipt", "true", strconv.FormatBool(receiptErr == nil))

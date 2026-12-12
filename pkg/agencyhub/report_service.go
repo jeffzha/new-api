@@ -1249,7 +1249,7 @@ func (a *App) customerProjectionMeta(ctx context.Context, userID int64) (gin.H, 
 	deliveryQuery := a.db.WithContext(ctx).Model(&model.AgencyEventDelivery{}).
 		Joins("JOIN "+outboxTable+" AS outbox ON outbox.event_id = "+(model.AgencyEventDelivery{}).TableName()+".event_id").
 		Where("outbox.user_id = ?", userID)
-	if err := deliveryQuery.Where((model.AgencyEventDelivery{}).TableName()+".status IN ?", []string{"pending", "retry", "claimed"}).Count(&pending).Error; err != nil {
+	if err := deliveryQuery.Where((model.AgencyEventDelivery{}).TableName()+".status IN ?", []string{"pending", "retry", "claimed", model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry, model.DomesticCommissionDeliveryClaimed}).Count(&pending).Error; err != nil {
 		return nil, err
 	}
 	if err := deliveryQuery.Where((model.AgencyEventDelivery{}).TableName()+".status = ?", "poison").Count(&poison).Error; err != nil {

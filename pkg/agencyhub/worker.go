@@ -231,6 +231,10 @@ func (a *App) runConsumerBatch(ctx context.Context, limit int) (int, error) {
 		limit = 100
 	}
 	now := time.Now().Unix()
+	if err := a.db.WithContext(ctx).Model(&model.AgencyEventDelivery{}).Where("status = ? AND lease_until < ?", model.DomesticCommissionDeliveryClaimed, now).
+		Updates(map[string]any{"status": model.DomesticCommissionDeliveryRetry, "next_retry_at": now}).Error; err != nil {
+		return 0, err
+	}
 	if err := a.db.WithContext(ctx).Model(&model.AgencyEventDelivery{}).Where("status = ? AND lease_until < ?", "claimed", now).
 		Updates(map[string]any{"status": "retry", "next_retry_at": now}).Error; err != nil {
 		return 0, err
@@ -246,14 +250,14 @@ func (a *App) runConsumerBatch(ctx context.Context, limit int) (int, error) {
 		Joins("JOIN "+outboxTable+" AS prior ON prior.event_id = waiting.event_id").
 		Where("prior.money_seq > 0").
 		Where("waiting.status IN ? OR (waiting.status IN ? AND waiting.next_retry_at > ?)",
-			[]string{"claimed", "poison"}, []string{"pending", "retry"}, now).
+			[]string{"claimed", model.DomesticCommissionDeliveryClaimed, "poison"}, []string{"pending", "retry", model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry}, now).
 		Group("prior.user_id")
 	var deliveries []billingDeliveryCandidate
 	if err := a.db.WithContext(ctx).Table(deliveryTable+" AS delivery").
 		Select("delivery.*, COALESCE(outbox.user_id, 0) AS user_id, COALESCE(outbox.money_seq, 0) AS money_seq, COALESCE(outbox.event_index, 0) AS event_index, COALESCE(outbox.event_kind, '') AS event_kind").
 		Joins("LEFT JOIN "+outboxTable+" AS outbox ON outbox.event_id = delivery.event_id").
 		Joins("LEFT JOIN (?) AS barrier ON barrier.user_id = outbox.user_id", barriers).
-		Where("delivery.status IN ? AND delivery.next_retry_at <= ?", []string{"pending", "retry"}, now).
+		Where("delivery.status IN ? AND delivery.next_retry_at <= ?", []string{"pending", "retry", model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry}, now).
 		Where("barrier.money_seq IS NULL OR outbox.money_seq = 0 OR outbox.money_seq < barrier.money_seq").
 		Order("COALESCE(outbox.money_seq, 0) ASC, delivery.next_retry_at ASC, delivery.id ASC").
 		Limit(limit).Scan(&deliveries).Error; err != nil {
@@ -293,7 +297,11 @@ func (a *App) runConsumerBatch(ctx context.Context, limit int) (int, error) {
 			blockedUsers[candidate.UserID] = true
 			continue
 		}
-		delivery.Status = "claimed"
+		if delivery.Status == model.DomesticCommissionDeliveryPending || delivery.Status == model.DomesticCommissionDeliveryRetry {
+			delivery.Status = model.DomesticCommissionDeliveryClaimed
+		} else {
+			delivery.Status = "claimed"
+		}
 		delivery.LeaseOwner = a.config.InstanceID
 		delivery.LeaseToken = leaseToken
 		if err := a.processDelivery(ctx, delivery); err != nil {
@@ -309,7 +317,11 @@ func (a *App) runConsumerBatch(ctx context.Context, limit int) (int, error) {
 func (a *App) claimDelivery(delivery model.AgencyEventDelivery) (bool, int64, error) {
 	now := time.Now().Unix()
 	token := time.Now().UnixNano()
-	result := a.db.Model(&model.AgencyEventDelivery{}).Where("id = ? AND status IN ? AND next_retry_at <= ?", delivery.ID, []string{"pending", "retry"}, now).Updates(map[string]any{"status": "claimed", "lease_owner": a.config.InstanceID, "lease_token": token, "lease_until": now + 60})
+	claimed := "claimed"
+	if delivery.Status == model.DomesticCommissionDeliveryPending || delivery.Status == model.DomesticCommissionDeliveryRetry {
+		claimed = model.DomesticCommissionDeliveryClaimed
+	}
+	result := a.db.Model(&model.AgencyEventDelivery{}).Where("id = ? AND status = ? AND next_retry_at <= ?", delivery.ID, delivery.Status, now).Updates(map[string]any{"status": claimed, "lease_owner": a.config.InstanceID, "lease_token": token, "lease_until": now + 60})
 	return result.RowsAffected == 1, token, result.Error
 }
 
@@ -398,6 +410,9 @@ func recordPoisonIssueTx(tx *gorm.DB, eventID string, deliveryErr error) error {
 
 func (a *App) markDeliveryTx(tx *gorm.DB, delivery model.AgencyEventDelivery, status string, deliveryErr error) error {
 	now := time.Now().Unix()
+	if status == "retry" && delivery.Status == model.DomesticCommissionDeliveryClaimed {
+		status = model.DomesticCommissionDeliveryRetry
+	}
 	updates := map[string]any{"status": status, "processed_at": nil, "last_error": "", "attempts": delivery.Attempts + 1, "lease_until": 0}
 	if status == "done" {
 		updates["processed_at"] = now
@@ -414,7 +429,7 @@ func (a *App) markDeliveryTx(tx *gorm.DB, delivery model.AgencyEventDelivery, st
 	if status == "poison" {
 		updates["next_retry_at"] = now + 3600
 	}
-	result := tx.Model(&model.AgencyEventDelivery{}).Where("id = ? AND status = ? AND lease_owner = ? AND lease_token = ?", delivery.ID, "claimed", delivery.LeaseOwner, delivery.LeaseToken).Updates(updates)
+	result := tx.Model(&model.AgencyEventDelivery{}).Where("id = ? AND status = ? AND lease_owner = ? AND lease_token = ?", delivery.ID, delivery.Status, delivery.LeaseOwner, delivery.LeaseToken).Updates(updates)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -458,5 +473,13 @@ func (a *App) RebuildDelivery(eventID string) error {
 		return err
 	}
 	now := time.Now().Unix()
-	return a.db.Create(&model.AgencyEventDelivery{EventID: eventID, Status: "pending", NextRetryAt: now, CreatedAt: now}).Error
+	var event agencycontract.BillingEvent
+	if err := common.Unmarshal([]byte(outbox.Payload), &event); err != nil {
+		return err
+	}
+	status, err := model.DomesticCommissionDeliveryStatus(a.db, event)
+	if err != nil {
+		return err
+	}
+	return a.db.Create(&model.AgencyEventDelivery{EventID: eventID, Status: status, NextRetryAt: now, CreatedAt: now}).Error
 }

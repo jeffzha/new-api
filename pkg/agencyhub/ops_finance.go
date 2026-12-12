@@ -150,6 +150,22 @@ func ApplyOpsWithdrawalAction(db *gorm.DB, input OpsWithdrawalAction, config Con
 			return err
 		}
 		var withdrawal model.AgencyWithdrawal
+		var writer model.AgencyOpsWriterState
+		if err := model.AgencyLockForUpdate(tx).First(&writer, 1).Error; err != nil {
+			return err
+		}
+		if retainedOpsWithdrawalsEnabled() && writer.Mode == model.AgencyWriterOpsSingle {
+			// Disabling an agency locks the agency before its withdrawals;
+			// source refunds lock the balance before holding withdrawals.
+			var agency model.Agency
+			if err := model.AgencyLockForUpdate(tx).Select("id").First(&agency, input.AgencyID).Error; err != nil {
+				return err
+			}
+			var balance model.AgencyCommissionBalance
+			if err := model.AgencyLockForUpdate(tx).Select("id").Where("agency_id = ? AND currency_code = ?", input.AgencyID, "CNY").First(&balance).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+		}
 		if err := model.AgencyLockForUpdate(tx).
 			Where("id = ? AND agency_id = ?", input.WithdrawalID, input.AgencyID).First(&withdrawal).Error; err != nil {
 			return err
@@ -163,12 +179,10 @@ func ApplyOpsWithdrawalAction(db *gorm.DB, input OpsWithdrawalAction, config Con
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		var writer model.AgencyOpsWriterState
-		if err := tx.First(&writer, 1).Error; err != nil {
-			return err
-		}
 		if writer.Mode != model.AgencyWriterSourcePrimary && writer.Mode != model.AgencyWriterShadow && writer.Mode != model.AgencyWriterRolledBack {
-			return errors.New("source financial writer inactive")
+			if err := requireRetainedOpsWithdrawal(tx, writer, withdrawal); err != nil {
+				return err
+			}
 		}
 		app := &App{db: tx, config: config}
 		var response map[string]any

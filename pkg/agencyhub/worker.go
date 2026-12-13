@@ -227,6 +227,10 @@ type billingDeliveryCandidate struct {
 }
 
 func (a *App) runConsumerBatch(ctx context.Context, limit int) (int, error) {
+	return a.runBillingDeliveryBatch(ctx, limit, false)
+}
+
+func (a *App) runBillingDeliveryBatch(ctx context.Context, limit int, selectedOnly bool) (int, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -235,9 +239,13 @@ func (a *App) runConsumerBatch(ctx context.Context, limit int) (int, error) {
 		Updates(map[string]any{"status": model.DomesticCommissionDeliveryRetry, "next_retry_at": now}).Error; err != nil {
 		return 0, err
 	}
-	if err := a.db.WithContext(ctx).Model(&model.AgencyEventDelivery{}).Where("status = ? AND lease_until < ?", "claimed", now).
-		Updates(map[string]any{"status": "retry", "next_retry_at": now}).Error; err != nil {
-		return 0, err
+	statuses := []string{model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry}
+	if !selectedOnly {
+		statuses = append(statuses, "pending", "retry")
+		if err := a.db.WithContext(ctx).Model(&model.AgencyEventDelivery{}).Where("status = ? AND lease_until < ?", "claimed", now).
+			Updates(map[string]any{"status": "retry", "next_retry_at": now}).Error; err != nil {
+			return 0, err
+		}
 	}
 	// A future retry, live claim or poison is a barrier only for its own user.
 	// Filter successors before LIMIT so a blocked account cannot crowd other
@@ -257,7 +265,7 @@ func (a *App) runConsumerBatch(ctx context.Context, limit int) (int, error) {
 		Select("delivery.*, COALESCE(outbox.user_id, 0) AS user_id, COALESCE(outbox.money_seq, 0) AS money_seq, COALESCE(outbox.event_index, 0) AS event_index, COALESCE(outbox.event_kind, '') AS event_kind").
 		Joins("LEFT JOIN "+outboxTable+" AS outbox ON outbox.event_id = delivery.event_id").
 		Joins("LEFT JOIN (?) AS barrier ON barrier.user_id = outbox.user_id", barriers).
-		Where("delivery.status IN ? AND delivery.next_retry_at <= ?", []string{"pending", "retry", model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry}, now).
+		Where("delivery.status IN ? AND delivery.next_retry_at <= ?", statuses, now).
 		Where("barrier.money_seq IS NULL OR outbox.money_seq = 0 OR outbox.money_seq < barrier.money_seq").
 		Order("COALESCE(outbox.money_seq, 0) ASC, delivery.next_retry_at ASC, delivery.id ASC").
 		Limit(limit).Scan(&deliveries).Error; err != nil {
@@ -289,7 +297,15 @@ func (a *App) runConsumerBatch(ctx context.Context, limit int) (int, error) {
 			continue
 		}
 		delivery := candidate.AgencyEventDelivery
-		claimed, leaseToken, err := a.claimDelivery(delivery)
+		claimCtx := context.Background()
+		claimCancel := func() {}
+		if selectedOnly {
+			// A stop can race the database commit. Finish this in-flight CAS
+			// with a short timeout, then stop before claiming any successor.
+			claimCtx, claimCancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		}
+		claimed, leaseToken, err := a.claimDeliveryContext(claimCtx, delivery)
+		claimCancel()
 		if err != nil {
 			return completed, err
 		}
@@ -304,7 +320,17 @@ func (a *App) runConsumerBatch(ctx context.Context, limit int) (int, error) {
 		}
 		delivery.LeaseOwner = a.config.InstanceID
 		delivery.LeaseToken = leaseToken
-		if err := a.processDelivery(ctx, delivery); err != nil {
+		processCtx := ctx
+		cancel := func() {}
+		if selectedOnly {
+			// Stop before the next claim, but finish the already claimed delivery
+			// synchronously within its 60-second lease. This lane never starts
+			// the full Hub background workers or leaves an unjoined goroutine.
+			processCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		}
+		err = a.processDelivery(processCtx, delivery)
+		cancel()
+		if err != nil {
 			blockedUsers[candidate.UserID] = true
 			common.SysError("agency event delivery failed: " + err.Error())
 			continue
@@ -315,67 +341,89 @@ func (a *App) runConsumerBatch(ctx context.Context, limit int) (int, error) {
 }
 
 func (a *App) claimDelivery(delivery model.AgencyEventDelivery) (bool, int64, error) {
+	return a.claimDeliveryContext(context.Background(), delivery)
+}
+
+func (a *App) claimDeliveryContext(ctx context.Context, delivery model.AgencyEventDelivery) (bool, int64, error) {
 	now := time.Now().Unix()
 	token := time.Now().UnixNano()
 	claimed := "claimed"
 	if delivery.Status == model.DomesticCommissionDeliveryPending || delivery.Status == model.DomesticCommissionDeliveryRetry {
 		claimed = model.DomesticCommissionDeliveryClaimed
 	}
-	result := a.db.Model(&model.AgencyEventDelivery{}).Where("id = ? AND status = ? AND next_retry_at <= ?", delivery.ID, delivery.Status, now).Updates(map[string]any{"status": claimed, "lease_owner": a.config.InstanceID, "lease_token": token, "lease_until": now + 60})
+	result := a.db.WithContext(ctx).Model(&model.AgencyEventDelivery{}).Where("id = ? AND status = ? AND next_retry_at <= ?", delivery.ID, delivery.Status, now).Updates(map[string]any{"status": claimed, "lease_owner": a.config.InstanceID, "lease_token": token, "lease_until": now + 60})
 	return result.RowsAffected == 1, token, result.Error
 }
 
 func (a *App) processDelivery(ctx context.Context, delivery model.AgencyEventDelivery) error {
+	markCtx := context.Background()
+	if delivery.Status == model.DomesticCommissionDeliveryClaimed {
+		markCtx = ctx
+	}
 	var outbox model.AgencyBillingOutbox
 	if err := a.db.WithContext(ctx).Where("event_id = ?", delivery.EventID).First(&outbox).Error; err != nil {
-		_ = a.markDelivery(delivery, "retry", err)
+		_ = a.markDeliveryContext(markCtx, delivery, "retry", err)
 		return err
 	}
 	var event agencycontract.BillingEvent
 	if err := common.Unmarshal([]byte(outbox.Payload), &event); err != nil {
-		_ = a.markDelivery(delivery, "poison", err)
+		_ = a.markDeliveryContext(markCtx, delivery, "poison", err)
 		return err
 	}
 	if event.EventID != outbox.EventID {
 		err := errors.New("billing event id does not match outbox")
-		_ = a.markDelivery(delivery, "poison", err)
+		_ = a.markDeliveryContext(markCtx, delivery, "poison", err)
 		return err
 	}
 	if event.SchemaVersion != agencycontract.SchemaVersion && event.SchemaVersion != agencycontract.ComponentSchemaVersion {
 		err := errors.New("unknown agency billing event schema version")
-		_ = a.markDelivery(delivery, "poison", err)
+		_ = a.markDeliveryContext(markCtx, delivery, "poison", err)
 		return err
 	}
 	if err := validateBillingEvent(event); err != nil {
-		_ = a.markDelivery(delivery, "poison", err)
+		_ = a.markDeliveryContext(markCtx, delivery, "poison", err)
 		return err
 	}
 	if event.SchemaVersion == agencycontract.ComponentSchemaVersion &&
 		(outbox.OperationID != event.OperationID || outbox.SchemaVersion != event.SchemaVersion || outbox.EventKind != event.EventType ||
 			outbox.UserID != event.UserID || outbox.MoneySeq != event.MoneySeq || outbox.EventIndex != event.EventIndex || outbox.EventCount != event.EventCount) {
 		err := errors.New("billing event metadata does not match outbox")
-		_ = a.markDelivery(delivery, "poison", err)
+		_ = a.markDeliveryContext(markCtx, delivery, "poison", err)
 		return err
 	}
 	payloadHash := billingPayloadHash(outbox.Payload)
 	if !strings.EqualFold(strings.TrimSpace(outbox.PayloadHash), payloadHash) {
 		err := errors.New("billing event outbox payload hash mismatch")
-		_ = a.markDelivery(delivery, "poison", err)
+		_ = a.markDeliveryContext(markCtx, delivery, "poison", err)
 		return err
+	}
+	if delivery.Status == model.DomesticCommissionDeliveryClaimed {
+		assigned, err := model.DomesticCommissionAssigned(a.db.WithContext(ctx), event)
+		if err == nil && !assigned {
+			err = errors.New("selected commission delivery has no original ownership claim")
+		}
+		if err != nil {
+			_ = a.markDeliveryContext(markCtx, delivery, "retry", err)
+			return err
+		}
 	}
 	if err := a.processBillingPayloadWithLease(ctx, event, outbox.Payload, payloadHash, delivery); err != nil {
 		if strings.Contains(err.Error(), "payload hash conflict") {
-			_ = a.markDelivery(delivery, "poison", err)
+			_ = a.markDeliveryContext(markCtx, delivery, "poison", err)
 			return err
 		}
-		_ = a.markDelivery(delivery, "retry", err)
+		_ = a.markDeliveryContext(markCtx, delivery, "retry", err)
 		return err
 	}
 	return nil
 }
 
 func (a *App) markDelivery(delivery model.AgencyEventDelivery, status string, deliveryErr error) error {
-	return a.db.Transaction(func(tx *gorm.DB) error {
+	return a.markDeliveryContext(context.Background(), delivery, status, deliveryErr)
+}
+
+func (a *App) markDeliveryContext(ctx context.Context, delivery model.AgencyEventDelivery, status string, deliveryErr error) error {
+	return a.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := a.markDeliveryTx(tx, delivery, status, deliveryErr); err != nil {
 			return err
 		}

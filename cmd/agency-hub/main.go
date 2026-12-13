@@ -94,6 +94,11 @@ func run() error {
 		defer cancel()
 		return agencyhub.New(model.DB, nil, config).WarmConsumerPrefixes(ctx)
 	}
+	if command == "consume-domestic-commission" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return agencyhub.New(model.DB, nil, config).RunDomesticCommissionConsumer(ctx)
+	}
 	if command == "reconcile" {
 		app := agencyhub.New(model.DB, nil, config)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)

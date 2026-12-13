@@ -247,3 +247,13 @@ Read-only bearer behavior follows the OWASP Authentication and Session Managemen
 Cheat Sheets: server-side dedicated credential comparison, generic rejection,
 no credential reflection/logging, no-store responses. Deployment must supply TLS,
 network restrictions and token rotation. This is not a full ASVS compliance claim.
+
+## 国内产品逐笔佣金与人工汇款的专用运行通道（2026-12-13）
+
+- `agency-hub consume-domestic-commission` 只处理原结算已明确选中 OPS 归属的 `commission_pending/retry/claimed`。普通 delivery、完整 Hub 的邮件/导出/开通/日结与原同步 worker 继续运行，不把旧后台空闲采样当排空证明。
+- 配置必须是 `OPS_GATEWAY_ID=gateway-production`、独立 `AGENCY_HUB_INSTANCE_ID`、`AGENCY_HUB_FACT_PROJECTION_ENABLED=true`、`AGENCY_HUB_COMMISSION_PROCESSING_ENABLED=false`、`AGENCY_HUB_AUTO_MIGRATE=false`。先核对真实共享区域库及已准备的归属结构。停止先 SIGTERM，至少保留 130 秒宽限；已选业务和未来退款必须保留兼容消费者。
+- `agency-commission-source` 只打开现有主库的单连接池与专用 mTLS listener，不启动客户 HTTP、迁移或普通后台。显式设置私网固定 `AGENCY_COMMISSION_SOURCE_LISTEN_ADDRESS`、`...CERT_FILE`、`...KEY_FILE`、`...CLIENT_CA_FILE`，准确国内 Gateway ID；单次原账锁最多五秒，正常退出等待当前决策。
+- `scripts/domestic_commission/financial_entry.py` 是端到端 TLS 透明 TCP 入口，不持有私钥、不解析金融消息、不重试。受保护 policy 明确蓝绿私网 IP/固定端口，route 绑定 policy 哈希及递增代际；`switch` 默认只预览，`--apply` 精确 CAS 后仅新连接换槽，旧连接继续。改变 policy 或重启代理仍须独立排空，不能声称强杀保留连接。systemd 模板须代入版本固定路径并校验后才安装。
+- `scripts/domestic_commission/ops_route.py` 只生成精确国内租户逐笔提现 HTTP 路由和持久 Caddyfile 片段；一个已验收 writer，无重试或自动回落。正式切换先完成源服务、索引、认证、零流量候选及 writer 代际交接；保留新旧实例的查单/凭证恢复入口。只 PATCH 目标 host route，不能 reload 旧挂载配置覆盖其他会话。
+- CLI 逐笔计划必须在原结算前选择真实预留单，既有已结算佣金不能改写归属。没有计划的业务继续旧规则；本能力不代表历史余额迁移、多级或合并提现已启用。OPS 只管理申请/审核及人工汇款证据，不向银行发交易。未知结果先按原单人工查银行，不自动重付。
+- 本地已覆盖三库消费者、精确旧版 producer/worker 共库、实际 mTLS 原账 CLI 与 OPS 全财务流程、固定 TCP 蓝绿在途及 Caddy 定向路由。生产仍须保存当次索引/资源/流量/回退回执。旧快照及金融事实继续保留，不能将此版本记为额外磁盘释放。

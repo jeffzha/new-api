@@ -229,9 +229,75 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 			require.NoError(t, tx.Where("event_id = ?", original.EventID).Take(&delivery).Error)
 			require.Equal(t, model.DomesticCommissionDeliveryRetry, delivery.Status)
 			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id = ?", original.EventID).Update("next_retry_at", time.Now().Unix()).Error)
+			// The new lane must coexist with the unchanged full worker: it
+			// neither reclaims an expired ordinary lease nor bypasses that
+			// user's earlier funding/reservation evidence.
+			lane := New(tx, tx, Config{InstanceID: "selected-only-consumer", FactProjectionEnabled: true})
+			var predecessor model.AgencyEventDelivery
+			require.NoError(t, tx.Table((model.AgencyEventDelivery{}).TableName()+" AS d").Select("d.*").
+				Joins("JOIN "+(model.AgencyBillingOutbox{}).TableName()+" AS o ON o.event_id=d.event_id").
+				Where("o.user_id=? AND d.status='pending'", user.Id).Order("o.money_seq").Take(&predecessor).Error)
+			require.NoError(t, tx.Model(&predecessor).Updates(map[string]any{"status": "claimed", "lease_owner": "unchanged-old-worker",
+				"lease_token": 7, "lease_until": time.Now().Add(-time.Minute).Unix()}).Error)
+			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id=?", original.EventID).
+				Updates(map[string]any{"status": model.DomesticCommissionDeliveryClaimed, "lease_until": time.Now().Add(-time.Minute).Unix()}).Error)
+			var ordinaryBefore, ordinaryAfter []model.AgencyEventDelivery
+			ordinaryQuery := tx.Where("event_id NOT IN ?", []string{original.EventID, refund.EventID}).Order("id")
+			require.NoError(t, ordinaryQuery.Find(&ordinaryBefore).Error)
+			t.Setenv("OPS_GATEWAY_ID", "gateway-overseas")
+			_, err = lane.RunDomesticCommissionConsumerOnce(t.Context(), 20)
+			require.ErrorContains(t, err, "exact domestic gateway")
+			t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+			_, err = app.RunDomesticCommissionConsumerOnce(t.Context(), 20)
+			require.ErrorContains(t, err, "fact-only")
+			canceled, stop := context.WithCancel(t.Context())
+			stop()
+			_, err = lane.RunDomesticCommissionConsumerOnce(canceled, 20)
+			require.ErrorIs(t, err, context.Canceled)
+			processed, err := lane.RunDomesticCommissionConsumerOnce(t.Context(), 20)
+			require.NoError(t, err)
+			assert.Zero(t, processed)
+			require.NoError(t, ordinaryQuery.Find(&ordinaryAfter).Error)
+			assert.Equal(t, ordinaryBefore, ordinaryAfter, "selected lane must leave all ordinary leases and rows untouched")
+			require.NoError(t, tx.Where("event_id=?", original.EventID).Take(&delivery).Error)
+			assert.Equal(t, model.DomesticCommissionDeliveryRetry, delivery.Status)
+			// Let the old lane complete only the preceding funding events.
+			require.NoError(t, tx.Model(&predecessor).Updates(map[string]any{"status": "pending", "lease_until": 0}).Error)
+			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id=?", original.EventID).
+				Update("next_retry_at", time.Now().Add(time.Hour).Unix()).Error)
+			require.NoError(t, app.RunConsumerOnce(t.Context(), 50))
+			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id=?", original.EventID).Update("next_retry_at", time.Now().Unix()).Error)
+			require.NoError(t, ordinaryQuery.Find(&ordinaryBefore).Error)
+			draining, stopClaiming := context.WithCancel(t.Context())
+			callback := "test:selected-lane-stop-after-claim"
+			require.NoError(t, tx.Callback().Update().After("gorm:update").Register(callback, func(update *gorm.DB) {
+				if values, ok := update.Statement.Dest.(map[string]any); ok && values["status"] == model.DomesticCommissionDeliveryClaimed && update.RowsAffected == 1 {
+					stopClaiming()
+				}
+			}))
+			processed, err = lane.RunDomesticCommissionConsumerOnce(draining, 20)
+			require.NoError(t, tx.Callback().Update().Remove(callback))
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, 1, processed, "original completes; refund waits for intervening ordinary money sequences")
+			require.NoError(t, ordinaryQuery.Find(&ordinaryAfter).Error)
+			assert.Equal(t, ordinaryBefore, ordinaryAfter)
+			require.NoError(t, tx.Where("event_id=?", original.EventID).Take(&delivery).Error)
+			assert.Equal(t, "done", delivery.Status, "cancellation waits for the claimed financial transaction")
+			processed, err = lane.RunDomesticCommissionConsumerOnce(t.Context(), 20)
+			require.NoError(t, err)
+			assert.Zero(t, processed)
+			require.NoError(t, tx.Where("event_id=?", refund.EventID).Take(&repaired).Error)
+			assert.Equal(t, model.DomesticCommissionDeliveryRetry, repaired.Status)
 			for range 2 {
 				require.NoError(t, app.RunConsumerOnce(t.Context(), 50))
 			}
+			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id=?", refund.EventID).Update("next_retry_at", time.Now().Unix()).Error)
+			processed, err = lane.RunDomesticCommissionConsumerOnce(t.Context(), 20)
+			require.NoError(t, err)
+			assert.Equal(t, 1, processed)
+			processed, err = lane.RunDomesticCommissionConsumerOnce(t.Context(), 20)
+			require.NoError(t, err)
+			assert.Zero(t, processed, "completed selected deliveries are not replayed")
 			for _, target := range []any{&model.AgencyCommissionLedger{}, &model.AgencyCommissionJob{}} {
 				require.NoError(t, tx.Model(target).Where("event_id IN ?", []string{original.EventID, refund.EventID}).Count(&count).Error)
 				assert.Zero(t, count)

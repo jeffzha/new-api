@@ -1,0 +1,41 @@
+# Template only. Replace @RELEASE@ and @STATE@ after review; do not run unchanged.
+[Unit]
+Description=Domestic commission opaque mTLS fixed entry
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/bin/python3 @RELEASE@/financial_entry.py serve --policy @STATE@/policy.json --route @STATE@/route.json
+KillSignal=SIGTERM
+TimeoutStopSec=135
+Restart=on-failure
+RestartSec=5
+# The source request has an independent five-second decision deadline. The
+# envelope below permits the existing TCP session to drain; it does not enlarge
+# any financial authorization. Route changes do not restart this service.
+CPUQuota=10%
+Nice=10
+MemoryMax=64M
+TasksMax=32
+LimitNOFILE=128
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6
+CapabilityBoundingSet=
+LockPersonality=true
+ReadOnlyPaths=@RELEASE@ @STATE@
+# No credentials, TLS keys, bank API credentials or DB URL are required here.
+# Configure the host firewall for the verified OPS network and dedicated source
+# ports before initial start. Do not assume the example host bridge is correct.
+
+[Install]
+WantedBy=multi-user.target

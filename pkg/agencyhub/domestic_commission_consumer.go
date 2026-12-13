@@ -34,11 +34,16 @@ func (a *App) RunDomesticCommissionConsumerOnce(ctx context.Context, limit int) 
 	return a.runBillingDeliveryBatch(ctx, min(max(limit, 1), 20), true)
 }
 
+func (a *App) canConsumeDomesticCommission() bool {
+	return os.Getenv("OPS_GATEWAY_ID") == "gateway-production" && a != nil && a.db != nil &&
+		strings.TrimSpace(a.config.InstanceID) != "" && a.config.FactProjectionEnabled
+}
+
 func (a *App) validateDomesticCommissionConsumer() error {
 	if os.Getenv("OPS_GATEWAY_ID") != "gateway-production" {
 		return errors.New("domestic commission consumer requires the exact domestic gateway")
 	}
-	if a == nil || a.db == nil || strings.TrimSpace(a.config.InstanceID) == "" || !a.config.FactProjectionEnabled || a.config.CommissionEnabled {
+	if !a.canConsumeDomesticCommission() || a.config.CommissionEnabled {
 		return errors.New("domestic commission consumer requires an identified fact-only worker")
 	}
 	return nil

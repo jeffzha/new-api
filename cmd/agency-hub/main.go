@@ -197,10 +197,20 @@ func run() error {
 	defer app.CloseCommandTransport()
 	app.SetReady(true)
 	workerCtx, stopWorker := context.WithCancel(context.Background())
-	defer stopWorker()
+	var workerDone <-chan struct{}
 	if os.Getenv("AGENCY_HUB_BACKGROUND_DISABLED") != "true" {
-		app.StartBackground(workerCtx)
+		workerDone = app.StartBackground(workerCtx)
 	}
+	defer func() {
+		stopWorker()
+		if workerDone != nil {
+			select {
+			case <-workerDone:
+			case <-time.After(55 * time.Second):
+				common.SysError("agency delivery drain timed out; verify outstanding leases before retirement")
+			}
+		}
+	}()
 	server := &http.Server{Addr: ":" + config.Port, Handler: app.Router(), ReadHeaderTimeout: 30 * time.Second}
 	serverErrors := make(chan error, 1)
 	go func() {
@@ -213,6 +223,7 @@ func run() error {
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	select {
 	case signal := <-quit:
+		stopWorker()
 		common.SysLog(fmt.Sprintf("received signal %v", signal))
 	case err := <-serverErrors:
 		return err

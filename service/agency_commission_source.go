@@ -5,8 +5,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +20,32 @@ import (
 
 const domesticCommissionSourcePath = "/internal/domestic-commission/v1/check"
 
+// Provisioned containers may not know their private IP until after creation.
+// Select exactly one address on the reviewed regional network, never :port.
+func domesticSourceAddress(cidr, port string, addresses []net.Addr) (string, error) {
+	prefix, err := netip.ParsePrefix(cidr)
+	n, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || portErr != nil || n == 0 || prefix.Masked() != prefix || !prefix.Addr().Is4() ||
+		!prefix.Addr().IsPrivate() || prefix.Bits() < 16 {
+		return "", errors.New("domestic source requires a private IPv4 /16 or narrower and numeric port")
+	}
+	var found netip.Addr
+	for _, raw := range addresses {
+		local, err := netip.ParsePrefix(raw.String())
+		if err != nil || !prefix.Contains(local.Addr()) {
+			continue
+		}
+		if found.IsValid() {
+			return "", errors.New("ambiguous domestic commission interface")
+		}
+		found = local.Addr()
+	}
+	if !found.IsValid() {
+		return "", errors.New("domestic commission interface unavailable")
+	}
+	return netip.AddrPortFrom(found, uint16(n)).String(), nil
+}
+
 // The shorter OPS deadline includes its local decision. This listener never
 // accepts a source revision, caller identity or payout instruction in a body.
 func StartConfiguredDomesticCommissionSource() (*AgencyCommandServer, error) {
@@ -26,6 +55,20 @@ func StartConfiguredDomesticCommissionSource() (*AgencyCommandServer, error) {
 		KeyFile:        os.Getenv("AGENCY_COMMISSION_SOURCE_KEY_FILE"),
 		ClientCAFile:   os.Getenv("AGENCY_COMMISSION_SOURCE_CLIENT_CA_FILE"),
 		ClientIdentity: "spiffe://agency.nexus-reach.com/domestic-product/ops-withdrawals",
+	}
+	cidr, port := os.Getenv("AGENCY_COMMISSION_SOURCE_NETWORK"), os.Getenv("AGENCY_COMMISSION_SOURCE_PORT")
+	if cidr != "" || port != "" {
+		if cfg.ListenAddress != "" {
+			return nil, errors.New("choose a single domestic commission listener mode")
+		}
+		addresses, err := net.InterfaceAddrs()
+		if err != nil {
+			return nil, err
+		}
+		cfg.ListenAddress, err = domesticSourceAddress(cidr, port, addresses)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if cfg.ListenAddress == "" && cfg.CertFile == "" && cfg.KeyFile == "" && cfg.ClientCAFile == "" {
 		return nil, nil
@@ -42,7 +85,8 @@ func StartConfiguredDomesticCommissionSource() (*AgencyCommandServer, error) {
 func DomesticCommissionSourceHandler(db *gorm.DB) http.Handler {
 	active := make(chan struct{}, 2)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != domesticCommissionSourcePath || r.URL.RawQuery != "" {
+		probe := r.Method == http.MethodGet && r.URL.Path == domesticCommissionSourcePath+"/ready"
+		if (!probe && (r.Method != http.MethodPost || r.URL.Path != domesticCommissionSourcePath)) || r.URL.RawQuery != "" {
 			http.NotFound(w, r)
 			return
 		}
@@ -56,6 +100,19 @@ func DomesticCommissionSourceHandler(db *gorm.DB) http.Handler {
 		}
 		if !peerOK || r.ProtoMajor != 1 {
 			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if probe {
+			// An explicit release check, not a periodic public health probe.
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			w.Header().Set("Cache-Control", "no-store")
+			if model.ValidateDomesticCommissionClaims(db.WithContext(ctx)) != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("X-Agency-Commission-Source", "gateway-production/v1")
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		select {

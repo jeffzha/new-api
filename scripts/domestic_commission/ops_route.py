@@ -5,6 +5,8 @@ import re
 TENANT = "tenant_37d7eee224105e97"
 HOST = "ops.nexus-reach.com"
 ROUTE_ID = "domestic-product-commission-finance"
+DESK_ID = "domestic-product-commission-recovery-desk"
+DESK_PATHS = ["/agency/withdrawals", "/agency/withdrawals/"]
 PATTERN = r"^/api/v1/tenant/tenant_37d7eee224105e97/agency-center/domestic-commission/agencies/[^/]+/withdrawals(/.*)?$"
 PATH_HINT = "/api/v1/tenant/tenant_37d7eee224105e97/agency-center/domestic-commission/agencies/*/withdrawals"
 PATH_HINTS = [PATH_HINT, PATH_HINT + "/*"]
@@ -42,6 +44,61 @@ def contains_proxy(value):
     if isinstance(value, list):
         return any(contains_proxy(v) for v in value)
     return False
+
+
+def desk_route(tenant, writer):
+    node = finance_route(tenant, writer)
+    node["@id"] = DESK_ID
+    node["match"] = [{"path": DESK_PATHS.copy()}]
+    return node
+
+
+def paired_routes(host_route, text, tenant, previous, target, normal_slots):
+    """Prepare both persistent and live pins. No activation or writer grant.
+
+    Require the exact previous pin in both snapshots. A healthy HTTP slot is
+    not evidence of writer ownership; verify the DB receipt separately.
+    """
+    validate(tenant, previous)
+    validate(tenant, target)
+    if (len(normal_slots) != 2 or target not in normal_slots or
+            any(not re.fullmatch(r"tokenops-(?!finance-)[a-z0-9-]+-" + color, name)
+                for name, color in zip(normal_slots, ("blue", "green")))):
+        raise ValueError("expected the approved ordinary OPS pair in blue/green order")
+    for name in normal_slots:
+        validate(tenant, name)
+    if host_route.get("match") != [{"host": [HOST]}] or len(host_route.get("handle", [])) != 1:
+        raise ValueError("exact product OPS host route required")
+    result = copy.deepcopy(host_route)
+    if result["handle"][0].get("handler") != "subroute":
+        raise ValueError("expected product OPS subroute")
+    routes = result["handle"][0]["routes"]
+    index = next((i for i, r in enumerate(routes) if contains_proxy(r)), None)
+    if (index is None or routes[index:index+2] != [desk_route(tenant, previous), finance_route(tenant, previous)] or
+            sum(r.get("@id") in (DESK_ID, ROUTE_ID) for r in routes) != 2 or
+            not any(contains_proxy(r) for r in routes[index+2:]) or
+            text != paired_caddyfile(text, tenant, previous)):
+        raise ValueError("live or persisted finance routing drift")
+    routes[index:index+2] = [desk_route(tenant, target), finance_route(tenant, target)]
+    return result, paired_caddyfile(text, tenant, target)
+
+
+def paired_caddyfile(text, tenant, writer):
+    result = transform_caddyfile(text, tenant, writer)
+    if result.count(END) != 1:
+        raise ValueError("one scoped finance section required")
+    desk = "    # Recovery document stays on the compatible finance runtime.\n"
+    for path in DESK_PATHS:
+        desk += (f"    handle {path} {{\n"
+                 f"        reverse_proxy {writer}:8765 {{\n"
+                 "            lb_try_duration 0s\n"
+                 f"            header_down X-Ops-Finance-Slot {writer}\n"
+                 "            transport http {\n"
+                 "                keepalive off\n"
+                 "            }\n"
+                 "        }\n"
+                 "    }\n")
+    return result.replace(END, desk + END)
 
 
 def transform_host_route(host_route, tenant, writer):

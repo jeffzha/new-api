@@ -19,9 +19,13 @@ import (
 
 const deliveryLeaseName = "agency-billing-consumer"
 
-func (a *App) StartBackground(ctx context.Context) {
+// StartBackground returns the drain signal for the existing delivery loop.
+// No second poller is required for settlements assigned to OPS.
+func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
 	if a.db == nil {
-		return
+		close(done)
+		return done
 	}
 	if err := agencyopspush.StartConfigured(ctx, a.db); err != nil {
 		common.SysError("distributor event sender not started: " + err.Error())
@@ -79,6 +83,7 @@ func (a *App) StartBackground(ctx context.Context) {
 		}()
 	}
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -118,6 +123,9 @@ func (a *App) StartBackground(ctx context.Context) {
 						common.SysError("agency billing consumer failed: " + err.Error())
 					}
 				}
+				if ctx.Err() != nil {
+					return
+				}
 				if a.config.CommissionEnabled {
 					if err := a.drainCommissionJobs(ctx); err != nil {
 						common.SysError("agency commission worker failed: " + err.Error())
@@ -129,6 +137,7 @@ func (a *App) StartBackground(ctx context.Context) {
 			}
 		}
 	}()
+	return done
 }
 
 // agencyDailyReconciliationSchedule retains the previous natural-day cutoff
@@ -235,11 +244,16 @@ func (a *App) runBillingDeliveryBatch(ctx context.Context, limit int, selectedOn
 		limit = 100
 	}
 	now := time.Now().Unix()
-	if err := a.db.WithContext(ctx).Model(&model.AgencyEventDelivery{}).Where("status = ? AND lease_until < ?", model.DomesticCommissionDeliveryClaimed, now).
-		Updates(map[string]any{"status": model.DomesticCommissionDeliveryRetry, "next_retry_at": now}).Error; err != nil {
-		return 0, err
+	var statuses []string
+	if a.canConsumeDomesticCommission() {
+		if err := a.db.WithContext(ctx).Model(&model.AgencyEventDelivery{}).Where("status = ? AND lease_until < ?", model.DomesticCommissionDeliveryClaimed, now).
+			Updates(map[string]any{"status": model.DomesticCommissionDeliveryRetry, "next_retry_at": now}).Error; err != nil {
+			return 0, err
+		}
+		statuses = append(statuses, model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry)
+	} else if selectedOnly {
+		return 0, errors.New("selected deliveries require the domestic gateway worker")
 	}
-	statuses := []string{model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry}
 	if !selectedOnly {
 		statuses = append(statuses, "pending", "retry")
 		if err := a.db.WithContext(ctx).Model(&model.AgencyEventDelivery{}).Where("status = ? AND lease_until < ?", "claimed", now).
@@ -297,9 +311,10 @@ func (a *App) runBillingDeliveryBatch(ctx context.Context, limit int, selectedOn
 			continue
 		}
 		delivery := candidate.AgencyEventDelivery
+		selected := delivery.Status == model.DomesticCommissionDeliveryPending || delivery.Status == model.DomesticCommissionDeliveryRetry
 		claimCtx := context.Background()
 		claimCancel := func() {}
-		if selectedOnly {
+		if selected {
 			// A stop can race the database commit. Finish this in-flight CAS
 			// with a short timeout, then stop before claiming any successor.
 			claimCtx, claimCancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -313,7 +328,7 @@ func (a *App) runBillingDeliveryBatch(ctx context.Context, limit int, selectedOn
 			blockedUsers[candidate.UserID] = true
 			continue
 		}
-		if delivery.Status == model.DomesticCommissionDeliveryPending || delivery.Status == model.DomesticCommissionDeliveryRetry {
+		if selected {
 			delivery.Status = model.DomesticCommissionDeliveryClaimed
 		} else {
 			delivery.Status = "claimed"
@@ -322,10 +337,9 @@ func (a *App) runBillingDeliveryBatch(ctx context.Context, limit int, selectedOn
 		delivery.LeaseToken = leaseToken
 		processCtx := ctx
 		cancel := func() {}
-		if selectedOnly {
+		if selected {
 			// Stop before the next claim, but finish the already claimed delivery
-			// synchronously within its 60-second lease. This lane never starts
-			// the full Hub background workers or leaves an unjoined goroutine.
+			// synchronously within its 60-second lease, also in the full Hub.
 			processCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 		}
 		err = a.processDelivery(processCtx, delivery)

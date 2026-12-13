@@ -61,6 +61,25 @@
 - OPS 部署也先获取对应远端分支最新提交，固定 SHA，隔离构建并完成所属索引门禁，再蓝绿发布；不能使用其他会话的本地修改。
 - 本次仅迁移国内 Gateway、内部目的地和排空执行者，不升级或重启 OPS。不变更其他地区、计费钱包、资金分摊、佣金和提现。
 
+## 国内产品佣金：已有进程承载，独立职责交接（2026-12-13）
+
+这是交付规范，不是现场已完成的迁移。未经明确授权不得新增或退役常驻组件。原 `scripts/domestic_commission/prepare.py`、`financial_entry.py`、独立 source 和 `consume-domestic-commission` 只保留旧版兼容和已批准回退用途；常规发布不执行旧安装流程。聚合与 OPS 需分别固定正式提交，先通过 OPS 本版费用索引门禁，记录受影响盘及 CPU、流量、租约和异常回退证据。
+
+| 原常驻职责 | 整合位置 | 退役前的实证 |
+| --- | --- | --- |
+| `domestic-commission-source-blue/green` | 两台正式聚合进程已有的独立 mTLS 监听 | 两槽逐一从 OPS 网络通过原账探针、错证书拒绝、源库绑定和在途排空验证 |
+| `domestic-commission-source-entry` | OPS 每次核账读同一内网路由记录，直连选定槽 | 两个普通 OPS 和登记命令均已改用新路径，无旧地址调用，原双工会话已排空 |
+| `domestic-commission-selected` | 现有国内 Agency Hub worker 同一轮消费、同一逐笔租约 | 完整 worker 的选中单据、退款、普通队列均有对应回执，无旧租约，选中单不入旧佣金账 |
+| 两台 `tokenops-finance-*` | 普通 OPS 蓝绿，同一时刻仅一台受理新财务决策 | 核实精确租户、写入者代次、操作台、API、原单补录与回退，旧连接排空 |
+
+### 发布操作
+
+1. 复用 `scripts/domestic_commission/integrated.py` 的 `gateway_settings`、`ops_settings` 生成**增量**环境配置；保留原有职责，不继承旧独立进程的全套环境，不改普通用户、资金、价格或同步开关。Gateway 必须是 `OPS_GATEWAY_ID=gateway-production`，`AGENCY_COMMISSION_SOURCE_NETWORK` 为已核准容器网络（私网 IPv4 /16 或更窄，恰好一个匹配地址），`AGENCY_COMMISSION_SOURCE_PORT=18443`；与 `AGENCY_COMMISSION_SOURCE_LISTEN_ADDRESS` 互斥。仅将服务端证书、服务端私钥及客户端 CA 只读挂到指定文件。不得发布端口、使用 host 网络、加入公网路由、借用普通 HTTP 反代或关闭证书验证。
+2. 从候选 OPS 所在网络以实际客户端证书运行 `agency-commission-operator -mode source-check -tenant <国内租户>`，仅设置一个原账地址。检查真实证书、`GET /internal/domestic-commission/v1/check/ready`、源库约束、容器重建和失败场景。旧版没有探针，不能以健康 200 代替。`switch_source` 需要发布锁、实际 inspect、已验收完整 ID、相同网络、原记录字节及**实时执行上述命令**的 `probe(id, endpoint)`，禁止用常量通过。默认预览；仅经授权方可 `apply=True`。首次建空目录 root:OPS组 0750；路由目录单独只读挂载，不能混放证书。切换前复查两槽来源，切后逐个检查消费方。回退选择仍兼容的槽并递增代次；无论失败还是超时，都不自动重放已发出的财务 POST。
+3. Hub 只替换现有后台执行者，`AGENCY_HUB_BACKGROUND_DISABLED` 不得为 true，`AGENCY_HUB_FACT_PROJECTION_ENABLED=true`，实例标识唯一；未选单的旧计佣开关原样保留。正式切换前核实原库和归属触发器。领取后最多 5 秒确认、45 秒完成选中交易，租约 60 秒，退出等待消费循环，容器退出宽限应覆盖 HTTP 关闭和排空（建议至少 100 秒）。只收到退出信号、队列为空都不是已交接证据。核对原 Hub 桥接完整 ID、哈希、管理下发、夜间复核和巡检，不另起一套邮件、扫描或导出服务。
+4. 按 OPS `docs/operations/AGENCY_DOMESTIC_WITHDRAWAL_RECONCILIATION.md` 的首次合并条件执行。`ops_route.paired_routes` 仅在原匹配规则和持久源都吻合时生成候选，需先核验普通槽完整 ID 和实际角色、运行配置摘要及 Caddy 语法，再核验写入权、同址页面与精确租户 API。数据库写入权、Caddy 与原账路由不是同一次切换。不能保证无中断就保留旧健康路径。不要对已受理的业务使用空账交接。
+5. 各项分别验收、排空、按授权退役。发生异常立即停止增加流量并切回健康兼容路径，核对原单号和账务；不可复用已退休 writer，不可重置游标、丢弃快照、重复登记或推断银行结果。没有安全的已登记财务身份时仅做本地夹具验收，不借客户账号试单。记录实际保留和退役数量，不能把目标数量记成已完成。
+
 ## 2026-12-10 实际迁移记录
 
 - 网关发布源码 `8f2f4f711c0eaee440b906a53076a385d0472bab` 来自远端固定归档，不读取其他工作区。当前蓝绿为 `cn-gateway-roles-8f2f4f711-blue/green`，唯一热备为已验收的 `cn-gateway-d8ace7402-blue`；旧 master、旧绿、旧 timer canary 和旧备用已核对排空后停止，镜像和静态资源保留。

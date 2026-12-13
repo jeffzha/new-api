@@ -39,6 +39,17 @@ func run() error {
 	if len(os.Args) > 1 {
 		command = os.Args[1]
 	}
+	selectedDir, selected := os.LookupEnv("AGENCY_HUB_SELECTED_HANDOFF_DIR")
+	if selected {
+		// Older state binaries ignore this opt-in. Keep their full worker
+		// explicitly disabled even on rollback, and reject drift before DDL.
+		_, fullHandoff := os.LookupEnv("AGENCY_HUB_HANDOFF_DIR")
+		if command != "serve" || selectedDir == "" || fullHandoff || os.Getenv("AGENCY_HUB_BACKGROUND_DISABLED") != "true" ||
+			os.Getenv("AGENCY_HUB_AUTO_MIGRATE") != "false" || os.Getenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED") != "false" ||
+			os.Getenv("OPS_GATEWAY_ID") != "gateway-production" || os.Getenv("AGENCY_HUB_INSTANCE_ID") != config.InstanceID || !config.FactProjectionEnabled {
+			return errors.New("selected handoff requires an explicit domestic HTTP-only Hub without migration or admission")
+		}
+	}
 	if command == "migrate" {
 		seconds := 60
 		if value, err := strconv.Atoi(os.Getenv("AGENCY_HUB_MIGRATION_TIMEOUT_SECONDS")); err == nil && value > 0 {
@@ -204,7 +215,15 @@ func run() error {
 	var runID string
 	workerCtx, stopWorker := context.WithCancel(context.Background())
 	defer stopWorker()
-	if os.Getenv("AGENCY_HUB_BACKGROUND_DISABLED") != "true" {
+	if selected {
+		// Arm, but do not claim on startup. HTTP remains available throughout
+		// an explicit handoff, even if another process still holds the lock.
+		stop, err := armSelectedProjection(workerCtx, selectedDir, config)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	} else if os.Getenv("AGENCY_HUB_BACKGROUND_DISABLED") != "true" {
 		if directory, configured := os.LookupEnv("AGENCY_HUB_HANDOFF_DIR"); configured {
 			if os.Getenv("OPS_GATEWAY_ID") != "gateway-production" || os.Getenv("AGENCY_HUB_INSTANCE_ID") != config.InstanceID || !config.FactProjectionEnabled {
 				return errors.New("worker handoff requires an explicit domestic fact worker identity")

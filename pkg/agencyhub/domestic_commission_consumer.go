@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 )
 
@@ -49,9 +50,27 @@ func (a *App) validateDomesticCommissionConsumer() error {
 	return nil
 }
 
-// RunDomesticCommissionConsumer is a synchronous lane, not StartBackground. A
-// canceled context stops new claims and waits for the current bounded financial
-// transaction; there are no mail, export, provisioning, sender or daily jobs.
+// StartDomesticCommissionProjection is for a serving Hub with the full
+// background disabled. No mail, export, provisioning, sender or daily jobs.
+// A transient poll failure must not tear down the serving HTTP process.
+func (a *App) StartDomesticCommissionProjection(ctx context.Context) (<-chan struct{}, error) {
+	if err := a.validateDomesticCommissionConsumer(); err != nil {
+		return nil, err
+	}
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := model.ValidateDomesticCommissionClaims(a.db.WithContext(check)); err != nil {
+		return nil, err
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = a.pollDomesticCommission(ctx, true)
+	}()
+	return done, nil
+}
+
+// The compatibility command remains synchronous and exits on a poll error.
 func (a *App) RunDomesticCommissionConsumer(ctx context.Context) error {
 	if err := a.validateDomesticCommissionConsumer(); err != nil {
 		return err
@@ -59,14 +78,24 @@ func (a *App) RunDomesticCommissionConsumer(ctx context.Context) error {
 	if err := model.ValidateDomesticCommissionClaims(a.db.WithContext(ctx)); err != nil {
 		return err
 	}
+	return a.pollDomesticCommission(ctx, false)
+}
+
+func (a *App) pollDomesticCommission(ctx context.Context, embedded bool) error {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
-	for {
+	for ctx.Err() == nil {
 		if _, err := a.RunDomesticCommissionConsumerOnce(ctx, 20); err != nil {
 			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 				return nil
 			}
-			return err
+			if !embedded {
+				return err
+			}
+			common.SysError("agency selected-only projection poll failed; retaining existing delivery state")
+			ticker.Reset(10 * time.Second)
+		} else if embedded {
+			ticker.Reset(2 * time.Second)
 		}
 		select {
 		case <-ctx.Done():
@@ -74,4 +103,5 @@ func (a *App) RunDomesticCommissionConsumer(ctx context.Context) error {
 		case <-ticker.C:
 		}
 	}
+	return nil
 }

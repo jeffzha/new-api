@@ -3,12 +3,14 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import os
+from unittest import mock
 
 import prepare as p
 
 
 def ops_fixture():
-    return {'Image':'sha256:original','Config':{'Env':['OPS_CORE_COLLECTOR=0','OPS_NOTIFY=0','OPS_CATALOG_REFRESH=0',
+    return {'Image':'sha256:original','Config':{'User':'ops','Env':['OPS_CORE_COLLECTOR=0','OPS_NOTIFY=0','OPS_CATALOG_REFRESH=0',
             'OPS_STATION_WARMER=0','OPS_DATABASE_URL=postgres://protected/existing','COOKIE_NAME=unchanged'],
             'Entrypoint':['/app/ops'],'Cmd':None,'Hostname':'old','Labels':{'existing':'retained'}},
             'HostConfig':{'Binds':['/opt/new-api/releases/cn-commission-20261212/ops:/app/ops:ro',
@@ -19,6 +21,32 @@ def ops_fixture():
 
 
 class PrepareTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix' and os.geteuid() == 0, 'Linux root permission integration')
+    def test_only_client_bind_files_shared_with_unprivileged_ops_group(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for relative in (*p.CLIENT_FILES, 'ca-key.pem', 'server/source-key.pem'):
+                path = root/relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'fixture')
+                path.chmod(0o600)
+            with mock.patch.object(p, 'SECRETS', root):
+                p.share_client_files()
+                for relative in p.CLIENT_FILES:
+                    info = p.client_file(root/relative).stat()
+                    self.assertEqual((info.st_uid, info.st_gid, info.st_mode & 0o777), (0, 1000, 0o640))
+                for relative in ('ca-key.pem', 'server/source-key.pem'):
+                    info = (root/relative).stat()
+                    self.assertEqual((info.st_uid, info.st_mode & 0o777), (0, 0o600))
+                path = root/'ca.pem'
+                path.chmod(0o644)
+                with self.assertRaises(RuntimeError):
+                    p.client_file(path)
+                path.unlink()
+                path.symlink_to(root/'ca-key.pem')
+                with self.assertRaises(RuntimeError):
+                    p.client_file(path)
+
     def test_ops_clones_only_candidate_specific_settings(self):
         source = ops_fixture()
         before = copy.deepcopy(source)
@@ -43,6 +71,7 @@ class PrepareTests(unittest.TestCase):
 
     def test_ops_rejects_changed_background_binary_and_existing_finance(self):
         cases = []
+        node = ops_fixture();node['Config']['User']='root';cases.append(node)
         node = ops_fixture();node['Config']['Env'][0]='OPS_CORE_COLLECTOR=1';cases.append(node)
         node = ops_fixture();node['Config']['Env'].append('OPS_DOMESTIC_COMMISSION_RECOVERY_ENABLED=1');cases.append(node)
         node = ops_fixture();node['HostConfig']['Binds'][0]='/other/ops:/app/ops:ro';cases.append(node)

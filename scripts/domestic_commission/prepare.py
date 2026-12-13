@@ -51,6 +51,28 @@ def protected(path, directory=False):
     return path
 
 
+CLIENT_FILES = ('ca.pem', 'client/ops.pem', 'client/ops-key.pem')
+
+
+def client_file(path):
+    path = Path(path)
+    info = path.lstat()
+    if (path.is_symlink() or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
+            (info.st_mode & 0o777, info.st_gid) not in ((0o600, 0), (0o640, 1000))):
+        raise RuntimeError('Exact root-owned OPS-readable client file required')
+    return path
+
+
+def share_client_files():
+    # Only these individual read-only bind mounts are shared. Their host
+    # directories stay root-only; CA/server private keys never become shared.
+    for relative in CLIENT_FILES:
+        path = client_file(SECRETS/relative)
+        os.chown(path, 0, 1000)
+        os.chmod(path, 0o640)
+        client_file(path)
+
+
 def safe_env(values):
     lines = []
     for key, value in sorted(values.items()):
@@ -147,6 +169,8 @@ def ops_payload(source, name):
     if name not in ('tokenops-finance-22463f3ce-blue', 'tokenops-finance-22463f3ce-green'):
         raise ValueError('Exact new finance candidate name required')
     config, host = copy.deepcopy(source['Config']), copy.deepcopy(source['HostConfig'])
+    if config.get('User') != 'ops':
+        raise ValueError('Reviewed unprivileged OPS identity required')
     values = environment(source)
     if config.get('Entrypoint') != ['/app/ops'] or config.get('Cmd') not in (None, []) or host.get('PortBindings') or host.get('Mounts'):
         raise ValueError('Unexpected original OPS runtime')
@@ -259,7 +283,7 @@ class Preparation:
         for folder in (SECRETS, SECRETS/'server', SECRETS/'client'):
             protected(folder, True)
         for relative in ('ca.pem','ca-key.pem','server/source.pem','server/source-key.pem','client/ops.pem','client/ops-key.pem'):
-            protected(SECRETS/relative)
+            (client_file if relative in CLIENT_FILES else protected)(SECRETS/relative)
         self.openssl(['verify','-CAfile',SECRETS/'ca.pem','-purpose','sslserver','-verify_hostname',SOURCE_DNS,SECRETS/'server/source.pem'])
         self.openssl(['verify','-CAfile',SECRETS/'ca.pem','-purpose','sslclient',SECRETS/'client/ops.pem'])
         fingerprints = {}
@@ -390,6 +414,9 @@ class Preparation:
         if receipt.get('ready') is not True or not receipt.get('verified') or not all(x.get('present') and x.get('valid') for x in receipt['verified']):
             raise RuntimeError('Fee index gate not ready')
         source = self.original('ops',0 if color=='blue' else 1)
+        if self.r.run(['docker','exec',source['Id'],'id','-u']).strip()!=b'1000' or self.r.run(['docker','exec',source['Id'],'id','-g']).strip()!=b'1000':
+            raise RuntimeError('Actual OPS UID/GID differs from reviewed client permission')
+        share_client_files()
         name = 'tokenops-finance-22463f3ce-'+color
         if name in json.dumps(self.r.config()):
             raise RuntimeError('Candidate already in public ingress')

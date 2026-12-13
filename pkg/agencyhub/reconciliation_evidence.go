@@ -1,11 +1,13 @@
 package agencyhub
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -116,6 +118,10 @@ func (a *App) reconciliationObjectName(issue model.AgencyReconciliationIssue) st
 // lock the issue/session and use serializable isolation before closing it.
 // The hash contains only whitelisted evidence, never event payloads or secrets.
 func reconciliationEvidence(tx *gorm.DB, issue model.AgencyReconciliationIssue, lock bool) (reconciliationVerification, error) {
+	return verifyReconciliationEvidence(tx, issue, lock, nil)
+}
+
+func verifyReconciliationEvidence(tx *gorm.DB, issue model.AgencyReconciliationIssue, lock bool, batch *reconciliationBatch) (reconciliationVerification, error) {
 	v := reconciliationVerification{State: "consistent", Checks: []reconciliationCheck{}, AllowedActions: []string{}}
 	query := tx
 	if lock && issue.ObjectType == "commission_balance" {
@@ -250,7 +256,9 @@ func reconciliationEvidence(tx *gorm.DB, issue model.AgencyReconciliationIssue, 
 		v.check("binding_id", stringID(current.BindingID), stringID(current.BindingID))
 	case "billing_operation":
 		var operations []model.AgencyBillingOperation
-		if sourceErr = query.Where("operation_id = ? OR ((operation_id = ? OR operation_id IS NULL) AND charge_id = ?)", issue.ObjectID, "", issue.ObjectID).Order("id ASC").Limit(2).Find(&operations).Error; sourceErr != nil {
+		if batch != nil {
+			operations = batch.operations[issue.ObjectID]
+		} else if sourceErr = query.Where("operation_id = ? OR ((operation_id = ? OR operation_id IS NULL) AND charge_id = ?)", issue.ObjectID, "", issue.ObjectID).Order("id ASC").Limit(2).Find(&operations).Error; sourceErr != nil {
 			break
 		}
 		if len(operations) != 1 {
@@ -260,7 +268,18 @@ func reconciliationEvidence(tx *gorm.DB, issue model.AgencyReconciliationIssue, 
 		op := operations[0]
 		legacyID := fmt.Sprintf("%s:%d:%d:%s", op.ChargeID, op.SegmentNo, op.Revision, op.Operation)
 		var rows []model.AgencyBillingOutbox
-		if sourceErr = query.Where("operation_id = ? OR operation_id = ?", issue.ObjectID, legacyID).Order("event_index ASC, id ASC").Find(&rows).Error; sourceErr != nil {
+		if batch != nil {
+			rows = batch.emitted[issue.ObjectID]
+			if issue.ObjectID != legacyID && len(batch.emitted[legacyID]) > 0 {
+				rows = append(append([]model.AgencyBillingOutbox(nil), rows...), batch.emitted[legacyID]...)
+				slices.SortFunc(rows, func(a, b model.AgencyBillingOutbox) int {
+					if a.EventIndex != b.EventIndex {
+						return cmp.Compare(a.EventIndex, b.EventIndex)
+					}
+					return cmp.Compare(a.ID, b.ID)
+				})
+			}
+		} else if sourceErr = query.Where("operation_id = ? OR operation_id = ?", issue.ObjectID, legacyID).Order("event_index ASC, id ASC").Find(&rows).Error; sourceErr != nil {
 			break
 		}
 		v.check("operation_event_count", strconv.Itoa(op.EventCount), strconv.Itoa(len(rows)))
@@ -311,7 +330,14 @@ func reconciliationEvidence(tx *gorm.DB, issue model.AgencyReconciliationIssue, 
 		}
 	case "billing_outbox":
 		var outbox model.AgencyBillingOutbox
-		if sourceErr = query.Where("event_id = ?", issue.ObjectID).First(&outbox).Error; sourceErr != nil {
+		if batch != nil {
+			var found bool
+			outbox, found = batch.events[issue.ObjectID]
+			if !found {
+				sourceErr = gorm.ErrRecordNotFound
+				break
+			}
+		} else if sourceErr = query.Where("event_id = ?", issue.ObjectID).First(&outbox).Error; sourceErr != nil {
 			break
 		}
 		var event agencycontract.BillingEvent
@@ -337,7 +363,16 @@ func reconciliationEvidence(tx *gorm.DB, issue model.AgencyReconciliationIssue, 
 		validAmounts := event.UserID > 0 && event.MoneySeq >= 0 && event.StandardQuota >= 0 && event.ChargedTotalQuota >= 0 && event.CommissionableQuota >= 0 && event.NoncommissionableQuota >= 0 && event.CommissionableQuota <= event.ChargedTotalQuota && event.NoncommissionableQuota <= event.ChargedTotalQuota
 		v.check("event_amounts_valid", "true", strconv.FormatBool(validAmounts))
 		var receipt model.AgencySourceEvent
-		receiptErr := query.Where("event_id = ?", outbox.EventID).First(&receipt).Error
+		var receiptErr error
+		if batch != nil {
+			var found bool
+			receipt, found = batch.receipts[outbox.EventID]
+			if !found {
+				receiptErr = gorm.ErrRecordNotFound
+			}
+		} else {
+			receiptErr = query.Where("event_id = ?", outbox.EventID).First(&receipt).Error
+		}
 		if receiptErr != nil && !errors.Is(receiptErr, gorm.ErrRecordNotFound) {
 			return v, receiptErr
 		}
@@ -351,7 +386,16 @@ func reconciliationEvidence(tx *gorm.DB, issue model.AgencyReconciliationIssue, 
 			v.check("receipt_is_terminal", "true", strconv.FormatBool(receipt.ProcessingStatus == "done" || receipt.ProcessingStatus == "skipped"))
 		}
 		var delivery model.AgencyEventDelivery
-		deliveryErr := query.Where("event_id = ?", outbox.EventID).First(&delivery).Error
+		var deliveryErr error
+		if batch != nil {
+			var found bool
+			delivery, found = batch.deliveries[outbox.EventID]
+			if !found {
+				deliveryErr = gorm.ErrRecordNotFound
+			}
+		} else {
+			deliveryErr = query.Where("event_id = ?", outbox.EventID).First(&delivery).Error
+		}
 		if deliveryErr != nil && !errors.Is(deliveryErr, gorm.ErrRecordNotFound) {
 			return v, deliveryErr
 		}

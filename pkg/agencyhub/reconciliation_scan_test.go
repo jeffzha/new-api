@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // Every source is committed before Reconcile opens its own page snapshots.
@@ -242,4 +243,270 @@ func TestReconciliationScanFindsCorruptionBeyondFirstPageAcrossDialects(t *testi
 			}
 		})
 	}
+}
+
+// A new App represents a replacement process. Advancing only the test lease
+// clock avoids real sleeps; all page reads, commits and fences use the DB.
+func TestScheduledReconciliationResumesAcrossDialects(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			f := newReconciliationScanFixture(t, dialect)
+			ctx := context.Background()
+			db := f.db
+			var existing int64
+			require.NoError(t, db.Model(&model.AgencyWorkerLease{}).Where("name = ?", reconciliationLeaseName).Count(&existing).Error)
+			require.Zero(t, existing)
+			require.NoError(t, db.Model(&model.AgencyReconciliationRun{}).Where("run_key LIKE ?", scheduledRunPrefix+"%").Count(&existing).Error)
+			require.Zero(t, existing)
+			t.Cleanup(func() {
+				require.NoError(t, db.Where("name = ?", reconciliationLeaseName).Delete(&model.AgencyWorkerLease{}).Error)
+				require.NoError(t, db.Where("run_key LIKE ?", scheduledRunPrefix+"%").Delete(&model.AgencyReconciliationRun{}).Error)
+			})
+			expire := func() {
+				require.NoError(t, db.Model(&model.AgencyWorkerLease{}).Where("name = ?", reconciliationLeaseName).Update("expires_at", 0).Error)
+			}
+			restart := func() *App { return New(db, db, Config{ReconcileInterval: time.Minute}) }
+			old, ok, err := f.app.claimReconciliationPage(ctx)
+			require.NoError(t, err)
+			require.True(t, ok)
+			_, ok, err = restart().claimReconciliationPage(ctx)
+			require.NoError(t, err)
+			require.False(t, ok)
+			expire()
+			_, ok, err = restart().claimReconciliationPage(ctx)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.ErrorIs(t, finishReconciliationLease(db, old, 0), errReconciliationLeaseLost)
+			expire()
+			var before int64
+			require.NoError(t, db.Model(&model.AgencyFundingLot{}).Count(&before).Error)
+			lots := make([]model.AgencyFundingLot, 205)
+			for i := range lots {
+				lots[i] = model.AgencyFundingLot{UserID: 57129, SourceKind: "topup", SourceID: common.GetUUID(), Version: 1, PaidInitial: 100, PaidAvailable: 100}
+			}
+			lots[0].PaidAvailable = 101
+			lots[204].PaidAvailable = 99
+			f.create(t, &lots)
+			f.observe("funding_lot", stringID(lots[0].ID))
+			f.observe("funding_lot", stringID(lots[204].ID))
+			latest := func() model.AgencyReconciliationRun {
+				var run model.AgencyReconciliationRun
+				require.NoError(t, db.Where("run_key LIKE ?", scheduledRunPrefix+"%").Order("id DESC").First(&run).Error)
+				return run
+			}
+			var progress reconciliationProgress
+			for range 24 {
+				done, err := restart().scheduledReconciliationPage(ctx)
+				require.NoError(t, err)
+				require.False(t, done)
+				run := latest()
+				require.Equal(t, "running", run.Status)
+				require.Nil(t, run.FinishedAtMS)
+				require.NoError(t, common.UnmarshalJsonStr(run.SummaryJSON, &progress))
+				if progress.Cursors["funding_lot"].After >= lots[0].ID {
+					break
+				}
+				expire()
+			}
+			require.GreaterOrEqual(t, progress.Cursors["funding_lot"].After, lots[0].ID)
+			first := latest()
+			// The first row changes after it was read; a new row arrives beyond the
+			// high-water mark. Both must be inspected on the next pass.
+			require.NoError(t, db.Model(&lots[1]).Update("paid_available", 98).Error)
+			f.observe("funding_lot", stringID(lots[1].ID))
+			late := model.AgencyFundingLot{UserID: 57129, SourceKind: "topup", SourceID: common.GetUUID(), Version: 1, PaidInitial: 100, PaidAvailable: 92}
+			f.create(t, &late)
+			f.observe("funding_lot", stringID(late.ID))
+			finish := func() model.AgencyReconciliationRun {
+				for range 64 {
+					expire()
+					done, err := restart().scheduledReconciliationPage(ctx)
+					require.NoError(t, err)
+					if done {
+						return latest()
+					}
+				}
+				t.Fatal("scheduled reconciliation did not reach frozen boundaries")
+				return model.AgencyReconciliationRun{}
+			}
+			countIssues := func() int64 {
+				var count int64
+				require.NoError(t, db.Model(&model.AgencyReconciliationIssue{}).Where("object_type = ? AND object_id IN ? AND status = ?", "funding_lot", []string{stringID(lots[0].ID), stringID(lots[1].ID), stringID(lots[204].ID), stringID(late.ID)}, "open").Count(&count).Error)
+				return count
+			}
+			completed := finish()
+			require.Equal(t, first.ID, completed.ID)
+			require.Equal(t, "completed", completed.Status)
+			require.NotNil(t, completed.FinishedAtMS)
+			require.NoError(t, common.UnmarshalJsonStr(completed.SummaryJSON, &progress))
+			assert.Equal(t, int(before)+205, progress.CheckedFundingLots)
+			assert.EqualValues(t, 2, countIssues())
+			next := finish()
+			require.NotEqual(t, completed.ID, next.ID)
+			require.NoError(t, common.UnmarshalJsonStr(next.SummaryJSON, &progress))
+			assert.Equal(t, int(before)+206, progress.CheckedFundingLots)
+			assert.EqualValues(t, 4, countIssues())
+		})
+	}
+}
+
+func TestScheduledReconciliationFailedCheckpointRollsBackFindings(t *testing.T) {
+	f := newReconciliationScanFixture(t, "sqlite")
+	ctx := context.Background()
+	lots := make([]model.AgencyFundingLot, 101)
+	for i := range lots {
+		lots[i] = model.AgencyFundingLot{UserID: 57130, SourceKind: "topup", SourceID: common.GetUUID(), Version: 1}
+	}
+	lots[100].PaidInitial = 50
+	f.create(t, &lots)
+	done, err := f.app.scheduledReconciliationPage(ctx)
+	require.NoError(t, err)
+	require.False(t, done)
+	var first model.AgencyReconciliationRun
+	require.NoError(t, f.db.First(&first).Error)
+	require.NoError(t, f.db.Exec("CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON agency_hub_reconciliation_runs BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END").Error)
+	expire := func() {
+		require.NoError(t, f.db.Model(&model.AgencyWorkerLease{}).Where("name = ?", reconciliationLeaseName).Update("expires_at", 0).Error)
+	}
+	expire()
+	done, err = f.app.scheduledReconciliationPage(ctx)
+	require.ErrorContains(t, err, "fixture rollback")
+	require.False(t, done)
+	var after model.AgencyReconciliationRun
+	require.NoError(t, f.db.First(&after).Error)
+	require.Equal(t, first, after)
+	var count int64
+	require.NoError(t, f.db.Model(&model.AgencyReconciliationIssue{}).Count(&count).Error)
+	require.Zero(t, count)
+	require.NoError(t, f.db.Exec("DROP TRIGGER reject_checkpoint").Error)
+	expire()
+	done, err = f.app.scheduledReconciliationPage(ctx)
+	require.NoError(t, err)
+	require.True(t, done)
+	require.NoError(t, f.db.Model(&model.AgencyReconciliationIssue{}).Count(&count).Error)
+	require.EqualValues(t, 1, count)
+}
+
+// Compare the exact per-object evidence (including the digest) for a page of
+// receipts and operations. Exercise both old-style charge IDs and native IDs.
+type reconciliationQueryCounter struct {
+	logger.Interface
+	reads int
+}
+
+func (c *reconciliationQueryCounter) Trace(ctx context.Context, started time.Time, statement func() (string, int64), err error) {
+	c.reads++
+}
+
+func TestReconciliationEvidenceBatchMatchesPointChecks(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			f := newReconciliationScanFixture(t, dialect)
+			var rows []reconciliationRow
+			var events []model.AgencyBillingOutbox
+			var operations []model.AgencyBillingOperation
+			var deliveries []model.AgencyEventDelivery
+			for i := range 100 {
+				id := common.GetUUID()
+				opID := id
+				emitted := id
+				if i == 0 {
+					opID = ""
+					emitted = id + ":0:1:topup"
+				}
+				event := agencycontract.BillingEvent{EventID: id, OperationID: emitted, FinancialChargeID: id, SchemaVersion: agencycontract.SchemaVersion, EventType: "agency.topup_completed", JournalRevision: 1, UserID: 17, MoneySeq: int64(i + 1), EventCount: 1, CommissionSkipReason: "topup_noncommissionable"}
+				payload, err := common.Marshal(event)
+				require.NoError(t, err)
+				hash := billingPayloadHash(string(payload))
+				rows = append(rows, reconciliationRow{ChargeID: id, OperationID: opID, EventID: id})
+				events = append(events, model.AgencyBillingOutbox{EventID: id, OperationID: emitted, SchemaVersion: event.SchemaVersion, EventKind: event.EventType, UserID: 17, MoneySeq: event.MoneySeq, EventCount: 1, Payload: string(payload), PayloadHash: hash})
+				operations = append(operations, model.AgencyBillingOperation{ChargeID: id, OperationID: opID, Operation: "topup", Revision: 1, InputHash: hash, CommittedResult: string(payload), MoneySeq: event.MoneySeq, EventCount: 1})
+				if i != 1 {
+					deliveries = append(deliveries, model.AgencyEventDelivery{EventID: id, Status: "pending"})
+				}
+			}
+			events[2].Payload = "invalid"
+			events[3].EventIndex = 1
+			f.create(t, &events)
+			f.create(t, &operations)
+			f.create(t, &deliveries)
+			for _, kind := range []string{"billing_outbox", "billing_operation"} {
+				counter := &reconciliationQueryCounter{Interface: logger.Discard}
+				db := f.db.Session(&gorm.Session{Logger: counter})
+				var expected []reconciliationVerification
+				for _, row := range rows {
+					v, err := reconciliationEvidence(db, model.AgencyReconciliationIssue{ObjectType: kind, ObjectID: row.EventID, Status: "open"}, false)
+					require.NoError(t, err)
+					expected = append(expected, v)
+				}
+				single := counter.reads
+				counter.reads = 0
+				batch, err := loadReconciliationEvidence(db, kind, rows)
+				require.NoError(t, err)
+				for i, row := range rows {
+					v, err := verifyReconciliationEvidence(db, model.AgencyReconciliationIssue{ObjectType: kind, ObjectID: row.EventID, Status: "open"}, false, batch)
+					require.NoError(t, err)
+					require.Equal(t, expected[i], v)
+				}
+				t.Logf("%s: %d evidence rows; individual statements=%d, page statements=%d", kind, len(rows), single, counter.reads)
+				assert.Less(t, counter.reads, single/10)
+			}
+		})
+	}
+}
+
+func TestScheduledReconciliationLoadGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name                                  string
+		before, active, diskStart, diskActive float64
+		admit                                 bool
+	}{
+		{"warning", 75, 0, 55, 55, false}, {"ceiling", 74, 85, 55, 55, true}, {"full before", 5, 0, 90, 90, false}, {"full during", 5, 50, 89, 90, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			samples := 0
+			sample := func(context.Context, []string) (float64, float64, error) {
+				samples++
+				if samples == 1 {
+					return tc.before, tc.diskStart, nil
+				}
+				return tc.active, tc.diskActive, nil
+			}
+			called := false
+			complete, err := guardedReconciliationPage(ctx, nil, sample, func(page context.Context) (bool, error) { called = true; <-page.Done(); return false, page.Err() })
+			assert.False(t, complete)
+			assert.ErrorIs(t, err, errReconciliationLoad)
+			assert.Equal(t, tc.admit, called)
+			assert.NoError(t, ctx.Err())
+		})
+	}
+	// A warning during a page allows its existing transaction to finish.
+	observed := make(chan struct{})
+	sampleNo := 0
+	sample := func(ctx context.Context, _ []string) (float64, float64, error) {
+		sampleNo++
+		switch sampleNo {
+		case 1:
+			return 74, 89, nil
+		case 2:
+			return 80, 89, nil
+		}
+		close(observed)
+		<-ctx.Done()
+		return 0, 0, ctx.Err()
+	}
+	completed, err := guardedReconciliationPage(context.Background(), nil, sample, func(ctx context.Context) (bool, error) {
+		select {
+		case <-observed:
+			return true, nil
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	})
+	require.NoError(t, err)
+	require.True(t, completed)
+	_, _, err = reconciliationLoad(context.Background(), nil)
+	require.ErrorIs(t, err, errReconciliationLoad)
 }

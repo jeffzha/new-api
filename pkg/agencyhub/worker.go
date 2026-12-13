@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -60,7 +61,12 @@ func (a *App) startWorker(ctx context.Context, strict bool) (<-chan struct{}, er
 		common.SysError("distributor event sender not started: " + err.Error())
 	}
 	interval := 2 * time.Second
+	// Keep scheduled evidence reads off the billing and provisioning loop.
+	pagedReconciliation := os.Getenv("OPS_GATEWAY_ID") == "gateway-production"
 	nextReconcile := time.Now().Add(a.config.ReconcileInterval)
+	if pagedReconciliation && a.config.ReconcileInterval > 0 {
+		workers.Go(func() { a.scheduleReconciliation(ctx) })
+	}
 	shanghai := time.FixedZone("Asia/Shanghai", 8*60*60)
 	dailyRunDate := ""
 	// Credit statements run in their own slow lane: SMTP delivery can block for
@@ -150,7 +156,7 @@ func (a *App) startWorker(ctx context.Context, strict bool) (<-chan struct{}, er
 				if ctx.Err() != nil {
 					return
 				}
-				if a.config.ReconcileInterval > 0 && !time.Now().Before(nextReconcile) {
+				if !pagedReconciliation && a.config.ReconcileInterval > 0 && !time.Now().Before(nextReconcile) {
 					reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 					now := time.Now()
 					key := "scheduled-" + now.In(time.FixedZone("Asia/Shanghai", 8*60*60)).Format("200601021504")

@@ -267,10 +267,25 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 			assert.Equal(t, ordinaryBefore, ordinaryAfter, "selected lane must leave all ordinary leases and rows untouched")
 			require.NoError(t, tx.Where("event_id=?", original.EventID).Take(&delivery).Error)
 			assert.Equal(t, model.DomesticCommissionDeliveryRetry, delivery.Status)
+			// A stop racing an ordinary claim must finish that row and yield.
 			// Let the old lane complete only the preceding funding events.
 			require.NoError(t, tx.Model(&predecessor).Updates(map[string]any{"status": "pending", "lease_until": 0}).Error)
 			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id=?", original.EventID).
 				Update("next_retry_at", time.Now().Add(time.Hour).Unix()).Error)
+			ordinaryCtx, stopOrdinary := context.WithCancel(t.Context())
+			ordinaryHook := "test:stop-after-ordinary-claim"
+			require.NoError(t, tx.Callback().Update().After("gorm:update").Register(ordinaryHook, func(update *gorm.DB) {
+				if values, ok := update.Statement.Dest.(map[string]any); ok && values["status"] == "claimed" && update.RowsAffected == 1 {
+					stopOrdinary()
+				}
+			}))
+			processed, err = app.runConsumerBatch(ordinaryCtx, 50)
+			stopOrdinary()
+			require.NoError(t, tx.Callback().Update().Remove(ordinaryHook))
+			if err != nil {
+				require.ErrorIs(t, err, context.Canceled)
+			}
+			require.Equal(t, 1, processed)
 			require.NoError(t, app.RunConsumerOnce(t.Context(), 50))
 			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id=?", original.EventID).Update("next_retry_at", time.Now().Unix()).Error)
 			require.NoError(t, ordinaryQuery.Find(&ordinaryBefore).Error)
@@ -298,9 +313,18 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 				require.NoError(t, app.RunConsumerOnce(t.Context(), 50))
 			}
 			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id=?", refund.EventID).Update("next_retry_at", time.Now().Unix()).Error)
-			processed, err = lane.RunDomesticCommissionConsumerOnce(t.Context(), 20)
+			// A restarted full Hub must finish the refund, even though the
+			// compatibility consumer recovered its expired claim earlier.
+			replacement := New(tx, tx, Config{InstanceID: "next-full-worker", FactProjectionEnabled: true, CommissionEnabled: true})
+			processed, err = replacement.runConsumerBatch(t.Context(), 20)
 			require.NoError(t, err)
 			assert.Equal(t, 1, processed)
+			require.NoError(t, tx.Where("event_id=?", refund.EventID).Take(&repaired).Error)
+			assert.Equal(t, "done", repaired.Status)
+			assert.Equal(t, replacement.config.InstanceID, repaired.LeaseOwner)
+			assert.Equal(t, app.config.InstanceID, delivery.LeaseOwner)
+			assert.Zero(t, repaired.LeaseUntil)
+			assert.Zero(t, delivery.LeaseUntil)
 			processed, err = lane.RunDomesticCommissionConsumerOnce(t.Context(), 20)
 			require.NoError(t, err)
 			assert.Zero(t, processed, "completed selected deliveries are not replayed")

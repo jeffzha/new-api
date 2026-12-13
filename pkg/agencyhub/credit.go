@@ -718,6 +718,9 @@ func (a *App) RetryCreditInvoiceEmails(ctx context.Context, limit int) (int, err
 	}
 	sent := 0
 	for _, invoice := range invoices {
+		if ctx.Err() != nil {
+			break
+		}
 		var term model.AgencyCreditTerms
 		if err := a.db.WithContext(ctx).Where("user_id = ?", invoice.UserID).First(&term).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -737,6 +740,9 @@ func (a *App) RetryCreditInvoiceEmails(ctx context.Context, limit int) (int, err
 				"updated_at_ms": now,
 			})
 			continue
+		}
+		if ctx.Err() != nil {
+			break
 		}
 		if err := a.sendCreditInvoice(invoice.UserID, invoice); err == nil {
 			sent++

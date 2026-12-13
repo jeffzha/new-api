@@ -8,6 +8,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/agencycontract"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestFactsProjectionContinuesWhenCommissionProcessingIsPaused(t *testing.T) {
@@ -49,6 +50,16 @@ func TestFactsProjectionContinuesWhenCommissionProcessingIsPaused(t *testing.T) 
 	require.Zero(t, ledgerCount)
 
 	app.config.CommissionEnabled = true
+	app.config.InstanceID = "reused-name"
+	claimed, token, err := app.claimCommissionJob(jobs[0].ID, time.Now().Unix())
+	require.NoError(t, err)
+	require.True(t, claimed)
+	// A stale pass cannot use a newer lease even when the instance name
+	// has been reused during rollback.
+	require.ErrorIs(t, app.processClaimedCommissionJob(t.Context(), jobs[0].ID, token-1), gorm.ErrRecordNotFound)
+	require.NoError(t, app.db.Model(&model.AgencyCommissionLedger{}).Where("event_id = ?", event.EventID).Count(&ledgerCount).Error)
+	require.Zero(t, ledgerCount)
+	require.NoError(t, app.db.Model(&model.AgencyCommissionJob{}).Where("id = ? AND lease_token = ?", jobs[0].ID, token).Update("status", "deferred").Error)
 	require.NoError(t, app.drainCommissionJobs(t.Context()))
 	require.NoError(t, app.db.Model(&model.AgencyCommissionLedger{}).Where("event_id = ?", event.EventID).Count(&ledgerCount).Error)
 	require.Equal(t, int64(1), ledgerCount)

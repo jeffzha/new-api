@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net/http"
@@ -195,22 +196,46 @@ func run() error {
 		return fmt.Errorf("initialize agency command transport: %w", err)
 	}
 	defer app.CloseCommandTransport()
-	app.SetReady(true)
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(quit)
+	var drain chan os.Signal
+	var done <-chan struct{}
+	var runID string
 	workerCtx, stopWorker := context.WithCancel(context.Background())
-	var workerDone <-chan struct{}
+	defer stopWorker()
 	if os.Getenv("AGENCY_HUB_BACKGROUND_DISABLED") != "true" {
-		workerDone = app.StartBackground(workerCtx)
-	}
-	defer func() {
-		stopWorker()
-		if workerDone != nil {
-			select {
-			case <-workerDone:
-			case <-time.After(55 * time.Second):
-				common.SysError("agency delivery drain timed out; verify outstanding leases before retirement")
+		if directory, configured := os.LookupEnv("AGENCY_HUB_HANDOFF_DIR"); configured {
+			if os.Getenv("OPS_GATEWAY_ID") != "gateway-production" || os.Getenv("AGENCY_HUB_INSTANCE_ID") != config.InstanceID || !config.FactProjectionEnabled {
+				return errors.New("worker handoff requires an explicit domestic fact worker identity")
 			}
+			lock, request, err := acquireWorker(directory, config.InstanceID)
+			if err != nil {
+				return err
+			}
+			// Keep the lock even after a drain request, until HTTP and the
+			// worker have both finished. Never start a successor on a timer.
+			defer lock.Close()
+			drain = request
+			defer signal.Stop(drain)
+			done, err = app.StartWorker(workerCtx)
+			if err != nil {
+				return fmt.Errorf("start agency worker: %w", err)
+			}
+		} else {
+			done = app.StartBackground(workerCtx)
 		}
-	}()
+		runID = fmt.Sprintf("instance=%q run=%s", config.InstanceID, rand.Text())
+		common.SysLog("agency worker started " + runID)
+		defer func() {
+			stopWorker()
+			if done != nil {
+				<-done
+				common.SysLog("agency worker drained " + runID)
+			}
+		}()
+	}
+	app.SetReady(true)
 	server := &http.Server{Addr: ":" + config.Port, Handler: app.Router(), ReadHeaderTimeout: 30 * time.Second}
 	serverErrors := make(chan error, 1)
 	go func() {
@@ -219,14 +244,27 @@ func run() error {
 			serverErrors <- err
 		}
 	}()
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	select {
-	case signal := <-quit:
-		stopWorker()
-		common.SysLog(fmt.Sprintf("received signal %v", signal))
-	case err := <-serverErrors:
-		return err
+	for {
+		select {
+		case sig := <-quit:
+			stopWorker()
+			common.SysLog(fmt.Sprintf("received signal %v", sig))
+		case <-drain:
+			stopWorker()
+			common.SysLog("agency worker drain requested " + runID)
+			drain = nil
+			continue
+		case <-done:
+			if workerCtx.Err() == nil {
+				return errors.New("agency worker stopped unexpectedly")
+			}
+			common.SysLog("agency worker drained " + runID)
+			done = nil
+			continue
+		case err := <-serverErrors:
+			return err
+		}
+		break
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

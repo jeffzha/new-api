@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -19,15 +20,43 @@ import (
 
 const deliveryLeaseName = "agency-billing-consumer"
 
-// StartBackground returns the drain signal for the existing delivery loop.
-// No second poller is required for settlements assigned to OPS.
+// StartBackground closes done only after every background role has returned.
 func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
+	done, _ := a.startWorker(ctx, false)
+	return done
+}
+
+// StartWorker admits the complete worker or none of it. A configured sender
+// that cannot start must not produce a seemingly successful worker handoff.
+func (a *App) StartWorker(ctx context.Context) (<-chan struct{}, error) {
+	return a.startWorker(ctx, true)
+}
+
+func (a *App) startWorker(ctx context.Context, strict bool) (<-chan struct{}, error) {
 	done := make(chan struct{})
 	if a.db == nil {
 		close(done)
-		return done
+		return done, errors.New("agency worker requires a database")
 	}
-	if err := agencyopspush.StartConfigured(ctx, a.db); err != nil {
+	if strict {
+		if !a.canConsumeDomesticCommission() {
+			close(done)
+			return done, errors.New("domestic handoff requires an identified fact worker")
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := model.ValidateDomesticCommissionClaims(a.db.WithContext(checkCtx))
+		cancel()
+		if err != nil {
+			close(done)
+			return done, err
+		}
+	}
+	var workers sync.WaitGroup
+	if err := agencyopspush.StartForHub(ctx, a.db, &workers); err != nil {
+		if strict {
+			close(done)
+			return done, err
+		}
 		common.SysError("distributor event sender not started: " + err.Error())
 	}
 	interval := 2 * time.Second
@@ -36,7 +65,7 @@ func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
 	dailyRunDate := ""
 	// Credit statements run in their own slow lane: SMTP delivery can block for
 	// tens of seconds, and the daily generation pass must not delay billing.
-	go func() {
+	workers.Go(func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		creditRunDate := ""
@@ -45,6 +74,9 @@ func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
 				localNow := time.Now().In(shanghai)
 				if key := localNow.Format("2006-01-02"); key != creditRunDate {
 					if _, err := a.ProcessCreditInvoices(ctx, localNow); err != nil {
@@ -52,19 +84,25 @@ func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
 					}
 					creditRunDate = key
 				}
+				if ctx.Err() != nil {
+					return
+				}
 				if _, err := a.ProcessCreditOverdue(ctx, localNow); err != nil {
 					common.SysError("agency credit overdue worker failed: " + err.Error())
+				}
+				if ctx.Err() != nil {
+					return
 				}
 				if _, err := a.RetryCreditInvoiceEmails(ctx, 5); err != nil {
 					common.SysError("agency credit invoice email worker failed: " + err.Error())
 				}
 			}
 		}
-	}()
+	})
 	// CSV generation can take much longer than a tick. Give exports their own
 	// bounded worker so a large file never stops commissions or provisioning.
 	if strings.TrimSpace(a.config.ExportDir) != "" {
-		go func() {
+		workers.Go(func() {
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
@@ -72,18 +110,23 @@ func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					if _, err := a.ProcessExportJobs(2); err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					if _, err := a.processExportJobs(ctx, 2); err != nil {
 						common.SysError("agency export worker failed: " + err.Error())
+					}
+					if ctx.Err() != nil {
+						return
 					}
 					if _, err := a.CleanupExpiredExportJobs(20); err != nil {
 						common.SysError("agency export cleanup failed: " + err.Error())
 					}
 				}
 			}
-		}()
+		})
 	}
-	go func() {
-		defer close(done)
+	workers.Go(func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -91,9 +134,12 @@ func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
 				localNow := time.Now().In(shanghai)
 				if dailyKey, cutoff, due := agencyDailyReconciliationSchedule(localNow, dailyRunDate); due {
-					dailyCtx, dailyCancel := context.WithTimeout(ctx, 2*time.Minute)
+					dailyCtx, dailyCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 					_, err := a.RunReconciliation(dailyCtx, "daily", dailyKey, cutoff)
 					dailyCancel()
 					if err != nil && !errors.Is(err, errReconciliationRunExists) {
@@ -101,8 +147,11 @@ func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
 					}
 					dailyRunDate = localNow.Format("2006-01-02")
 				}
+				if ctx.Err() != nil {
+					return
+				}
 				if a.config.ReconcileInterval > 0 && !time.Now().Before(nextReconcile) {
-					reconcileCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+					reconcileCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 					now := time.Now()
 					key := "scheduled-" + now.In(time.FixedZone("Asia/Shanghai", 8*60*60)).Format("200601021504")
 					if _, err := a.RunReconciliation(reconcileCtx, "scheduled", key, 0); err != nil && !errors.Is(err, errReconciliationRunExists) {
@@ -111,6 +160,9 @@ func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
 					cancel()
 					nextReconcile = time.Now().Add(a.config.ReconcileInterval)
 				}
+				if ctx.Err() != nil {
+					return
+				}
 				if err := a.CleanupExpiredDeliverySecrets(time.Now().Unix()); err != nil {
 					common.SysError("agency delivery-secret cleanup failed: " + err.Error())
 				}
@@ -118,8 +170,11 @@ func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
 				// and usage projection. If either capability is enabled, drain the
 				// delivery queue; the per-event switch decides whether commission is
 				// posted or left as a deferred job.
+				if ctx.Err() != nil {
+					return
+				}
 				if a.config.FactProjectionEnabled || a.config.CommissionEnabled {
-					if err := a.drainConsumerBudget(ctx); err != nil {
+					if err := a.drainConsumerBudget(ctx); err != nil && !errors.Is(err, context.Canceled) {
 						common.SysError("agency billing consumer failed: " + err.Error())
 					}
 				}
@@ -131,13 +186,20 @@ func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
 						common.SysError("agency commission worker failed: " + err.Error())
 					}
 				}
-				if _, err := a.ProcessProvisioningJobs(20); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				if _, err := a.processProvisioningJobs(ctx, 20); err != nil {
 					common.SysError("agency provisioning worker failed: " + err.Error())
 				}
 			}
 		}
+	})
+	go func() {
+		workers.Wait()
+		close(done)
 	}()
-	return done
+	return done, nil
 }
 
 // agencyDailyReconciliationSchedule retains the previous natural-day cutoff
@@ -183,13 +245,19 @@ func (a *App) drainCommissionJobs(ctx context.Context) error {
 		return err
 	}
 	for _, job := range jobs {
-		claimed, err := a.claimCommissionJob(job.ID, now)
+		if ctx.Err() != nil {
+			return nil
+		}
+		claimed, token, err := a.claimCommissionJob(job.ID, time.Now().Unix())
 		if err != nil || !claimed {
 			continue
 		}
-		if err := a.processClaimedCommissionJob(ctx, job.ID); err != nil {
+		processCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		err = a.processClaimedCommissionJob(processCtx, job.ID, token)
+		cancel()
+		if err != nil {
 			common.SysError("agency commission job failed: " + err.Error())
-			_ = a.db.Model(&model.AgencyCommissionJob{}).Where("id = ? AND status = ?", job.ID, "claimed").Updates(map[string]any{
+			_ = a.db.Model(&model.AgencyCommissionJob{}).Where("id = ? AND status = ? AND lease_owner = ? AND lease_token = ?", job.ID, "claimed", a.config.InstanceID, token).Updates(map[string]any{
 				"status": "retry", "attempts": job.Attempts + 1, "next_retry_at": time.Now().Unix() + retryDelay(job.Attempts+1), "lease_until": 0, "last_error": err.Error(),
 			})
 		}
@@ -197,17 +265,17 @@ func (a *App) drainCommissionJobs(ctx context.Context) error {
 	return nil
 }
 
-func (a *App) claimCommissionJob(id int64, now int64) (bool, error) {
+func (a *App) claimCommissionJob(id int64, now int64) (bool, int64, error) {
 	token := time.Now().UnixNano()
 	result := a.db.Model(&model.AgencyCommissionJob{}).Where("id = ? AND status IN ? AND next_retry_at <= ?", id, []string{"pending", "deferred", "retry"}, now).
 		Updates(map[string]any{"status": "claimed", "lease_owner": a.config.InstanceID, "lease_token": token, "lease_until": now + 60})
-	return result.RowsAffected == 1, result.Error
+	return result.RowsAffected == 1, token, result.Error
 }
 
-func (a *App) processClaimedCommissionJob(ctx context.Context, id int64) error {
+func (a *App) processClaimedCommissionJob(ctx context.Context, id, token int64) error {
 	return model.AgencyOpsTransaction(a.db.WithContext(ctx), func(tx *gorm.DB) error {
 		var job model.AgencyCommissionJob
-		if err := model.AgencyLockForUpdate(tx).Where("id = ? AND status = ? AND lease_owner = ?", id, "claimed", a.config.InstanceID).First(&job).Error; err != nil {
+		if err := model.AgencyLockForUpdate(tx).Where("id = ? AND status = ? AND lease_owner = ? AND lease_token = ?", id, "claimed", a.config.InstanceID, token).First(&job).Error; err != nil {
 			return err
 		}
 		var event agencycontract.BillingEvent
@@ -312,13 +380,9 @@ func (a *App) runBillingDeliveryBatch(ctx context.Context, limit int, selectedOn
 		}
 		delivery := candidate.AgencyEventDelivery
 		selected := delivery.Status == model.DomesticCommissionDeliveryPending || delivery.Status == model.DomesticCommissionDeliveryRetry
-		claimCtx := context.Background()
-		claimCancel := func() {}
-		if selected {
-			// A stop can race the database commit. Finish this in-flight CAS
-			// with a short timeout, then stop before claiming any successor.
-			claimCtx, claimCancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		}
+		// A stop can race either kind of claim. Finish this admitted CAS
+		// and its transaction, but never take the next row on shutdown.
+		claimCtx, claimCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		claimed, leaseToken, err := a.claimDeliveryContext(claimCtx, delivery)
 		claimCancel()
 		if err != nil {
@@ -335,13 +399,7 @@ func (a *App) runBillingDeliveryBatch(ctx context.Context, limit int, selectedOn
 		}
 		delivery.LeaseOwner = a.config.InstanceID
 		delivery.LeaseToken = leaseToken
-		processCtx := ctx
-		cancel := func() {}
-		if selected {
-			// Stop before the next claim, but finish the already claimed delivery
-			// synchronously within its 60-second lease, also in the full Hub.
-			processCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
-		}
+		processCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 		err = a.processDelivery(processCtx, delivery)
 		cancel()
 		if err != nil {

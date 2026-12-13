@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -14,7 +15,7 @@ import (
 
 // The Hub and its short-lived operator bridge share a container, not memory.
 // A private datagram only wakes the existing durable sender; it carries no data.
-func listenForCommits(ctx context.Context, path string) error {
+func listenForCommits(ctx context.Context, path string, workers *sync.WaitGroup) error {
 	if path == "" {
 		return nil
 	}
@@ -57,12 +58,21 @@ func listenForCommits(ctx context.Context, path string) error {
 		connection.Close()
 		return errors.New("distributor wake socket permissions unavailable")
 	}
-	go func() {
-		<-ctx.Done()
+	// Unlink the socket we own before closing it. A replacement can bind
+	// immediately after close; a deferred Remove would delete that listener.
+	owned, err := os.Lstat(path)
+	if err != nil {
 		connection.Close()
-	}()
-	go func() {
-		defer os.Remove(path)
+		return errors.New("distributor wake socket identity unavailable")
+	}
+	workers.Go(func() {
+		<-ctx.Done()
+		if current, err := os.Lstat(path); err == nil && os.SameFile(owned, current) {
+			_ = os.Remove(path)
+		}
+		connection.Close()
+	})
+	workers.Go(func() {
 		var message [2]byte
 		for {
 			size, _, err := connection.ReadFromUnix(message[:])
@@ -76,7 +86,7 @@ func listenForCommits(ctx context.Context, path string) error {
 				}
 			}
 		}
-	}()
+	})
 	return nil
 }
 

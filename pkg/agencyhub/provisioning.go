@@ -6,6 +6,7 @@ package agencyhub
 // a retry has taken ownership.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -163,6 +164,10 @@ func (a *App) EnqueueProvisioningJob(userID int64, inviteCode string, rootID int
 // multiple hub instances: ownership is acquired with a status CAS and the
 // fencing token is checked again in the final binding transaction.
 func (a *App) ProcessProvisioningJobs(limit int) (int, error) {
+	return a.processProvisioningJobs(context.Background(), limit)
+}
+
+func (a *App) processProvisioningJobs(ctx context.Context, limit int) (int, error) {
 	if !common.AgencyOnboardingEnabled() {
 		return 0, nil
 	}
@@ -181,6 +186,9 @@ func (a *App) ProcessProvisioningJobs(limit int) (int, error) {
 	}
 	processed := 0
 	for _, candidate := range jobs {
+		if ctx.Err() != nil {
+			break
+		}
 		claimed, token, err := a.claimProvisioningJob(candidate.ID)
 		if err != nil {
 			return processed, err

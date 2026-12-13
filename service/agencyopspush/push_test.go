@@ -118,8 +118,9 @@ func TestBridgeCommitWakesPrivateSender(t *testing.T) {
 	path := filepath.Join(directory, "private", "wake.sock")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	require.NoError(t, listenForCommits(ctx, path))
-	require.Error(t, listenForCommits(ctx, path), "a live listener must not be replaced")
+	var workers sync.WaitGroup
+	require.NoError(t, listenForCommits(ctx, path, &workers))
+	require.Error(t, listenForCommits(ctx, path, &workers), "a live listener must not be replaced")
 	info, err := os.Stat(path)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
@@ -140,14 +141,18 @@ func TestBridgeCommitWakesPrivateSender(t *testing.T) {
 	assert.False(t, notifyCommit(filepath.Join(directory, "missing.sock")), "lost hints are recoverable, not command failures")
 	file := filepath.Join(directory, "private", "ordinary-file")
 	require.NoError(t, os.WriteFile(file, []byte("keep"), 0600))
-	assert.Error(t, listenForCommits(ctx, file))
+	assert.Error(t, listenForCommits(ctx, file, &workers))
 	content, err := os.ReadFile(file)
 	require.NoError(t, err)
 	assert.Equal(t, "keep", string(content))
 	public := filepath.Join(directory, "public")
 	require.NoError(t, os.Mkdir(public, 0755))
 	require.NoError(t, os.Chmod(public, 0755))
-	assert.Error(t, listenForCommits(ctx, filepath.Join(public, "wake.sock")))
+	assert.Error(t, listenForCommits(ctx, filepath.Join(public, "wake.sock"), &workers))
+	cancel()
+	workers.Wait()
+	_, err = os.Lstat(path)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestDistributorEventsAcrossDatabases(t *testing.T) {
@@ -942,4 +947,32 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			t.Log(fmt.Sprintf("verified %s %s", dialect, version))
 		})
 	}
+}
+
+func TestHubDrainCompletesDurableAck(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "outbox.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	defer pool.Close()
+	require.NoError(t, db.AutoMigrate(&model.AgencyOpsEvent{}, &model.AgencyOpsSenderLease{}))
+	row := model.AgencyOpsEvent{EventID: "handing-off", Status: "queued", Payload: `{"eventId":"handing-off"}`}
+	require.NoError(t, db.Create(&row).Error)
+	ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel() // The Hub was asked to drain after OPS accepted the event.
+		_, _ = w.Write([]byte(`{"data":{"durable":true,"accepted":["handing-off"]}}`))
+	}))
+	defer server.Close()
+	s, err := New(db, server.URL, "local-fixture", "local-fixture")
+	require.NoError(t, err)
+	_, err = s.step(ctx, true)
+	require.NoError(t, err)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	var stored model.AgencyOpsEvent
+	require.NoError(t, db.First(&stored, row.ID).Error)
+	require.Equal(t, "delivered", stored.Status)
+	require.Zero(t, stored.LeaseUntil)
+	require.Equal(t, 1, stored.Attempts)
 }

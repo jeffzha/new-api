@@ -65,6 +65,10 @@ func filterCustomerDirectory(db *gorm.DB, search string) (*gorm.DB, error) {
 // The generated file is private to the configured export directory and the
 // job retains only a relative file key and content hash.
 func (a *App) ProcessExportJobs(limit int) (int, error) {
+	return a.processExportJobs(context.Background(), limit)
+}
+
+func (a *App) processExportJobs(ctx context.Context, limit int) (int, error) {
 	if a == nil || a.db == nil || limit <= 0 {
 		return 0, nil
 	}
@@ -89,7 +93,7 @@ func (a *App) ProcessExportJobs(limit int) (int, error) {
 		Updates(map[string]any{"status": "queued", "lease_owner": "", "lease_until": 0}).Error; err != nil {
 		return 0, err
 	}
-	for processed < limit {
+	for processed < limit && ctx.Err() == nil {
 		var job model.AgencyExportJob
 		claimed := false
 		owner, err := randomToken(24)

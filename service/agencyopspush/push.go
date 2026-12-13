@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -60,6 +61,16 @@ func New(db *gorm.DB, base, gateway, key string) (*Sender, error) {
 }
 
 func StartConfigured(ctx context.Context, db *gorm.DB) error {
+	return startConfigured(ctx, db, new(sync.WaitGroup), false)
+}
+
+// StartForHub joins the existing sender and its private wake socket to the
+// Hub's drain barrier. Other callers retain their existing cancellation policy.
+func StartForHub(ctx context.Context, db *gorm.DB, workers *sync.WaitGroup) error {
+	return startConfigured(ctx, db, workers, true)
+}
+
+func startConfigured(ctx context.Context, db *gorm.DB, workers *sync.WaitGroup, drain bool) error {
 	if os.Getenv("OPS_DISTRIBUTOR_EVENTS_ENABLED") != "true" {
 		return nil
 	}
@@ -70,14 +81,18 @@ func StartConfigured(ctx context.Context, db *gorm.DB) error {
 	if !db.Migrator().HasTable(&model.AgencyOpsEvent{}) || !db.Migrator().HasTable(&model.AgencyOpsObjectRevision{}) || !db.Migrator().HasTable(&model.AgencyOpsSenderLease{}) {
 		return errors.New("distributor event schema requires migration")
 	}
-	if err := listenForCommits(ctx, os.Getenv("OPS_DISTRIBUTOR_WAKE_SOCKET")); err != nil {
+	if err := listenForCommits(ctx, os.Getenv("OPS_DISTRIBUTOR_WAKE_SOCKET"), workers); err != nil {
 		return err
 	}
-	go s.Run(ctx)
+	workers.Go(func() { s.run(ctx, drain) })
 	return nil
 }
 
 func (s *Sender) Run(ctx context.Context) {
+	s.run(ctx, false)
+}
+
+func (s *Sender) run(ctx context.Context, drain bool) {
 	resume, sampled := time.Time{}, time.Time{}
 	load := 100.0
 	// Every process that creates facts runs a sender. Only one may send at
@@ -101,9 +116,12 @@ func (s *Sender) Run(ctx context.Context) {
 		}
 		paused := load >= 70 || !resume.IsZero()
 		wait := 30 * time.Second
+		if ctx.Err() != nil {
+			return
+		}
 		if !paused {
 			stepCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
-			next, err := s.Step(stepCtx)
+			next, err := s.step(stepCtx, drain)
 			wait = next
 			cancel()
 			if err != nil {
@@ -166,6 +184,10 @@ func (s *Sender) claimLease(tx *gorm.DB, now int64) (bool, error) {
 // Step uses short claim/ack transactions; all HTTP is between them. Each event
 // retains its ID on retry, including after a successful receive with a lost ACK.
 func (s *Sender) Step(ctx context.Context) (time.Duration, error) {
+	return s.step(ctx, false)
+}
+
+func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 	now := s.Now().UnixMilli()
 	if s.FlushStats || s.FlushStates {
 		var owner bool
@@ -199,6 +221,20 @@ func (s *Sender) Step(ctx context.Context) (time.Duration, error) {
 				common.SysError("distributor report snapshot flush unavailable; checkpoints retained")
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		return time.Second, ctx.Err()
+	}
+	// Do not abandon an admitted claim between the HTTP response and its
+	// durable ACK. Keep the original deadline, shorter than the sender lease.
+	if drain {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			return time.Second, errors.New("hub sender needs a bounded step")
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline)
+		defer cancel()
 	}
 	var leased []model.AgencyOpsEvent
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

@@ -448,7 +448,7 @@ func InitResources() error {
 		common.FatalLog("failed to initialize database: " + err.Error())
 		return err
 	}
-	if model.DomesticCommissionPlanningEnabled() {
+	if model.DomesticCommissionPlanningEnabled() || model.DomesticCommissionChatScope() != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		err := model.ValidateDomesticCommissionClaims(model.DB.WithContext(ctx))
 		cancel()

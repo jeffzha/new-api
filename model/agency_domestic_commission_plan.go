@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -84,4 +85,49 @@ func EnrollDomesticCommissionPlan(ctx context.Context, db *gorm.DB, plan Domesti
 // refunds keep their owner even across disabled configuration or old binaries.
 func DomesticCommissionPlanningEnabled() bool {
 	return os.Getenv("OPS_GATEWAY_ID") == "gateway-production" && os.Getenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED") == "true"
+}
+
+// Closing the operator's enrollment switch must not abandon an already
+// reviewed in-flight request. The chat producer has a separate, exact scope.
+func DomesticCommissionChatScope() string {
+	if os.Getenv("OPS_GATEWAY_ID") != "gateway-production" {
+		return ""
+	}
+	return os.Getenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE")
+}
+
+// The caller already holds the same segment-zero journal lock as enrollment.
+// Use a current read (including under MySQL REPEATABLE READ). This only selects
+// the representation of a frozen quote; the outbox trigger decides ownership.
+func domesticCommissionChatComponentsTx(tx *gorm.DB, journal *AgencyBillingJournal, snapshot agencycontract.PricingSnapshot, input agencycontract.BillingEvent) (bool, error) {
+	scope := DomesticCommissionChatScope()
+	if scope == "" || input.Endpoint != "/v1/chat/completions" || input.EventType != "agency.billing_finalized" ||
+		input.BusinessStatus != "success" || input.ChargedTotalQuota <= 0 || input.CommissionableQuota != input.ChargedTotalQuota ||
+		input.NoncommissionableQuota != 0 || input.TheoreticalCommissionQuota <= 0 || len(input.CommissionSplits) != 0 ||
+		journal.Status != "reserved" || journal.CurrencyCode != "CNY" || journal.ChargeID != input.FinancialChargeID ||
+		snapshot.FinancialChargeID != journal.ChargeID || snapshot.UserID != journal.UserID || snapshot.CurrencyCode != "CNY" ||
+		!snapshot.CommissionEligible || len(snapshot.Hierarchy) > 1 || snapshot.AgencyID <= 0 || snapshot.TokenID <= 0 ||
+		journal.TokenID == nil || *journal.TokenID != snapshot.TokenID || input.TokenID == nil || *input.TokenID != snapshot.TokenID ||
+		scope != fmt.Sprintf("%d:%d:%d", snapshot.AgencyID, snapshot.UserID, snapshot.TokenID) {
+		return false, nil
+	}
+	var basis struct {
+		Version string    `json:"version"`
+		Task    *struct{} `json:"frozen_task_basis"`
+	}
+	if common.UnmarshalJsonStr(input.BillingBasis, &basis) != nil || basis.Version != "gateway-basis-v1" || basis.Task != nil {
+		return false, nil
+	}
+	var plan DomesticCommissionPlan
+	err := AgencyLockForUpdate(tx).Where("charge_id = ?", journal.ChargeID).Take(&plan).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	now := time.Now().UnixMilli()
+	return plan.ChargeID == journal.ChargeID && plan.UserID == journal.UserID && plan.AgencyID == snapshot.AgencyID &&
+		now >= plan.EffectiveAtMS && now < plan.ExpiresAtMS &&
+		(input.OccurredAtMS == 0 || input.OccurredAtMS >= plan.EffectiveAtMS && input.OccurredAtMS < plan.ExpiresAtMS), nil
 }

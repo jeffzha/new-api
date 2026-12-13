@@ -3,6 +3,7 @@ package agencyhub
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -80,6 +81,8 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 			})
 			t.Setenv("OPS_GATEWAY_ID", "gateway-production")
 			t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "false")
+			t.Setenv("AGENCY_COMPONENT_BILLING_ENABLED", "false")
+			t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", "")
 			key := common.GetUUID()[:12]
 			agency := model.Agency{Code: key, DisplayName: "Local enrolled charge", InviteCode: key, Status: "active", Version: 1}
 			require.NoError(t, tx.Create(&agency).Error)
@@ -150,15 +153,65 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 				require.NoError(t, tx.Model(target).Where("event_id = ?", original.EventID).Count(&count).Error)
 				require.Zero(t, count, "rolled back settlement must not publish ownership or financial facts: %T", target)
 			}
+			// Normal chat does not supply components. The operator can close new
+			// enrollments without abandoning an exact, previously reviewed charge.
+			scope := fmt.Sprintf("%d:%d:%d", agency.ID, user.Id, token.Id)
+			chat := func(event agencycontract.BillingEvent) agencycontract.BillingEvent {
+				event.Components = nil
+				event.Endpoint = "/v1/chat/completions"
+				event.EventType = "agency.billing_finalized"
+				event.BillingBasis = `{"version":"gateway-basis-v1","is_stream":true}`
+				tokenID := int64(token.Id)
+				event.TokenID = &tokenID
+				return event
+			}
+			selected, ordinary, outside = chat(selected), chat(ordinary), chat(outside)
+			legacyOnly := func(event agencycontract.BillingEvent) {
+				t.Helper()
+				require.ErrorIs(t, tx.Transaction(func(y *gorm.DB) error {
+					got, err := model.AgencyCommitWalletChargeTx(y, event, token.Key)
+					require.NoError(t, err)
+					require.Equal(t, agencycontract.SchemaVersion, got.SchemaVersion)
+					require.EqualValues(t, 40, got.CommissionAmountMicros)
+					require.NoError(t, y.Model(&model.DomesticCommissionClaim{}).Count(&count).Error)
+					require.Zero(t, count)
+					return rolledBack
+				}), rolledBack)
+			}
+			legacyOnly(selected)
+			t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", scope+"0")
+			legacyOnly(selected)
+			t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", scope)
+			t.Setenv("OPS_GATEWAY_ID", "gateway-overseas")
+			legacyOnly(selected)
+			t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+			stale := selected
+			stale.OccurredAtMS = plan.EffectiveAtMS - 1
+			legacyOnly(stale)
+			task := selected
+			task.Endpoint = "/v1/videos"
+			legacyOnly(task)
+			task = selected
+			task.BillingBasis = fmt.Sprintf(`{"version":"gateway-basis-v1","frozen_task_basis":{"version":%q}}`, model.AgencyTaskChargeBasisVersion)
+			legacyOnly(task)
 			original, err := model.AgencyCommitWalletCharge(selected, token.Key)
 			require.NoError(t, err)
+			require.Equal(t, agencycontract.ComponentSchemaVersion, original.SchemaVersion)
+			require.Len(t, original.Components, 1)
+			require.Equal(t, "default", original.Components[0].ComponentID)
+			require.EqualValues(t, 40, original.CommissionAmountMicros)
+			t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", "")
 			replay, err := model.AgencyCommitWalletCharge(selected, token.Key)
 			require.NoError(t, err)
 			assert.Equal(t, original, replay)
+			t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", scope)
 			legacy, err := model.AgencyCommitWalletCharge(ordinary, token.Key)
 			require.NoError(t, err)
+			require.Equal(t, agencycontract.SchemaVersion, legacy.SchemaVersion)
 			other, err := model.AgencyCommitWalletCharge(outside, token.Key)
 			require.NoError(t, err)
+			require.Equal(t, agencycontract.SchemaVersion, other.SchemaVersion)
+			t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", "")
 			cancelled = agencycontract.BillingEvent{FinancialChargeID: cancelled.FinancialChargeID, UserID: cancelled.UserID, BusinessStatus: "cancelled"}
 			cancel, err := model.AgencyCommitWalletCharge(cancelled, token.Key)
 			require.NoError(t, err)
@@ -181,7 +234,7 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 					EntryType: "earned", AgencyID: agency.ID, CurrencyCode: "CNY", AmountMicros: 40}).Error
 			}), "ownership is immutable")
 			refundInput := model.AgencyComponentRefundInput{UserID: original.UserID, ChargeID: plan.ChargeID,
-				ComponentID: "model", RefundID: "partial-after-selection", CumulativeQuota: 50, Reason: "fixture refund"}
+				ComponentID: "default", RefundID: "partial-after-selection", CumulativeQuota: 50, Reason: "fixture refund"}
 			refund, err := model.AgencyRefundWalletCharge(refundInput, token.Key)
 			require.NoError(t, err)
 			assert.EqualValues(t, 20, refund.ReversedCommissionAmountMicros)

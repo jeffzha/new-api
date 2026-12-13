@@ -317,6 +317,11 @@ func AgencyCommitWalletChargeTx(tx *gorm.DB, input agencycontract.BillingEvent, 
 				if len(input.Components) > 0 && !componentBilling {
 					return ErrAgencyChargeConflict
 				}
+			} else if err == nil && !componentBilling {
+				componentBilling, err = domesticCommissionChatComponentsTx(tx, &journal, snapshot, input)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		if input.BusinessStatus != "cancelled" && componentBilling {

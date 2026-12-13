@@ -20,6 +20,78 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDomesticCommissionNoFinancialReplay(t *testing.T) {
+	scope := opsbridge.DomesticReceiptScope{Tenant: "cn", Gateway: "gateway-production", User: "9", Agency: "7", Distributor: "domestic"}
+	first, refund := `{"event_id":"charge"}`, `{"event_id":"refund"}`
+	confirmed, requests := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/gateway/agency-center/domestic-commission/receipt":
+			var query opsbridge.DomesticReceiptScope
+			if !assert.NoError(t, common.DecodeJson(r.Body, &query)) {
+				return
+			}
+			assert.Equal(t, opsbridge.BillingSourceProof(first), query.FirstHash)
+			digest := ""
+			if confirmed > 0 {
+				digest += opsbridge.BillingSourceProof(first)
+			}
+			if confirmed > 1 {
+				digest += opsbridge.BillingSourceProof(refund)
+			}
+			body, err := common.Marshal(map[string]any{"data": opsbridge.DomesticReceipt{DomesticReceiptScope: query, Confirmed: confirmed, PrefixHash: opsbridge.BillingSourceProof(digest)}})
+			assert.NoError(t, err)
+			_, _ = w.Write(body)
+		case "/api/v1/gateway/agency-center/billing-events":
+			requests++
+			assert.Empty(t, r.Header.Get("Idempotency-Key"))
+			if requests == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			var batch struct {
+				Raw []string `json:"rawEvents"`
+			}
+			assert.NoError(t, common.DecodeJson(r.Body, &batch))
+			assert.Equal(t, []string{refund}, batch.Raw)
+			confirmed = 2
+			fmt.Fprint(w, `{"data":{"accepted":1,"duplicates":0}}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	cfg := opsbridge.Config{URL: server.URL, GatewayID: scope.Gateway, Key: "fixture", StateDir: t.TempDir()}
+	run := func(events []string, apply bool) (int, error) {
+		t.Helper()
+		b, err := opsbridge.Open(cfg)
+		require.NoError(t, err)
+		defer b.Close()
+		return b.DeliverDomesticBatch(t.Context(), scope, events, apply)
+	}
+	_, err := run([]string{first}, false)
+	require.NoError(t, err)
+	require.Zero(t, requests)
+	_, err = run([]string{first}, true)
+	require.Error(t, err)
+	_, err = run([]string{first, refund}, true)
+	require.ErrorContains(t, err, "unresolved")
+	require.Equal(t, 1, requests)
+	confirmed = 1 // the original attempt has since been reconciled by OPS
+	_, err = run([]string{first}, true)
+	require.NoError(t, err)
+	require.Equal(t, 1, requests)
+	n, err := run([]string{first, refund}, true)
+	require.NoError(t, err)
+	require.Equal(t, 2, n)
+	_, err = run([]string{first, first}, true)
+	require.ErrorContains(t, err, "prefix")
+	confirmed = 1
+	_, err = run([]string{first, refund}, true)
+	require.ErrorContains(t, err, "unresolved")
+	require.Equal(t, 2, requests)
+}
+
 func TestOpsOutboxRestartAndConflict(t *testing.T) {
 	status := 503
 	attempts := 0

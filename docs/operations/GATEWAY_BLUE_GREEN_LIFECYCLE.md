@@ -97,6 +97,13 @@
 - `AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED=true` 仅用于受保护的单次登记命令。只对已预扣、未结算且经复核的准确原单预检再登记，核对租户、分销商、版本、证据哈希和时间窗。命令若晚于结算，不追认、不重发付费请求。关闭新登记不改变在途范围。仅普通 `/v1/chat/completions`（无查询串）、单层人民币、正价差、全部为可计佣模型费用且窗口内的成功结算可复用默认单项分摊；冻结异步任务、已有显式分项及未选业务沿用原路径。不要用赠送额度作为实付证明。
 - 结算时锁定原 journal 后读取准确计划。归属仍由原 outbox 事务核对 v2、实际正佣金、事件时间和数据库时间等条件后产生。逐一核对已提交的计划、原单、`default` 分项、唯一归属、投递和 OPS 回执；窗口过期、无正佣金、旧实例生成 v1 等无归属的订单不得手工补归属。先停止新增登记，待已选在途结算全部核实再撤范围；原单重试、退款和提现恢复仍需保留兼容消费者、原始凭据和查单能力。禁止通过切换端口或补写旧账来模拟通过。
 
+### 首单限定投递与中断恢复
+
+1. 只用国内单次命令 `agency-commission-claim`，不新增常驻进程或定时器，不开全站 `OPS_BRIDGE_ENABLED`。预检正式版本、国内绑定、资金证明、原单归属、旧账、实际处理者与租约。OPS 两槽和回退入口均须支持 `agency-center/domestic-commission/receipt`。确认入口不自动重试财务 POST。只用本区域 HTTPS `OPS_BRIDGE_URL` 和 `OPS_GATEWAY_KEY`，凭据与 PostgreSQL `SQL_DSN` 原地加载；明文 HTTP 仅本地回环隔离测试。核实 `OPS_GATEWAY_ID`、`AGENCY_COMMISSION_OPS_TENANT`、`AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE` 与原审批一致。
+2. `AGENCY_COMMISSION_DELIVERY_DIR` 为该身份唯一的 0700 绝对目录，单机持久、专人控制、禁止软链接，所有执行者使用同一位置和同一发布锁。保留 `selected-commission-v1` 中的互斥锁和发送记录，不清空、不更换路径绕过未决结果，不与普通桥接共用。单次执行 `-delivery`，传原审批的 `-tenant -distributor -agency -user -token-id -charge -event -source-hash -evidence-hash -review-version -effective-at-ms`，不附预选截止参数。默认只核对，输出 `events/confirmed/remaining/batch_hash`，不触发登记或批量发布。
+3. 只允许该客户从首条实付回调开始，资金流水、同一原单预扣、单级人民币聊天结算及其关联冲回。每条最多 64 KiB，最多 64 条，共 256 KiB。其他订单、缺实付证明、授信还款、充值撤销、缺序、非单事件、旧佣金账或任务冲突均需人工复核。复核新增内容后，原参数加 `-apply -batch-hash <刚核实的摘要>`；命令重读原账，最多一次发送已确认前缀之外的连续事件，再核对 OPS 整段摘要。变更后重新预览。不写本地账务库或全局发布表。
+4. OPS 结果未知、接收进度回退或本地发送记录与远端不符，暂停并核对双方原始证据。只先重做预览，不轮询重发，不删记录。另按原流程核验用量、原账最新版本、登记、正常关账、税后可提金额及唯一占用。投递成功不能用来证明已完成财务接管或退役旧后台。
+
 ## 2026-12-10 实际迁移记录
 
 - 网关发布源码 `8f2f4f711c0eaee440b906a53076a385d0472bab` 来自远端固定归档，不读取其他工作区。当前蓝绿为 `cn-gateway-roles-8f2f4f711-blue/green`，唯一热备为已验收的 `cn-gateway-d8ace7402-blue`；旧 master、旧绿、旧 timer canary 和旧备用已核对排空后停止，镜像和静态资源保留。

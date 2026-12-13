@@ -80,6 +80,11 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 				require.NoError(t, tx.Rollback().Error)
 			})
 			t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+			if dialect == "sqlite" {
+				var version string
+				require.NoError(t, tx.Raw("SELECT sqlite_version()").Scan(&version).Error)
+				t.Logf("SQLite %s", version)
+			}
 			t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "false")
 			t.Setenv("AGENCY_COMPONENT_BILLING_ENABLED", "false")
 			t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", "")
@@ -182,6 +187,90 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 			t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", scope+"0")
 			legacyOnly(selected)
 			t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", scope)
+			// A pilot uses its own continuous, paid timeline. Exercise two funding
+			// facts and two partial refunds in a rollback-only account fixture.
+			require.ErrorIs(t, tx.Transaction(func(y *gorm.DB) error {
+				model.DB = y
+				defer func() { model.DB = tx }()
+				customer := model.User{Username: key + "pilot", AffCode: key + "p", Status: common.UserStatusEnabled, BillingMode: model.AgencyDurableBillingMode, FundingVersion: 1, Quota: 100}
+				require.NoError(t, y.Create(&customer).Error)
+				pilotToken := model.Token{UserId: customer.Id, Key: key + "pilot", RemainQuota: 100, Status: common.TokenStatusEnabled}
+				require.NoError(t, y.Create(&pilotToken).Error)
+				uid, tid := int64(customer.Id), int64(pilotToken.Id)
+				require.NoError(t, y.Create(&model.AgencyActiveUserBinding{AgencyID: agency.ID, UserID: uid, BindingID: uid, Revision: 1}).Error)
+				require.NoError(t, y.Create(&model.AgencyFundingAccount{UserID: uid, Version: 1}).Error)
+				for _, id := range []string{key + "1", key + "2"} {
+					require.NoError(t, model.RecordAgencyTopup(y, uid, "payment_self", id, "payment_callback", 50, 0, &model.TopupFundingSnapshot{Payment: &model.TopupPaymentSnapshot{PaymentReference: id, ActualMoney: "1", CurrencyCode: "CNY"}}))
+				}
+				charge := key + "-pilot"
+				quote := agencycontract.PricingSnapshot{AgencyID: agency.ID, BindingID: uid, CommissionEligible: true, CurrencyCode: "CNY", QuotaPerUnit: "1000000", ExchangeRate: "1"}
+				_, err := model.TryReserveAgencyWalletAndTokenWithSnapshot(customer.Id, pilotToken.Id, 100, pilotToken.Key, charge, 100, false, &quote)
+				require.NoError(t, err)
+				p := plan
+				p.ChargeID, p.UserID = charge, uid
+				t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "true")
+				require.NoError(t, model.EnrollDomesticCommissionPlan(t.Context(), y, p, true))
+				t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "false")
+				t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", fmt.Sprintf("%d:%d:%d", agency.ID, uid, tid))
+				defer t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", scope)
+				e := chat(selected)
+				e.FinancialChargeID, e.UserID, e.TokenID = charge, uid, &tid
+				got, err := model.AgencyCommitWalletCharge(e, pilotToken.Key)
+				require.NoError(t, err)
+				var owned model.DomesticCommissionClaim
+				require.NoError(t, y.Where("event_id = ?", got.EventID).Take(&owned).Error)
+				read := func(claim model.DomesticCommissionClaim, tokenID int64) ([]model.AgencyBillingOutbox, error) {
+					return model.DomesticCommissionBatch(t.Context(), y, claim, agency.ID, tokenID)
+				}
+				for i, amount := range []int64{0, 20, 50} {
+					if amount != 0 {
+						_, err = model.AgencyRefundWalletCharge(model.AgencyComponentRefundInput{UserID: uid, ChargeID: charge, ComponentID: "default", RefundID: fmt.Sprintf("%s-%d", charge, i), CumulativeQuota: amount, Reason: "fixture"}, pilotToken.Key)
+						require.NoError(t, err)
+					}
+					rows, err := read(owned, tid)
+					require.NoError(t, err)
+					require.Len(t, rows, i+4)
+					require.Equal(t, got.EventID, rows[3].EventID)
+				}
+				_, err = read(owned, tid+1)
+				require.Error(t, err)
+				bad := owned
+				bad.EvidenceHash = model.AgencyComponentKey("other distributor")
+				_, err = read(bad, tid)
+				require.Error(t, err)
+				for _, change := range []func(*gorm.DB) error{
+					func(z *gorm.DB) error {
+						return z.Create(&model.AgencyCommissionJob{EventID: got.EventID, Status: "pending"}).Error
+					},
+					func(z *gorm.DB) error {
+						return z.Model(&model.AgencyFundingLedger{}).Where("user_id=? AND money_seq=1", uid).Update("paid_delta", 0).Error
+					},
+					func(z *gorm.DB) error {
+						return z.Model(&model.AgencyBillingOutbox{}).Where("user_id=? AND money_seq=3", uid).Update("payload_hash", bad.EvidenceHash).Error
+					},
+					func(z *gorm.DB) error {
+						return z.Where("user_id=? AND money_seq=5", uid).Delete(&model.AgencyBillingOutbox{}).Error
+					},
+					func(z *gorm.DB) error {
+						return z.Model(&model.AgencyTopupFact{}).Where("user_id=?", uid).Update("payment_reference", "").Error
+					},
+				} {
+					require.ErrorIs(t, y.Transaction(func(z *gorm.DB) error {
+						require.NoError(t, change(z))
+						rows, err := model.DomesticCommissionBatch(t.Context(), z, owned, agency.ID, tid)
+						require.Error(t, err)
+						require.Nil(t, rows)
+						return rolledBack
+					}), rolledBack)
+				}
+				otherQuote := quote
+				otherQuote.FinancialChargeID = ""
+				_, err = model.TryReserveAgencyWalletAndTokenWithSnapshot(customer.Id, pilotToken.Id, 10, pilotToken.Key, charge+"-other", 10, false, &otherQuote)
+				require.NoError(t, err)
+				_, err = read(owned, tid)
+				require.ErrorContains(t, err, "mixed or missing source operations")
+				return rolledBack
+			}), rolledBack)
 			t.Setenv("OPS_GATEWAY_ID", "gateway-overseas")
 			legacyOnly(selected)
 			t.Setenv("OPS_GATEWAY_ID", "gateway-production")

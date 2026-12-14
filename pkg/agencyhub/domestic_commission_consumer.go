@@ -57,6 +57,13 @@ func (a *App) StartDomesticCommissionProjection(ctx context.Context, granted fun
 	if err := a.validateDomesticCommissionConsumer(); err != nil {
 		return nil, err
 	}
+	// The serving slot creates the usage fact and daily statistic. Their
+	// outbox hooks run in this process; the separate sender cannot recreate
+	// missing events from a delivery already marked done.
+	if os.Getenv("OPS_DISTRIBUTOR_EVENTS_ENABLED") != "true" {
+		common.SysError("agency selected-only requires OPS_DISTRIBUTOR_EVENTS_ENABLED=true")
+		return nil, ErrStandbyPreflight
+	}
 	check, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := model.ValidateDomesticCommissionClaims(a.db.WithContext(check)); err != nil {

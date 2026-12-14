@@ -45,6 +45,13 @@ func TestDomesticSelectedHandoffAcrossDialects(t *testing.T) {
 			app := New(tx, tx, Config{InstanceID: "state-blue", FactProjectionEnabled: true})
 			ordinary := model.AgencyEventDelivery{EventID: "ordinary-active", Status: "claimed", LeaseUntil: 1}
 			require.NoError(t, tx.Create(&ordinary).Error)
+			for _, capture := range []string{"", "false", "TRUE"} {
+				t.Setenv("OPS_DISTRIBUTOR_EVENTS_ENABLED", capture)
+				done, err := app.StartDomesticCommissionProjection(t.Context(), func() bool { return true })
+				require.ErrorIs(t, err, ErrStandbyPreflight)
+				require.Nil(t, done)
+			}
+			t.Setenv("OPS_DISTRIBUTOR_EVENTS_ENABLED", "true")
 			for _, granted := range []func() bool{nil, func() bool { return false }} {
 				done, err := app.StartDomesticCommissionProjection(t.Context(), granted)
 				require.ErrorIs(t, err, ErrStandbyPreflight)

@@ -1,4 +1,6 @@
 import copy
+from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -21,6 +23,43 @@ def fixture():
 
 
 class IntegratedTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix' and os.geteuid() == 0, 'Linux release file permissions')
+    def test_hub_bridge_separate_versions_and_current_run_only(self):
+        start = datetime(2026, 12, 14, 10, tzinfo=timezone.utc)
+        end = start + timedelta(minutes=4)
+        versions = {'deliver': 'c'*64, 'binding-watch': 'c'*64, 'review': 'd'*64, 'project': 'e'*64}
+        receipts = {role: (f'{role}.json', dict(mode='read-only', region='domestic-product',
+                    bindingReady=True, storagePreviewReady=True, containerId='a'*64, bridgeSha256='b'*64,
+                    workerSha256=version, tenant=route.TENANT, gateway=release.GATEWAY,
+                    observedAt=(start + timedelta(seconds=i)).isoformat()))
+                    for i, (role, version) in enumerate(versions.items(), 1)}
+
+        def verify(records):
+            with tempfile.TemporaryDirectory() as folder:
+                paths = {}
+                for role, (file, record) in records.items():
+                    path = Path(folder).resolve() / file
+                    paths[role] = path
+                    path.write_text(json.dumps(record))
+                    path.chmod(0o600)
+                return release.check_bridge_receipts('a'*64, 'b'*64, versions, paths, started=start, checked=end)
+
+        self.assertEqual(verify(receipts)['bridgeReceiptsChecked'], 4)
+        with self.assertRaises(ValueError):
+            verify({k: v for k, v in receipts.items() if k != 'project'})
+        for field, bad in [('tenant', 'other'), ('gateway', 'overseas'), ('containerId', '1'*64),
+                           ('workerSha256', versions['review']), ('bridgeSha256', '2'*64),
+                           ('bindingReady', 1), ('storagePreviewReady', False), ('mode', 'write'),
+                           ('observedAt', start.isoformat()), ('observedAt', (end + timedelta(seconds=1)).isoformat())]:
+            changed = copy.deepcopy(receipts)
+            changed['project'][1][field] = bad
+            with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                verify(changed)
+        for file, record in [(receipts['deliver'][0], receipts['binding-watch'][1]),
+                             (receipts['binding-watch'][0], receipts['deliver'][1])]:
+            with self.assertRaises(ValueError):
+                verify(receipts | {'binding-watch': (file, record)})
+
     def test_paired_routes_preserve_ordinary_traffic_and_require_exact_prior(self):
         ordinary = {'handle': [{'handler': 'reverse_proxy', 'upstreams': [{'dial': s+':8765'} for s in SLOTS]}]}
         host = {'match': [{'host': [route.HOST]}], 'handle': [{'handler': 'subroute', 'routes': [

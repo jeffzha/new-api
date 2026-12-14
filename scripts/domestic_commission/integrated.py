@@ -1,5 +1,7 @@
 """One-shot helpers for the guarded domestic release. No daemon or Docker calls."""
+from datetime import datetime
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -11,6 +13,60 @@ from ops_route import TENANT
 PORT = 18443
 GATEWAY = 'gateway-production'
 ROUTE = '/run/domestic-commission-routing/current'
+BRIDGE_ROLES = ('deliver', 'review', 'project', 'binding-watch')
+
+
+def _read_receipt(path):
+    path = Path(path)
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        raise ValueError('absolute physical receipt path required')
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_nlink != 1
+                or stat.S_IMODE(before.st_mode) != 0o600 or not 0 < before.st_size <= 8192):
+            raise ValueError('protected checker receipt required')
+        data = stream.read(8193)
+        after = path.lstat()
+        if (not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns
+                or before.st_mtime_ns != after.st_mtime_ns or len(data) != before.st_size):
+            raise ValueError('receipt changed during verification')
+    return (before.st_dev, before.st_ino), json.loads(data)
+
+
+def check_bridge_receipts(container_id, bridge_hash, workers, paths, *, started, checked):
+    """Compare four independent checker results to an approved candidate.
+
+    The host adapter supplies trusted per-unit results and a UTC observation
+    window bounded by the candidate's latest start and the actual reread.
+    This is never permission to stop a worker or activate its replacement.
+    """
+    def digest(value):
+        return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+
+    if (not digest(container_id) or not digest(bridge_hash) or
+            set(workers) != set(BRIDGE_ROLES) or set(paths) != set(BRIDGE_ROLES) or
+            not all(digest(value) for value in workers.values()) or
+            workers['binding-watch'] != workers['deliver']):
+        raise ValueError('exact domestic Hub and four reviewed worker hashes required')
+    if (started.utcoffset() is None or checked.utcoffset() is None or started >= checked):
+        raise ValueError('invalid bridge verification window')
+    seen_files, seen_times = set(), set()
+    for role in BRIDGE_ROLES:
+        source, receipt = _read_receipt(paths[role])
+        if not source or source in seen_files:
+            raise ValueError('distinct receipt files required')
+        seen_files.add(source)
+        if (receipt.get('bindingReady') is not True or receipt.get('storagePreviewReady') is not True
+                or 'error' in receipt or receipt.get('mode') != 'read-only'
+                or receipt.get('tenant') != TENANT or receipt.get('gateway') != GATEWAY
+                or receipt.get('region') != 'domestic-product' or receipt.get('containerId') != container_id
+                or receipt.get('bridgeSha256') != bridge_hash or receipt.get('workerSha256') != workers[role]):
+            raise ValueError(f'{role}: bridge receipt mismatch')
+        observed_at = datetime.fromisoformat(receipt.get('observedAt') or '')
+        if (observed_at.utcoffset() is None or not started < observed_at <= checked or observed_at in seen_times):
+            raise ValueError(f'{role}: stale or reused bridge receipt')
+        seen_times.add(observed_at)
+    return {'bridgeReceiptsChecked': len(seen_files), 'containerId': container_id}
 
 
 def gateway_settings(network):

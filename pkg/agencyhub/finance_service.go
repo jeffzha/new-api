@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/big"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -287,6 +288,15 @@ func (a *App) processBillingEventTx(tx *gorm.DB, event agencycontract.BillingEve
 		if exists.ProcessingStatus == "done" || exists.ProcessingStatus == "skipped" {
 			return nil
 		}
+		if exists.ProcessingStatus == "facts_done" && os.Getenv("OPS_GATEWAY_ID") == "gateway-production" {
+			// A replay is not permission to re-project usage, reset the job's
+			// lease or bypass a paused commission worker.
+			var job model.AgencyCommissionJob
+			if err := tx.Where("event_id = ?", event.EventID).Take(&job).Error; err != nil {
+				return err
+			}
+			return verifyDeferredCommission(job, exists, event, payloadHash)
+		}
 		source = &exists
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
@@ -487,6 +497,20 @@ func (a *App) processCommissionJobTx(tx *gorm.DB, job *model.AgencyCommissionJob
 	}
 	if event.EventType == "agency.billing_reversed" && amount != 0 {
 		if err := a.recordDailyStat(tx, event, amount, true); err != nil {
+			return err
+		}
+	}
+	if event.EventType == "agency.billing_finalized" && amount > 0 && event.AgencyID != nil && os.Getenv("OPS_GATEWAY_ID") == "gateway-production" {
+		// The facts pass counted the call and usage, but had no commission.
+		key, err := agencycontract.ModelKey(event.OriginModelName)
+		if err != nil {
+			key = "unknown"
+		}
+		bucket := "nonpaid"
+		if event.PaidAllocatedQuota > 0 {
+			bucket = "wallet"
+		}
+		if err := a.applyDailyStatDelta(tx, *event.AgencyID, agencyStatDate(event.OccurredAtMS), key, event.CurrencyCode, bucket, 0, 0, 0, amount); err != nil {
 			return err
 		}
 	}

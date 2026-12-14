@@ -35,11 +35,17 @@ func (a *App) StartWorker(ctx context.Context) (<-chan struct{}, error) {
 
 func (a *App) startWorker(ctx context.Context, strict bool) (<-chan struct{}, error) {
 	done := make(chan struct{})
+	previous := ""
 	if a.db == nil {
 		close(done)
 		return done, errors.New("agency worker requires a database")
 	}
 	if strict {
+		previous = os.Getenv("AGENCY_HUB_PREVIOUS_COMMISSION_OWNER")
+		if previous != "" && (!a.config.CommissionEnabled || previous == a.config.InstanceID || len(previous) > 191 || strings.ContainsAny(previous, " \t\r\n/")) {
+			close(done)
+			return done, errors.New("invalid previous commission worker")
+		}
 		if !a.canConsumeDomesticCommission() {
 			close(done)
 			return done, errors.New("domestic handoff requires an identified fact worker")
@@ -135,6 +141,8 @@ func (a *App) startWorker(ctx context.Context, strict bool) (<-chan struct{}, er
 	workers.Go(func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		var recoveryAfter int64
+		var recoveryRetry time.Time
 		for {
 			select {
 			case <-ctx.Done():
@@ -190,6 +198,16 @@ func (a *App) startWorker(ctx context.Context, strict bool) (<-chan struct{}, er
 				if a.config.CommissionEnabled {
 					if err := a.drainCommissionJobs(ctx); err != nil {
 						common.SysError("agency commission worker failed: " + err.Error())
+					}
+					if previous != "" && ctx.Err() == nil && !time.Now().Before(recoveryRetry) {
+						var err error
+						recoveryAfter, err = a.recoverPreviousCommission(ctx, previous, recoveryAfter)
+						if recoveryAfter == 0 || err != nil {
+							recoveryRetry = time.Now().Add(time.Minute)
+						}
+						if err != nil && ctx.Err() == nil {
+							common.SysError("agency commission recovery blocked: " + err.Error())
+						}
 					}
 				}
 				if ctx.Err() != nil {

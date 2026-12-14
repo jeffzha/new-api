@@ -141,10 +141,28 @@ func (a *App) scheduledProgress(ctx context.Context) (model.AgencyReconciliation
 	return run, p, nil
 }
 
+// Only the scheduler goroutine owns these hints. They never replace a cursor:
+// a restart or a different holder may safely try a full page again.
+type reconciliationPageLimits map[string]int
+
+type reconciliationPageTimeout struct {
+	stage, source string
+	after         int64
+	limit, next   int
+}
+
+func (e *reconciliationPageTimeout) Error() string {
+	// Log only scheduler-owned identifiers, never a driver error or evidence.
+	return fmt.Sprintf("deadline stage=%s source=%s after=%d limit=%d next_limit=%d", e.stage, e.source, e.after, e.limit, e.next)
+}
+
+func (e *reconciliationPageTimeout) Unwrap() error { return context.DeadlineExceeded }
+
 // One page per invocation. Findings, summary and the permission to take the
 // next page commit together. Timeouts and process death retain the last fully
 // committed cursor. The short lease expires naturally on a failed attempt.
-func (a *App) scheduledReconciliationPage(ctx context.Context) (bool, error) {
+func (a *App) scheduledReconciliationPage(ctx context.Context, limits reconciliationPageLimits) (bool, error) {
+	started := time.Now()
 	lease, ok, err := a.claimReconciliationPage(ctx)
 	if err != nil || !ok {
 		return false, err
@@ -157,15 +175,30 @@ func (a *App) scheduledReconciliationPage(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	kind := source.objectType
+	limit := limits[kind]
+	if limit == 0 {
+		limit = scheduledPageSize
+	}
+	cursor := progress.Cursors[kind]
+	after := cursor.After
+	failure := func(stage string, err error) error {
+		// Driver-specific cancellation errors vary. Only the page's actual
+		// deadline can reduce its size; drain and resource guards cancel it.
+		if kind == "" || ctx.Err() != context.DeadlineExceeded || errors.Is(err, errReconciliationLeaseLost) {
+			return err
+		}
+		limits[kind] = max(1, limit/2)
+		return &reconciliationPageTimeout{stage: stage, source: kind, after: after, limit: limit, next: limits[kind]}
+	}
 	var page reconciliationPage
-	if source.objectType != "" {
-		cursor := progress.Cursors[source.objectType]
-		page, err = a.readReconciliationPage(ctx, source, cursor.After, cursor.Through, scheduledPageSize)
+	if kind != "" {
+		page, err = a.readReconciliationPage(ctx, source, after, cursor.Through, limit)
 		if err != nil {
-			return false, fmt.Errorf("read %s after %d: %w", source.objectType, cursor.After, err)
+			return false, failure("read", err)
 		}
 		cursor.After = page.end
-		progress.Cursors[source.objectType] = cursor
+		progress.Cursors[kind] = cursor
 		if source.checked != nil {
 			*source.checked += page.count
 		}
@@ -219,11 +252,22 @@ func (a *App) scheduledReconciliationPage(ctx context.Context) (bool, error) {
 		}
 		return nil
 	})
-	return complete && err == nil, err
+	if err != nil {
+		return false, failure("publish", err)
+	}
+	// Only grow after a fast commit with ample room in the five-second budget.
+	if kind != "" && limit < scheduledPageSize && time.Since(started) < time.Second {
+		limits[kind] = min(scheduledPageSize, 2*limit)
+	}
+	return complete, nil
 }
 
 func (a *App) scheduleReconciliation(ctx context.Context) {
 	paths := filepath.SplitList(os.Getenv("AGENCY_HUB_RECONCILE_MOUNTS"))
+	limits := reconciliationPageLimits{}
+	step := func(pageCtx context.Context) (bool, error) {
+		return a.scheduledReconciliationPage(pageCtx, limits)
+	}
 	timer := time.NewTimer(a.config.ReconcileInterval)
 	defer timer.Stop()
 	for {
@@ -235,15 +279,18 @@ func (a *App) scheduleReconciliation(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		complete, err := guardedReconciliationPage(ctx, paths, reconciliationLoad, a.scheduledReconciliationPage)
+		complete, err := guardedReconciliationPage(ctx, paths, reconciliationLoad, step)
 		if ctx.Err() != nil {
 			return
 		}
 		switch {
 		case err != nil:
 			message := "agency reconciliation page failed, retaining checkpoint"
+			var timeout *reconciliationPageTimeout
 			if errors.Is(err, errReconciliationLoad) {
 				message = "agency reconciliation paused: CPU, disk or monitoring guard"
+			} else if errors.As(err, &timeout) {
+				message += ": " + timeout.Error()
 			}
 			common.SysError(message)
 			timer.Reset(30 * time.Second)

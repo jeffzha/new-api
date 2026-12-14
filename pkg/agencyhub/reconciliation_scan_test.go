@@ -296,7 +296,7 @@ func TestScheduledReconciliationResumesAcrossDialects(t *testing.T) {
 			}
 			var progress reconciliationProgress
 			for range 24 {
-				done, err := restart().scheduledReconciliationPage(ctx)
+				done, err := restart().scheduledReconciliationPage(ctx, reconciliationPageLimits{})
 				require.NoError(t, err)
 				require.False(t, done)
 				run := latest()
@@ -320,7 +320,7 @@ func TestScheduledReconciliationResumesAcrossDialects(t *testing.T) {
 			finish := func() model.AgencyReconciliationRun {
 				for range 64 {
 					expire()
-					done, err := restart().scheduledReconciliationPage(ctx)
+					done, err := restart().scheduledReconciliationPage(ctx, reconciliationPageLimits{})
 					require.NoError(t, err)
 					if done {
 						return latest()
@@ -350,6 +350,100 @@ func TestScheduledReconciliationResumesAcrossDialects(t *testing.T) {
 	}
 }
 
+func TestScheduledReconciliationDeadlineResumesSmallerPage(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			f := newReconciliationScanFixture(t, dialect)
+			db := f.db
+			ctx := t.Context()
+			lots := make([]model.AgencyFundingLot, 110)
+			for i := range lots {
+				lots[i] = model.AgencyFundingLot{UserID: 57131, SourceKind: "topup", SourceID: common.GetUUID(), Version: 1}
+			}
+			lots[0].PaidInitial, lots[25].PaidInitial = 11, 22
+			f.create(t, &lots)
+			f.observe("funding_lot", stringID(lots[0].ID))
+			f.observe("funding_lot", stringID(lots[25].ID))
+			// Isolate just this source, even with other fixtures in the same DB.
+			p := reconciliationProgress{Consistency: "current_state_per_page", Cursors: map[string]reconciliationCursor{}}
+			for _, source := range reconciliationSources(&p.ReconcileSummary) {
+				p.Cursors[source.objectType] = reconciliationCursor{}
+			}
+			p.Cursors["funding_lot"] = reconciliationCursor{After: lots[0].ID - 1, Through: lots[109].ID}
+			data, err := common.Marshal(p)
+			require.NoError(t, err)
+			run := model.AgencyReconciliationRun{RunKey: scheduledRunPrefix + common.GetUUID(), Status: "running", Trigger: "scheduled", SummaryJSON: string(data)}
+			f.create(t, &run)
+			lease := model.AgencyWorkerLease{Name: reconciliationLeaseName}
+			f.create(t, &lease)
+			expire := func() {
+				require.NoError(t, db.Model(&lease).Update("expires_at", 0).Error)
+			}
+			read := func() model.AgencyReconciliationRun {
+				var saved model.AgencyReconciliationRun
+				require.NoError(t, db.First(&saved, run.ID).Error)
+				return saved
+			}
+			count := func() int64 {
+				var n int64
+				require.NoError(t, db.Model(&model.AgencyReconciliationIssue{}).Where("object_type = ? AND object_id IN ?", "funding_lot", []string{stringID(lots[0].ID), stringID(lots[25].ID)}).Count(&n).Error)
+				return n
+			}
+			// Delay the source read, then delay publication after real findings
+			// have been inserted in the transaction. Neither may advance the run.
+			stage := "read"
+			require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:slow-source", func(tx *gorm.DB) {
+				if stage == "read" && tx.Statement.Table == (model.AgencyFundingLot{}).TableName() {
+					<-tx.Statement.Context.Done()
+				}
+			}))
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:slow-checkpoint", func(tx *gorm.DB) {
+				if stage == "publish" && tx.Statement.Table == run.TableName() {
+					<-tx.Statement.Context.Done()
+				}
+			}))
+			limits := reconciliationPageLimits{}
+			for _, step := range []struct {
+				stage string
+				next  int
+			}{{"read", 50}, {"publish", 25}} {
+				stage = step.stage
+				short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+				done, err := f.app.scheduledReconciliationPage(short, limits)
+				cancel()
+				var timeout *reconciliationPageTimeout
+				require.ErrorAs(t, err, &timeout)
+				require.Equal(t, step.stage, timeout.stage)
+				require.Equal(t, lots[0].ID-1, timeout.after)
+				require.False(t, done)
+				require.Equal(t, reconciliationPageLimits{"funding_lot": step.next}, limits)
+				require.Equal(t, run, read())
+				require.Zero(t, count())
+				expire()
+			}
+			stage = ""
+			done, err := f.app.scheduledReconciliationPage(ctx, limits)
+			require.NoError(t, err)
+			require.False(t, done)
+			require.NoError(t, common.UnmarshalJsonStr(read().SummaryJSON, &p))
+			require.Equal(t, lots[24].ID, p.Cursors["funding_lot"].After)
+			require.Equal(t, 25, p.CheckedFundingLots)
+			require.EqualValues(t, 1, count())
+			// Fresh holder, no in-memory sizing hints or stale transaction.
+			expire()
+			done, err = New(db, db, Config{}).scheduledReconciliationPage(ctx, reconciliationPageLimits{})
+			require.NoError(t, err)
+			require.True(t, done)
+			saved := read()
+			require.Equal(t, "completed", saved.Status)
+			require.NoError(t, common.UnmarshalJsonStr(saved.SummaryJSON, &p))
+			require.Equal(t, 110, p.CheckedFundingLots)
+			require.Equal(t, 2, p.IssuesCreated)
+			require.EqualValues(t, 2, count())
+		})
+	}
+}
+
 func TestScheduledReconciliationFailedCheckpointRollsBackFindings(t *testing.T) {
 	f := newReconciliationScanFixture(t, "sqlite")
 	ctx := context.Background()
@@ -359,7 +453,8 @@ func TestScheduledReconciliationFailedCheckpointRollsBackFindings(t *testing.T) 
 	}
 	lots[100].PaidInitial = 50
 	f.create(t, &lots)
-	done, err := f.app.scheduledReconciliationPage(ctx)
+	limits := reconciliationPageLimits{}
+	done, err := f.app.scheduledReconciliationPage(ctx, limits)
 	require.NoError(t, err)
 	require.False(t, done)
 	var first model.AgencyReconciliationRun
@@ -369,8 +464,9 @@ func TestScheduledReconciliationFailedCheckpointRollsBackFindings(t *testing.T) 
 		require.NoError(t, f.db.Model(&model.AgencyWorkerLease{}).Where("name = ?", reconciliationLeaseName).Update("expires_at", 0).Error)
 	}
 	expire()
-	done, err = f.app.scheduledReconciliationPage(ctx)
+	done, err = f.app.scheduledReconciliationPage(ctx, limits)
 	require.ErrorContains(t, err, "fixture rollback")
+	require.Empty(t, limits)
 	require.False(t, done)
 	var after model.AgencyReconciliationRun
 	require.NoError(t, f.db.First(&after).Error)
@@ -380,7 +476,7 @@ func TestScheduledReconciliationFailedCheckpointRollsBackFindings(t *testing.T) 
 	require.Zero(t, count)
 	require.NoError(t, f.db.Exec("DROP TRIGGER reject_checkpoint").Error)
 	expire()
-	done, err = f.app.scheduledReconciliationPage(ctx)
+	done, err = f.app.scheduledReconciliationPage(ctx, limits)
 	require.NoError(t, err)
 	require.True(t, done)
 	require.NoError(t, f.db.Model(&model.AgencyReconciliationIssue{}).Count(&count).Error)

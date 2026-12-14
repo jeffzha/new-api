@@ -7,10 +7,27 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/model"
 )
+
+var ErrStandbyPreflight = errors.New("standby preflight refused")
+
+// StartStandbyWorker performs the last read-only veto after potentially slow
+// configuration and schema checks, before even the sender starts polling.
+func (a *App) StartStandbyWorker(ctx context.Context, granted func() bool) (<-chan struct{}, error) {
+	return a.startWorker(ctx, true, func() error {
+		if err := a.CheckIdleSuccessor(ctx); err != nil {
+			return fmt.Errorf("%w: %w", ErrStandbyPreflight, err)
+		}
+		if granted == nil || !granted() || ctx.Err() != nil {
+			return fmt.Errorf("%w: authorization withdrawn", ErrStandbyPreflight)
+		}
+		return nil
+	})
+}
 
 // CheckIdleSuccessor is a read-only veto, not evidence that an old process
 // has exited. The release operator must fence it before issuing a grant.
@@ -44,6 +61,7 @@ func (a *App) checkIdleQueues(ctx context.Context) error {
 		{&model.AgencyExportJob{}, "status = ?", []any{"processing"}},
 		{&model.AgencyOpsEvent{}, "status = ?", []any{"leased"}},
 		{&model.AgencyCommand{}, "status NOT IN ?", []any{[]string{"completed", "failed", "succeeded"}}},
+		{&model.AgencyWorkerLease{}, "name = ? AND holder_id <> ? AND expires_at > ?", []any{reconciliationLeaseName, "", time.Now().UnixMilli()}},
 	}
 	for _, check := range checks {
 		var found []int
@@ -53,6 +71,33 @@ func (a *App) checkIdleQueues(ctx context.Context) error {
 		if len(found) != 0 {
 			return fmt.Errorf("standby requires review of %T", check.table)
 		}
+	}
+	return a.checkLegacyRuns(ctx, os.Getenv("AGENCY_HUB_REVIEWED_LEGACY_RUNS"))
+}
+
+// Only an exact, independently reviewed set of abandoned full scans may be
+// carried over. No age threshold, latest-ID cutoff or wildcard. Never exempt
+// a daily close. Paged checkpoints are resumable under their separate lease.
+func (a *App) checkLegacyRuns(ctx context.Context, reviewed string) error {
+	const maxReviewed = 32
+	var runs []model.AgencyReconciliationRun
+	db := a.db.WithContext(ctx)
+	daily := db.Where(&model.AgencyReconciliationRun{Trigger: "daily"})
+	full := db.Where(&model.AgencyReconciliationRun{Trigger: "scheduled"}).Where("run_key NOT LIKE ?", scheduledRunPrefix+"%")
+	if err := db.Select("id", "trigger", "run_key", "started_at_ms", "finished_at_ms", "cutoff_at_ms").Where("status = ?", "running").Where(daily.Or(full)).
+		Order("id ASC").Limit(maxReviewed + 1).Find(&runs).Error; err != nil {
+		return fmt.Errorf("standby reconciliation check: %w", err)
+	}
+	keys := make([]string, 0, len(runs))
+	for _, run := range runs {
+		_, keyErr := time.Parse("scheduled-200601021504", run.RunKey)
+		if run.Trigger != "scheduled" || keyErr != nil || run.CutoffAtMS != 0 || run.StartedAtMS <= 0 || run.FinishedAtMS != nil {
+			return errors.New("standby requires review of unfinished reconciliation")
+		}
+		keys = append(keys, fmt.Sprintf("%d:%d:%s", run.ID, run.StartedAtMS, run.RunKey))
+	}
+	if len(runs) > maxReviewed || strings.Join(keys, ",") != reviewed {
+		return errors.New("standby legacy reconciliation set differs from review")
 	}
 	return ctx.Err()
 }

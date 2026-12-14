@@ -120,7 +120,9 @@ func armSelectedProjection(ctx context.Context, dir string, config agencyhub.Con
 	// used by this projection is fact-only. Never call StartBackground here.
 	config.CommissionEnabled, config.WithdrawalsEnabled = false, false
 	facts := agencyhub.New(model.DB, model.LOG_DB, config)
-	return armOnce(ctx, dir, config.InstanceID, nil, facts.StartDomesticCommissionProjection)
+	return armOnce(ctx, dir, config.InstanceID, false, func(ctx context.Context, _ func() bool) (<-chan struct{}, error) {
+		return facts.StartDomesticCommissionProjection(ctx)
+	})
 }
 
 func armFullStandby(ctx context.Context, dir string, config agencyhub.Config, app *agencyhub.App) (func(), error) {
@@ -128,13 +130,12 @@ func armFullStandby(ctx context.Context, dir string, config agencyhub.Config, ap
 		config.ReconcileInterval <= 0 || os.Getenv("AGENCY_HUB_RECONCILE_MOUNTS") == "" || os.Getenv("AGENCY_HUB_PREVIOUS_COMMISSION_OWNER") != "" {
 		return nil, errors.New("invalid full standby handoff configuration")
 	}
-	return armOnce(ctx, dir, config.InstanceID, app.CheckIdleSuccessor, app.StartWorker)
+	return armOnce(ctx, dir, config.InstanceID, true, app.StartStandbyWorker)
 }
 
 // One run ID per process. A standby authorization is issued only after
 // independent proof the unfenced predecessor cannot take new work.
-func armOnce(ctx context.Context, dir, instance string, check func(context.Context) error, start func(context.Context) (<-chan struct{}, error)) (func(), error) {
-	full := check != nil
+func armOnce(ctx context.Context, dir, instance string, full bool, start func(context.Context, func() bool) (<-chan struct{}, error)) (func(), error) {
 	role, acquire := "selected-only", lockWorker
 	if full {
 		role, acquire = "full-once", lockStandby
@@ -167,28 +168,29 @@ func armOnce(ctx context.Context, dir, instance string, check func(context.Conte
 				}
 				continue
 			}
-			if full {
-				if err := check(ctx); err != nil || !sameStandbyGrant(lock, dir, instance, run) {
-					lock.Close()
-					common.SysError(prefix + "preflight refused " + label)
-					return
+			granted := func() bool {
+				if !sameStandbyGrant(lock, dir, instance, run) {
+					return false
 				}
 				select {
 				case <-commands:
-					lock.Close()
-					common.SysLog(prefix + "disarmed " + label)
-					return
+					return false
 				default:
+					return ctx.Err() == nil
 				}
 			}
 			if ctx.Err() != nil {
 				lock.Close()
 				return
 			}
-			done, err := start(ctx)
+			done, err := start(ctx, granted)
 			if err != nil {
 				lock.Close()
-				common.SysError(prefix + "readiness refused " + label)
+				if errors.Is(err, agencyhub.ErrStandbyPreflight) {
+					common.SysError(prefix + "preflight refused " + label)
+				} else {
+					common.SysError(prefix + "readiness refused " + label)
+				}
 				if full {
 					// A failed check consumes this grant. Rebuild the evidence
 					// for a new run; queued signals must not retry activation.

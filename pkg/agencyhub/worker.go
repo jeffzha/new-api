@@ -23,17 +23,17 @@ const deliveryLeaseName = "agency-billing-consumer"
 
 // StartBackground closes done only after every background role has returned.
 func (a *App) StartBackground(ctx context.Context) <-chan struct{} {
-	done, _ := a.startWorker(ctx, false)
+	done, _ := a.startWorker(ctx, false, nil)
 	return done
 }
 
 // StartWorker admits the complete worker or none of it. A configured sender
 // that cannot start must not produce a seemingly successful worker handoff.
 func (a *App) StartWorker(ctx context.Context) (<-chan struct{}, error) {
-	return a.startWorker(ctx, true)
+	return a.startWorker(ctx, true, nil)
 }
 
-func (a *App) startWorker(ctx context.Context, strict bool) (<-chan struct{}, error) {
+func (a *App) startWorker(ctx context.Context, strict bool, admit func() error) (<-chan struct{}, error) {
 	done := make(chan struct{})
 	previous := ""
 	if a.db == nil {
@@ -59,7 +59,7 @@ func (a *App) startWorker(ctx context.Context, strict bool) (<-chan struct{}, er
 		}
 	}
 	var workers sync.WaitGroup
-	if err := agencyopspush.StartForHub(ctx, a.db, &workers); err != nil {
+	if err := agencyopspush.StartForHub(ctx, a.db, &workers, admit); err != nil {
 		if strict {
 			close(done)
 			return done, err

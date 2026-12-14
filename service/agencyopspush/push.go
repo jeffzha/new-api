@@ -61,17 +61,22 @@ func New(db *gorm.DB, base, gateway, key string) (*Sender, error) {
 }
 
 func StartConfigured(ctx context.Context, db *gorm.DB) error {
-	return startConfigured(ctx, db, new(sync.WaitGroup), false)
+	return startConfigured(ctx, db, new(sync.WaitGroup), false, nil)
 }
 
 // StartForHub joins the existing sender and its private wake socket to the
 // Hub's drain barrier. Other callers retain their existing cancellation policy.
-func StartForHub(ctx context.Context, db *gorm.DB, workers *sync.WaitGroup) error {
-	return startConfigured(ctx, db, workers, true)
+// admit runs after schema discovery but before starting any Hub role. It is
+// required even when this particular Hub has no sender configured.
+func StartForHub(ctx context.Context, db *gorm.DB, workers *sync.WaitGroup, admit func() error) error {
+	return startConfigured(ctx, db, workers, true, admit)
 }
 
-func startConfigured(ctx context.Context, db *gorm.DB, workers *sync.WaitGroup, drain bool) error {
+func startConfigured(ctx context.Context, db *gorm.DB, workers *sync.WaitGroup, drain bool, admit func() error) error {
 	if os.Getenv("OPS_DISTRIBUTOR_EVENTS_ENABLED") != "true" {
+		if admit != nil {
+			return admit()
+		}
 		return nil
 	}
 	s, err := New(db, os.Getenv("OPS_BRIDGE_URL"), os.Getenv("OPS_GATEWAY_ID"), os.Getenv("OPS_GATEWAY_KEY"))
@@ -80,6 +85,11 @@ func startConfigured(ctx context.Context, db *gorm.DB, workers *sync.WaitGroup, 
 	}
 	if !db.Migrator().HasTable(&model.AgencyOpsEvent{}) || !db.Migrator().HasTable(&model.AgencyOpsObjectRevision{}) || !db.Migrator().HasTable(&model.AgencyOpsSenderLease{}) {
 		return errors.New("distributor event schema requires migration")
+	}
+	if admit != nil {
+		if err := admit(); err != nil {
+			return err
+		}
 	}
 	if err := listenForCommits(ctx, os.Getenv("OPS_DISTRIBUTOR_WAKE_SOCKET"), workers); err != nil {
 		return err

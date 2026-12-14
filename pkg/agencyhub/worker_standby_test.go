@@ -33,6 +33,52 @@ func TestDomesticIdleSuccessorVetoBeforeSender(t *testing.T) {
 	}
 }
 
+func TestDomesticSelectedHandoffAcrossDialects(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+			db := reconciliationConcurrentDB(t, dialect)
+			require.NoError(t, model.PrepareDomesticCommissionClaims(db))
+			tx := db.Begin()
+			require.NoError(t, tx.Error)
+			t.Cleanup(func() { require.NoError(t, tx.Rollback().Error) })
+			app := New(tx, tx, Config{InstanceID: "state-blue", FactProjectionEnabled: true})
+			ordinary := model.AgencyEventDelivery{EventID: "ordinary-active", Status: "claimed", LeaseUntil: 1}
+			require.NoError(t, tx.Create(&ordinary).Error)
+			for _, granted := range []func() bool{nil, func() bool { return false }} {
+				done, err := app.StartDomesticCommissionProjection(t.Context(), granted)
+				require.ErrorIs(t, err, ErrStandbyPreflight)
+				require.Nil(t, done)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done, err := app.StartDomesticCommissionProjection(ctx, func() bool { return true })
+			require.NoError(t, err)
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(6 * time.Second):
+				t.Fatal("selected worker did not drain")
+			}
+			for _, until := range []int64{1, time.Now().Unix() + 60} {
+				require.NoError(t, tx.SavePoint("oldClaim").Error)
+				old := model.AgencyEventDelivery{EventID: "selected-held", Status: model.DomesticCommissionDeliveryClaimed, LeaseUntil: until, LeaseOwner: "outgoing", LeaseToken: 71}
+				require.NoError(t, tx.Create(&old).Error)
+				done, err := app.StartDomesticCommissionProjection(t.Context(), func() bool { return true })
+				require.ErrorIs(t, err, ErrStandbyPreflight)
+				require.Nil(t, done)
+				var retained model.AgencyEventDelivery
+				require.NoError(t, tx.First(&retained, old.ID).Error)
+				require.Equal(t, old, retained)
+				require.NoError(t, tx.RollbackTo("oldClaim").Error)
+			}
+			var retained model.AgencyEventDelivery
+			require.NoError(t, tx.First(&retained, ordinary.ID).Error)
+			require.Equal(t, ordinary, retained)
+		})
+	}
+}
+
 func TestDomesticIdleSuccessorAcrossDialects(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {

@@ -53,7 +53,7 @@ func (a *App) validateDomesticCommissionConsumer() error {
 // StartDomesticCommissionProjection is for a serving Hub with the full
 // background disabled. No mail, export, provisioning, sender or daily jobs.
 // A transient poll failure must not tear down the serving HTTP process.
-func (a *App) StartDomesticCommissionProjection(ctx context.Context) (<-chan struct{}, error) {
+func (a *App) StartDomesticCommissionProjection(ctx context.Context, granted func() bool) (<-chan struct{}, error) {
 	if err := a.validateDomesticCommissionConsumer(); err != nil {
 		return nil, err
 	}
@@ -61,6 +61,16 @@ func (a *App) StartDomesticCommissionProjection(ctx context.Context) (<-chan str
 	defer cancel()
 	if err := model.ValidateDomesticCommissionClaims(a.db.WithContext(check)); err != nil {
 		return nil, err
+	}
+	// The first poll can reclaim expired deliveries. Never start it while
+	// another selected claim needs review, even if its lease has elapsed.
+	var held []int64
+	if err := a.db.WithContext(check).Model(&model.AgencyEventDelivery{}).
+		Where("status = ?", model.DomesticCommissionDeliveryClaimed).Limit(1).Pluck("id", &held).Error; err != nil {
+		return nil, err
+	}
+	if len(held) != 0 || granted == nil || !granted() || check.Err() != nil {
+		return nil, ErrStandbyPreflight
 	}
 	done := make(chan struct{})
 	go func() {

@@ -123,6 +123,8 @@
 
 `d8ace7402` 的完整后台不支持排空；正常退出只等待 HTTP。若无法证明其全部在途已结束，保留原完整后台、桥接和回退能力。下列**可选过渡方案**只替换已归属投递的执行位置，不是完整后台迁移证明，不放宽上面的独立服务退役条件。仅适用于已核实旧完整后台只认普通状态的国内单机环境。不要把它与已经能领 `commission_*` 的完整后台或无锁独立消费者同时投入工作。
 
+`selected-only` 取得锁后先检查原账保护，再检查是否有 `commission_claimed`，最后复核同一把锁、v2 负责人及本次运行号和待处理信号。原选单即使租约已过期也必须先核对，由原有执行路径处理完毕，不能直接改状态。普通 `claimed` 仍由原完整后台处理。已取锁后的 `preflight refused` 或 `readiness refused` 使本次运行停止接令，HTTP 保持服务；查清原因后重新验收新运行号。启动前的检查不能约束其他不认锁的程序，启动后仍须按排空流程交接。旧完整后台的导出临时文件与过期交付密文清理也不依赖选单锁，不能根据队列不变推断已停领。
+
 1. 核实版本、国内租户/网关及共享主库，保留现有 `agency-hub serve` 蓝绿状态槽、原有页面与旧单权限。必须显式设置 `AGENCY_HUB_BACKGROUND_DISABLED=true`、`AGENCY_HUB_AUTO_MIGRATE=false`、`AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED=false`、`OPS_GATEWAY_ID=gateway-production`、唯一 `AGENCY_HUB_INSTANCE_ID`，保持事实投影开启。仅增量配置 `AGENCY_HUB_SELECTED_HANDOFF_DIR`（绝对路径；与 `AGENCY_HUB_HANDOFF_DIR` 互斥），只读挂载上面相同的区域目录与同一 `worker.lock` 设备/inode。默认不设置；不得另起容器、命令或常驻进程。旧程序回退仍必须保持完整后台关闭。
 2. 正常蓝绿门禁外还要确认真实 GET `/agency/readyz`、完整 ID、版本、启动时间、PID 与同次 `agency selected-only armed instance="..." run=...`。armed 只表示可接令，打开页面、改 owner、重启都不会自动领取。**禁止向任何旧版、完整后台、未确认 armed 或 PID 已变的进程发送下述信号**。不改变普通任务、分销发件、邮件、导出、开通、定时对账和管理桥接的原执行者。
 3. 仅在获准且已独立确认原选单处理者自然交出职责、无在途及未知结果、无自动拉起风险后，持发布锁原子写入 `owner`：`v2 gateway-production selected-only <实例标识> <本次run>` 加 LF。两种角色标记不可混用。只向核准的状态槽发一次 `SIGUSR2`，核对同次 `agency selected-only started`、持锁者、逐笔投递状态及原始摘要。锁忙、标记不匹配或归属表保护检查失败时保留 HTTP，不自动重试启用；禁止仅凭进程存活判定成功。轮询错误有独立日志，暂停放量并核实业务进度。

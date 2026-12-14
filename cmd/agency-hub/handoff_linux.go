@@ -20,11 +20,14 @@ import (
 // One read-only regional bind mount, on one host. The owner marker may be
 // replaced atomically by the operator. The lock inode must NEVER be replaced.
 func lockWorker(dir, instance, selectedRun string) (*os.File, error) {
-	want := "v1 gateway-production " + instance + "\n"
+	return lockMarkedWorker(dir, instance, workerOwner(instance, selectedRun))
+}
+
+func workerOwner(instance, selectedRun string) string {
 	if selectedRun != "" {
-		want = "v2 gateway-production selected-only " + instance + " " + selectedRun + "\n"
+		return "v2 gateway-production selected-only " + instance + " " + selectedRun + "\n"
 	}
-	return lockMarkedWorker(dir, instance, want)
+	return "v1 gateway-production " + instance + "\n"
 }
 
 func lockMarkedWorker(dir, instance, want string) (*os.File, error) {
@@ -90,13 +93,13 @@ func standbyOwner(instance, run string) string {
 	return "v3 gateway-production full-once " + instance + " " + run + "\n"
 }
 
-func sameStandbyGrant(lock *os.File, dir, instance, run string) bool {
+func sameWorkerGrant(lock *os.File, dir, want string) bool {
 	old, err := lock.Stat()
 	if err != nil {
 		return false
 	}
 	cur, err := os.Lstat(filepath.Join(dir, "worker.lock"))
-	return err == nil && os.SameFile(old, cur) && matchWorkerOwner(dir, standbyOwner(instance, run)) == nil
+	return err == nil && os.SameFile(old, cur) && matchWorkerOwner(dir, want) == nil
 }
 
 func acquireWorker(dir, instance string) (*os.File, chan os.Signal, error) {
@@ -120,9 +123,7 @@ func armSelectedProjection(ctx context.Context, dir string, config agencyhub.Con
 	// used by this projection is fact-only. Never call StartBackground here.
 	config.CommissionEnabled, config.WithdrawalsEnabled = false, false
 	facts := agencyhub.New(model.DB, model.LOG_DB, config)
-	return armOnce(ctx, dir, config.InstanceID, false, func(ctx context.Context, _ func() bool) (<-chan struct{}, error) {
-		return facts.StartDomesticCommissionProjection(ctx)
-	})
+	return armOnce(ctx, dir, config.InstanceID, false, facts.StartDomesticCommissionProjection)
 }
 
 func armFullStandby(ctx context.Context, dir string, config agencyhub.Config, app *agencyhub.App) (func(), error) {
@@ -136,11 +137,12 @@ func armFullStandby(ctx context.Context, dir string, config agencyhub.Config, ap
 // One run ID per process. A standby authorization is issued only after
 // independent proof the unfenced predecessor cannot take new work.
 func armOnce(ctx context.Context, dir, instance string, full bool, start func(context.Context, func() bool) (<-chan struct{}, error)) (func(), error) {
-	role, acquire := "selected-only", lockWorker
+	role, acquire, owner := "selected-only", lockWorker, workerOwner
 	if full {
-		role, acquire = "full-once", lockStandby
+		role, acquire, owner = "full-once", lockStandby, standbyOwner
 	}
 	run := rand.Text()
+	want := owner(instance, run)
 	label := fmt.Sprintf("instance=%q run=%s", instance, run)
 	prefix := "agency " + role + " "
 	commands := make(chan os.Signal, 2)
@@ -169,7 +171,7 @@ func armOnce(ctx context.Context, dir, instance string, full bool, start func(co
 				continue
 			}
 			granted := func() bool {
-				if !sameStandbyGrant(lock, dir, instance, run) {
+				if !sameWorkerGrant(lock, dir, want) {
 					return false
 				}
 				select {
@@ -191,12 +193,9 @@ func armOnce(ctx context.Context, dir, instance string, full bool, start func(co
 				} else {
 					common.SysError(prefix + "readiness refused " + label)
 				}
-				if full {
-					// A failed check consumes this grant. Rebuild the evidence
-					// for a new run; queued signals must not retry activation.
-					return
-				}
-				continue
+				// Once the lock was acquired, a failed check consumes the grant.
+				// A queued signal must not restart a revoked projection.
+				return
 			}
 			common.SysLog(prefix + "started " + label)
 			for ctx.Err() == nil {

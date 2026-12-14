@@ -21,8 +21,97 @@ import type {
   VideoTokenMatrixPricing,
   VideoTokenPricingTier,
 } from '../types'
+import {
+  parseTaskTiersFromExpr,
+  splitBillingExprAndRequestRules,
+} from './billing-expr'
 
 const PRICE_FORMATTERS = new Map<string, Intl.NumberFormat>()
+
+/** Alias display prices follow the configured expression, not default rates. */
+export function getExpressionVideoTokenMatrixPricing(
+  model: PricingModel,
+  usdExchangeRate: number
+): VideoTokenMatrixPricing | null {
+  if (
+    !['doubao-seedance-2.0-pro', 'doubao-seedance-2.5-pro'].includes(
+      model.model_name
+    ) ||
+    model.billing_mode !== 'tiered_expr' ||
+    model.billing_plugin_variants?.length ||
+    model.billing_material_pricing ||
+    !Number.isFinite(usdExchangeRate) ||
+    usdExchangeRate <= 0
+  ) {
+    return null
+  }
+
+  const schema = model.billing_usage_schema
+  if (
+    splitBillingExprAndRequestRules(model.billing_expr ?? '').requestRuleExpr
+  ) {
+    return null
+  }
+  const resolutions = schema?.resolution?.enum
+  const inputs = schema?.video_input?.enum
+  if (
+    !resolutions?.length ||
+    resolutions.length > 16 ||
+    inputs?.length !== 2 ||
+    !inputs.includes('none') ||
+    !inputs.includes('video') ||
+    schema?.tokens?.type !== 'number' ||
+    schema.tokens.unit !== 'token'
+  ) {
+    return null
+  }
+
+  const tiers = parseTaskTiersFromExpr(model.billing_expr ?? '', schema)
+  if (
+    !tiers.length ||
+    tiers.some(
+      (tier) =>
+        tier.constant !== 0 ||
+        Object.keys(tier.unitPrices).length !== 1 ||
+        !Object.hasOwn(tier.unitPrices, 'tokens') ||
+        tier.conditions.some(
+          ({ field }) => !['resolution', 'video_input'].includes(field)
+        )
+    )
+  ) {
+    return null
+  }
+
+  const prices: VideoTokenPricingTier[] = []
+  for (const resolution of resolutions) {
+    // The shared plugin schema also declares 4K for 2.0; 2.5 does not support it.
+    if (
+      model.model_name === 'doubao-seedance-2.5-pro' &&
+      resolution.toLowerCase() === '4k'
+    ) {
+      continue
+    }
+    const row = { resolution, without_video: 0, with_video: 0 }
+    for (const video_input of inputs) {
+      const facts: Record<string, string> = { resolution, video_input }
+      const tier = tiers.find((candidate) =>
+        candidate.conditions.every(({ field, value }) => facts[field] === value)
+      )
+      if (!tier) return null
+      const price = tier.unitPrices.tokens * usdExchangeRate
+      if (!Number.isFinite(price) || price < 0) return null
+      if (video_input === 'none') row.without_video = price
+      else row.with_video = price
+    }
+    prices.push(row)
+  }
+  return {
+    kind: 'video_token_matrix',
+    currency: 'CNY',
+    unit: '1M_video_tokens',
+    tiers: prices,
+  }
+}
 
 function isVideoTokenPricingTier(
   value: unknown
@@ -50,8 +139,10 @@ export function getVideoTokenMatrixPricing(
   const candidate = pricing as Record<string, unknown>
   if (
     !(
-      (candidate.kind === 'video_token_matrix' && candidate.unit === '1M_video_tokens') ||
-      (candidate.kind === 'video_request_matrix' && candidate.unit === 'request')
+      (candidate.kind === 'video_token_matrix' &&
+        candidate.unit === '1M_video_tokens') ||
+      (candidate.kind === 'video_request_matrix' &&
+        candidate.unit === 'request')
     ) ||
     candidate.currency !== 'CNY' ||
     !Array.isArray(candidate.tiers) ||

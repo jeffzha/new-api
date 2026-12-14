@@ -23,6 +23,7 @@ import type { PricingModel, VideoTokenMatrixPricing } from '../types.ts'
 import { sortModels } from './filters.ts'
 import {
   getLowestVideoTokenMatrixPrice,
+  getExpressionVideoTokenMatrixPricing,
   getVideoTokenMatrixPricing,
   scaleVideoTokenPricingTiers,
 } from './provider-pricing.ts'
@@ -52,6 +53,60 @@ function modelWithProviderPricing(
 }
 
 describe('provider pricing', () => {
+  test('preserves configured zero rates and rejects unsupported formulas without guessing prices', () => {
+    const model: PricingModel = {
+      ...modelWithProviderPricing(),
+      model_name: 'doubao-seedance-2.0-pro',
+      billing_mode: 'tiered_expr',
+      billing_expr: 'tier("base", u("tokens") * 0 / 7.3 / 1000000)',
+      billing_usage_schema: {
+        tokens: { type: 'number', unit: 'token' },
+        resolution: { enum: ['720p'] },
+        video_input: { enum: ['none', 'video'] },
+      },
+    }
+    assert.deepEqual(getExpressionVideoTokenMatrixPricing(model, 7.3)?.tiers, [
+      { resolution: '720p', without_video: 0, with_video: 0 },
+    ])
+    assert.closeTo(
+      getExpressionVideoTokenMatrixPricing(
+        {
+          ...model,
+          billing_expr: 'tier("base", u("tokens") * 47.5 / 7.3 / 1000000)',
+        },
+        7.3
+      )?.tiers[0].without_video ?? 0,
+      47.5,
+      1e-9
+    )
+    for (const expression of [
+      'tier("base", u("tokens") * 46 / 0 / 1000000)',
+      'tier("base", u("tokens") * 46 / u("tokens") / 1000000)',
+      'tier("base", u("tokens") * 46 / 7.3 / 1000000 + 1)',
+      '(tier("base", u("tokens") * 46 / 7.3 / 1000000)) * (param("quality") == "high" ? 2 : 1)',
+    ]) {
+      assert.isNull(
+        getExpressionVideoTokenMatrixPricing(
+          { ...model, billing_expr: expression },
+          7.3
+        )
+      )
+    }
+    assert.isNull(getExpressionVideoTokenMatrixPricing(model, Number.NaN))
+    assert.isNull(
+      getExpressionVideoTokenMatrixPricing(
+        { ...model, model_name: 'unrelated' },
+        7.3
+      )
+    )
+    assert.isNull(
+      getExpressionVideoTokenMatrixPricing(
+        { ...model, billing_usage_schema: undefined },
+        7.3
+      )
+    )
+  })
+
   test('recognizes a video matrix from its contract instead of the model name', () => {
     assert.equal(
       getVideoTokenMatrixPricing(modelWithProviderPricing(matrix)),

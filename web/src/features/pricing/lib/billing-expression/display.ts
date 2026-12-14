@@ -420,6 +420,15 @@ function taskTier(
       }
       term = term.left
     }
+    // Preserve constant currency conversions in configured task unit rates.
+    let divisor = 1
+    while (term.kind === 'binary' && term.operator === '/') {
+      const value = nonnegativePriceLiteral(term.right)
+      if (value === null || value === 0) return null
+      divisor *= value
+      if (!Number.isFinite(divisor)) return null
+      term = term.left
+    }
     if (
       term.kind !== 'binary' ||
       term.operator !== '*' ||
@@ -441,7 +450,9 @@ function taskTier(
       return null
     }
     if ((definition.unit === 'token') !== scaled) return null
-    unitPrices[field] = nonnegativePriceLiteral(term.right) ?? 0
+    const price = (nonnegativePriceLiteral(term.right) ?? 0) / divisor
+    if (!Number.isFinite(price)) return null
+    unitPrices[field] = price
   }
   if (Object.keys(unitPrices).length === 0) return null
   return { label: node.args[0].value, conditions, constant, unitPrices }

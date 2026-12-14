@@ -24,6 +24,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getPricing } from '../api'
+import { getExpressionVideoTokenMatrixPricing } from '../lib/provider-pricing'
 
 export function usePricingData(enabled = true, preferListPrices = false) {
   const { status } = useStatus()
@@ -79,6 +80,10 @@ export function usePricingData(enabled = true, preferListPrices = false) {
         : undefined
       return {
         ...model,
+        provider_pricing:
+          model.provider_pricing ??
+          getExpressionVideoTokenMatrixPricing(model, usdExchangeRate) ??
+          undefined,
         key: model.model_name,
         vendor_name: vendor?.name,
         vendor_icon: vendor?.icon,
@@ -87,7 +92,7 @@ export function usePricingData(enabled = true, preferListPrices = false) {
         group_ratio: groupRatio,
       }
     })
-  }, [effectiveData, error, groupRatio, listPricing])
+  }, [effectiveData, error, groupRatio, listPricing, usdExchangeRate])
 
   return {
     models,

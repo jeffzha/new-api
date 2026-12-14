@@ -16,18 +16,27 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { useCanEditModelPricing } from '@/features/model-pricing/api'
 import { toIntlLocale } from '@/i18n/languages'
 
 import { ModelPriceCell } from '../components/model-price-cell'
 import type { PricingModel } from '../types'
 import type { ListPriceStatus } from './types'
 
-export function ListPriceNotice(props: {
+type ListPriceNoticeProps = {
   models: PricingModel[]
   status?: ListPriceStatus
   priceRate: number
   usdExchangeRate: number
-}) {
+}
+
+export function ListPriceNotice(props: ListPriceNoticeProps) {
+  const canCompare = useCanEditModelPricing()
+  if (!canCompare) return null
+  return <AdminListPriceNotice {...props} />
+}
+
+function AdminListPriceNotice(props: ListPriceNoticeProps) {
   const { t, i18n } = useTranslation()
   const [open, setOpen] = useState(false)
   const hasSnapshot = Boolean(props.status?.version)
@@ -45,7 +54,7 @@ export function ListPriceNotice(props: {
         <AlertDescription className='flex flex-wrap items-center gap-x-3 gap-y-2'>
           <span>
             {t(
-              'The model catalog shows list prices. Usage charges still follow the gateway billing rules.'
+              'The model catalog shows list prices before discounts. Actual charges are shown in usage logs.'
             )}
           </span>
           <span className='text-muted-foreground'>
@@ -133,8 +142,7 @@ export function ListPriceNotice(props: {
                 if (info?.comparison === 'conversion_mismatch') {
                   comparison = t('Currency conversion settings differ')
                 }
-                const local = {
-                  ...(info?.local ?? model),
+                const standard = {
                   sales_bps: undefined,
                   group_ratio: Object.fromEntries(
                     model.enable_groups.map((group) => [group, 1])
@@ -154,14 +162,14 @@ export function ListPriceNotice(props: {
                     </TableCell>
                     <TableCell>
                       <ModelPriceCell
-                        model={model}
+                        model={{ ...model, ...standard }}
                         options={options}
                         showExpression={false}
                       />
                     </TableCell>
                     <TableCell>
                       <ModelPriceCell
-                        model={local}
+                        model={{ ...(info?.local ?? model), ...standard }}
                         options={options}
                         showExpression={false}
                       />

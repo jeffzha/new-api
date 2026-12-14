@@ -7106,7 +7106,7 @@
     "Awaiting operations fee": "等待營運計算",
     "Operations fee unconfirmed": "營運費用待確認",
     "Operations fee received": "已取得營運費用",
-    "The model catalog shows list prices. Usage charges still follow the gateway billing rules.": "模型廣場展示標價，呼叫費用仍按聚合平台現有規則結算。",
+    "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.": "模型廣場顯示未折扣的牌價，實際消費金額請查看使用紀錄。",
     "Operations list prices: {{count}} models. Other models use local list prices.": "{{count}} 個模型採用營運平台標價，其餘模型沿用聚合平台標價。",
     "Price refresh is delayed. Previously loaded list prices are still shown.": "價格暫未更新，繼續展示上次取得的標價。",
     "Operations prices are not available yet. Local list prices are shown.": "暫未取得營運平台價格，目前展示聚合平台標價。",

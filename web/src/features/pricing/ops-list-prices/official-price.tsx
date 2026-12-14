@@ -7,6 +7,8 @@ import { StaticDataTable } from '@/components/data-table'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
+import { AgencyPriceAmount } from '../components/agency-price'
+import { getCustomerSalesRatio } from '../lib/model-helpers'
 import type { PricingModel, TokenUnit } from '../types'
 import { getOfficialRows } from './official-price-data'
 import type { ListPriceRow } from './types'
@@ -28,9 +30,8 @@ const priceFields = [
   ['per_request', 'Per-request', 'request'],
 ] as const
 
-// OPS rows are already validated, inherited and sorted by the backend. Only
-// display values are converted here. Optional recharge display uses the public
-// recharge rate; customer and group sales coefficients never apply.
+// OPS rows contain undiscounted prices. Apply the customer's sales policy
+// once before formatting, never stacking the normal group multiplier.
 export function OfficialPrice(props: {
   model: PricingModel
   tokenUnit?: TokenUnit
@@ -47,23 +48,33 @@ export function OfficialPrice(props: {
     props.model.list_price?.currency === 'USD' ? 1 : props.usdExchangeRate
   const tokenUnit = props.tokenUnit === 'K' ? '1K' : '1M'
   const tokenScale = props.tokenUnit === 'K' ? 1000 : 1
+  const salesRatio = getCustomerSalesRatio(props.model)
+  const recharge = props.showRechargePrice
+    ? (props.priceRate ?? 1) / props.usdExchangeRate
+    : 1
   const format = (field: (typeof priceFields)[number], values: number[]) => {
     const scale = field[2] === 'tokens' ? tokenScale : 1
-    const recharge = props.showRechargePrice
-      ? (props.priceRate ?? 1) / props.usdExchangeRate
-      : 1
-    const amounts = values.map((value) =>
-      formatBillingCurrencyFromUSD((value / sourceRate / scale) * recharge, {
-        digitsLarge: 6,
-        digitsSmall: 6,
-        abbreviate: false,
-      })
+    const amount = (value: number, ratio: number) =>
+      formatBillingCurrencyFromUSD(
+        (value / sourceRate / scale) * recharge * ratio,
+        {
+          digitsLarge: 6,
+          digitsSmall: 6,
+          abbreviate: false,
+        }
+      )
+    const range = (ratio: number) => {
+      const low = amount(values[0], ratio)
+      const high =
+        values.length > 1 ? amount(values.at(-1) ?? values[0], ratio) : low
+      return low === high ? low : `${low}–${high}`
+    }
+    const current = range(salesRatio ?? 1)
+    return salesRatio != null && salesRatio < 1 ? (
+      <AgencyPriceAmount current={current} standard={range(1)} />
+    ) : (
+      current
     )
-    const amount =
-      amounts[0] === amounts.at(-1)
-        ? amounts[0]
-        : `${amounts[0]}–${amounts.at(-1)}`
-    return amount
   }
   const unit = (field: (typeof priceFields)[number]) => {
     let unit = t(field[2])
@@ -131,7 +142,7 @@ export function OfficialPrice(props: {
     return (
       <div className='flex min-w-0 flex-col gap-3'>
         <p className='text-muted-foreground text-xs'>
-          {t('Operations list prices before discounts')}
+          {salesRatio == null ? t('Standard price') : t('Your price')}
         </p>
         {rows.length === 1 && !Object.keys(rows[0].when).length ? (
           <div
@@ -247,7 +258,7 @@ export function OfficialPrice(props: {
             <span className='text-muted-foreground shrink-0 text-xs'>
               {t(field[1])}
             </span>
-            <span className='inline-flex items-baseline gap-x-1 whitespace-nowrap'>
+            <span className='inline-flex min-w-0 items-baseline gap-x-1 whitespace-nowrap'>
               <span className='text-foreground font-mono text-sm font-semibold tabular-nums'>
                 {format(field, values)}
               </span>{' '}

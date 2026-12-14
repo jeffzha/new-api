@@ -7105,7 +7105,7 @@
     "Awaiting operations fee": "Đang chờ tính phí vận hành",
     "Operations fee unconfirmed": "Phí vận hành chưa xác nhận",
     "Operations fee received": "Đã nhận phí vận hành",
-    "The model catalog shows list prices. Usage charges still follow the gateway billing rules.": "Danh mục hiển thị giá niêm yết. Phí sử dụng vẫn theo quy tắc tính phí của cổng.",
+    "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.": "Danh mục hiển thị giá niêm yết chưa giảm. Xem phí thực tế trong nhật ký sử dụng.",
     "Operations list prices: {{count}} models. Other models use local list prices.": "{{count}} mô hình dùng giá của nền tảng vận hành. Các mô hình khác dùng giá cục bộ.",
     "Price refresh is delayed. Previously loaded list prices are still shown.": "Cập nhật giá bị chậm. Vẫn hiển thị giá đã nhận trước đó.",
     "Operations prices are not available yet. Local list prices are shown.": "Chưa lấy được giá vận hành. Đang hiển thị giá cục bộ.",

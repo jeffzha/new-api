@@ -7104,7 +7104,7 @@
     "Awaiting operations fee": "Calcul des frais en attente",
     "Operations fee unconfirmed": "Frais des opérations à confirmer",
     "Operations fee received": "Frais des opérations reçus",
-    "The model catalog shows list prices. Usage charges still follow the gateway billing rules.": "Le catalogue affiche les prix catalogue. La facturation suit toujours les règles de la passerelle.",
+    "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.": "Le catalogue affiche les prix avant remise. Les frais réels figurent dans les journaux d’utilisation.",
     "Operations list prices: {{count}} models. Other models use local list prices.": "Prix du système de gestion : {{count}} modèles. Les autres utilisent les prix locaux.",
     "Price refresh is delayed. Previously loaded list prices are still shown.": "La mise à jour est retardée. Les derniers prix reçus restent affichés.",
     "Operations prices are not available yet. Local list prices are shown.": "Les prix du système de gestion sont indisponibles. Les prix locaux sont affichés.",

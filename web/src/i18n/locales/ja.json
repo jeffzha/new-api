@@ -7104,7 +7104,7 @@
     "Awaiting operations fee": "運営側の料金計算待ち",
     "Operations fee unconfirmed": "運営側の料金は未確定",
     "Operations fee received": "運営側の料金を取得済み",
-    "The model catalog shows list prices. Usage charges still follow the gateway billing rules.": "モデル一覧には定価を表示します。利用料金は引き続きゲートウェイの課金規則に従います。",
+    "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.": "モデル一覧は割引前の定価です。実際の請求額は利用ログで確認できます。",
     "Operations list prices: {{count}} models. Other models use local list prices.": "{{count}} 件は運用プラットフォームの定価です。他のモデルはローカル定価を使います。",
     "Price refresh is delayed. Previously loaded list prices are still shown.": "価格の更新が遅れています。前回取得した定価を表示しています。",
     "Operations prices are not available yet. Local list prices are shown.": "運用側の価格をまだ取得できません。ローカル定価を表示しています。",

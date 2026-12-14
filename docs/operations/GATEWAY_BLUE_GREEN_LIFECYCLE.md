@@ -101,6 +101,10 @@
 
 首次交接的 `full-once` 进程在原账保护、分销发件配置和表结构检查之后、启动发送器和其他后台之前，再核实负载、队列、授权文件、锁和待处理信号。出现 `preflight refused` 或 `readiness refused` 时本次运行不再接令。该检查只负责否决，不能阻止未受控的旧程序在检查后领单。发布锁要保持到同次启动或拒绝回执；最后核验之后的撤回应按在运行实例的排空流程处理，不能只改文件。
 
+- `full-once` 接令要求 `OPS_DISTRIBUTOR_EVENTS_ENABLED=true`（精确小写）。漏配时拒绝整个首次交接，避免原单处理完成却没有登记分销事件。事先核对发件目标、合并配置及凭据；拒绝后 HTTP 仍在线，须重新验收新运行号，不能靠重发信号接班。
+- 旧版 `docker --init` 的容器 PID 是 `docker-init`，另有实际 `agency-hub` 子进程。仅在宿主 Linux、Python 3.11+、私有 PID 命名空间、发布锁内使用 `scripts/domestic_commission/integrated.py` 的 `with observe_legacy_exit(run, inspect_name) as verify:`。`run` 为独立核准的 `LegacyHubRun`（容器名与实例名相同、完整 ID、镜像 ID、原始 StartedAt、重启次数、宿主两个 PID、两个可执行文件 SHA-256）。`inspect_name` 必须每次按原名实时读取本机 Docker inspect 单条记录，不得传缓存。另核实真实进程树、cgroup、运行及持久启动源、自动重建已排除、无其他领取者；Docker 重启策略须已为 `no`。在旧进程仍活着时进入上下文，绑定两个 pidfd，保持到核验结束。不得把检查通过作为通知旧进程退出的依据。
+- 只有**另行证明安全停领、排空并经授权正常退出后**，才在同一上下文内调用 `verify()` 并核对原运行仍为退出状态。复查重建来源及全量进程，核实没有遗留租约、未决外发或桥接子进程。缺证、重启、PID/镜像漂移、异常退出或观察中断均不交权。`physicalExitOnly` 只证明观察到两个进程实际退出，不证明已安全排空、整个期间策略不曾改变或以后不会拉起。工具不操作 Docker、不发信号、不写 owner。
+
 - 在发布锁内复用 `scripts/domestic_commission/integrated.py` 的 `check_bridge_receipts` 做只读交叉检查。四个键为 `deliver`、`review`、`project`、`binding-watch`。按每个生效单元独立取清单、实际可执行文件及检查器，另核对常驻进程的 `/proc`，逐个用所对应的 OPS 检查器新生成回执。巡检必须检查实际运行的管理下发进程；两者用同一管理程序，复核与投影则可以是不同版本。禁止用同一份 workerRevision、旧部署目录、同一回执或相同二进制替代四份核查。
 - 输入为核准的候选完整 ID、桥接 SHA-256、各角色事先核准的程序 SHA-256 字典，以及各角色对应的回执绝对路径字典。从受保护的发布目录读取 root 所有、0600 的普通文件，拒绝链接和读取中变动。`started` 取本次发布核验起点与当前容器启动时刻较晚者，`checked` 为本轮核验截止时刻，均含时区。核实前后容器、PID、进程运行号、清单和回执来源不变。旧进程退出、索引、单写、停领排空和真实业务处理必须单独验收；检查只读取回执，不生成回执、不操作服务或授权。
 - 同时核对 `agency_hub_reconciliation_runs` 中所有 `running` 的 `daily`、旧版 `scheduled` 全量核对，以及 `agency_hub_worker_leases` 中持有者非空、未过期的 `agency-current-reconciliation-v1`。未完成日结或在用的分页租约直接否决。没有在用租约、仅保留可续扫的 `scheduled-pages-v1-` 进度或页间退避，不当作旧版全量核对。

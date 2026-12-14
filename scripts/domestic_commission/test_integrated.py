@@ -23,6 +23,31 @@ def fixture():
 
 
 class IntegratedTest(unittest.TestCase):
+    def test_legacy_exit_rejects_wrong_slot_restart_and_abnormal_exit(self):
+        run = release.LegacyHubRun('cn-agency-legacy-worker', 'a'*64, 'sha256:'+'b'*64,
+                                   '2026-12-10T02:38:52.515513263Z', 0, 101, 102, 'c'*64, 'd'*64)
+        node = dict(Id=run.container_id, Name='/'+run.name, Image=run.image, RestartCount=0,
+                    Config=dict(Env=['OPS_GATEWAY_ID=gateway-production', 'AGENCY_HUB_INSTANCE_ID='+run.name,
+                                     'AGENCY_HUB_BACKGROUND_DISABLED=false']),
+                    HostConfig=dict(Init=True, AutoRemove=False, RestartPolicy={'Name': 'no'}),
+                    State=dict(Status='running', Running=True, Pid=101, StartedAt=run.started,
+                               ExitCode=0, Error='', OOMKilled=False, Paused=False, Restarting=False, Dead=False))
+        for running in (True, False):
+            if not running:
+                node['State'].update(Status='exited', Running=False, Pid=0)
+            run.check(node, running)
+            for changes in [dict(Name='/replacement'), dict(Id='1'*64), dict(Image='sha256:'+'2'*64),
+                            dict(RestartCount=1), dict(Config=dict(Env=node['Config']['Env']+['OPS_GATEWAY_ID=foreign'])),
+                            dict(Config=dict(Env=node['Config']['Env']+['AGENCY_HUB_HANDOFF_DIR=/new'])),
+                            dict(HostConfig=node['HostConfig'] | {'RestartPolicy': {'Name': 'unless-stopped'}})]:
+                with self.subTest(running=running, field=list(changes)), self.assertRaises(ValueError):
+                    run.check(node | changes, running)
+            for key, value in [('StartedAt', '2026-12-15T01:00:00Z'), ('ExitCode', 137), ('Error', 'failed'),
+                               ('Running', not running), ('Pid', 201), ('OOMKilled', True), ('Dead', True),
+                               ('Restarting', True), ('Paused', True)]:
+                with self.subTest(running=running, field=key), self.assertRaises(ValueError):
+                    run.check(node | {'State': node['State'] | {key: value}}, running)
+
     @unittest.skipUnless(os.name == 'posix' and os.geteuid() == 0, 'Linux release file permissions')
     def test_hub_bridge_separate_versions_and_current_run_only(self):
         start = datetime(2026, 12, 14, 10, tzinfo=timezone.utc)

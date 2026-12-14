@@ -1,10 +1,14 @@
 """One-shot helpers for the guarded domestic release. No daemon or Docker calls."""
-from datetime import datetime
+from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import select
 import stat
 import tempfile
 
@@ -14,6 +18,97 @@ PORT = 18443
 GATEWAY = 'gateway-production'
 ROUTE = '/run/domestic-commission-routing/current'
 BRIDGE_ROLES = ('deliver', 'review', 'project', 'binding-watch')
+
+
+@dataclass(frozen=True)
+class LegacyHubRun:
+    """Reviewed host identities of the domestic Docker --init predecessor."""
+    name: str
+    container_id: str
+    image: str
+    started: str
+    restarts: int
+    init_pid: int
+    hub_pid: int
+    init_sha256: str
+    hub_sha256: str
+
+    def check(self, node, running):
+        state, host = node['State'], node['HostConfig']
+        if (not re.fullmatch(r'cn-agency-[a-z0-9-]+-worker', self.name)
+                or not re.fullmatch('sha256:[0-9a-f]{64}', self.image)
+                or not re.fullmatch('[0-9a-f]{64}', self.container_id)
+                or node['Id'] != self.container_id or node['Name'] != '/' + self.name
+                or node['Image'] != self.image or state['StartedAt'] != self.started
+                or node['RestartCount'] != self.restarts or host['Init'] is not True
+                or host['RestartPolicy']['Name'] != 'no' or host['AutoRemove'] is not False
+                or state['Status'] != ('running' if running else 'exited')
+                or state['Running'] is not running or state['Pid'] != (self.init_pid if running else 0)
+                or state['ExitCode'] != 0 or state['Error'] != ''
+                or any(state[k] is not False for k in ('Paused', 'Restarting', 'Dead', 'OOMKilled'))):
+            raise ValueError('legacy Hub identity, restart policy or lifecycle mismatch')
+        env = node['Config']['Env']
+        for key, value in {'AGENCY_HUB_INSTANCE_ID': self.name, 'OPS_GATEWAY_ID': GATEWAY,
+                           'AGENCY_HUB_BACKGROUND_DISABLED': 'false'}.items():
+            if [s for s in env if s.startswith(key + '=')] != [key + '=' + value]:
+                raise ValueError('legacy domestic Hub role mismatch')
+        if any('HANDOFF_DIR' in s.partition('=')[0] for s in env):
+            raise ValueError('use the native drain protocol for handoff-aware Hubs')
+
+
+@contextmanager
+def observe_legacy_exit(run, inspect_name):
+    """Pin BOTH host processes across an independently controlled exit.
+
+    Under the host release lock, pass a fresh Docker inspect by name. This
+    only witnesses physical exit; it cannot authorize a stop or prove drain.
+    """
+    run.check(inspect_name(run.name), True)
+    init, hub = run.init_pid, run.hub_pid
+    if any(type(pid) is not int or pid <= 1 for pid in (init, hub)) or init == hub:
+        raise ValueError('two distinct host PIDs required')
+    with ExitStack() as stack:
+        poller = select.poll()
+        fds = set()
+        stack.callback(fds.clear)
+        for pid, digest in ((init, run.init_sha256), (hub, run.hub_sha256)):
+            fd = os.pidfd_open(pid)
+            stack.callback(os.close, fd)
+            poller.register(fd, select.POLLIN)
+            fds.add(fd)
+            with open(f'/proc/{pid}/exe', 'rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                    raise ValueError('unexpected predecessor executable')
+
+        def check_pair():
+            children = [int(n) for path in Path(f'/proc/{init}/task').glob('*/children')
+                        for n in path.read_text().split()]
+            if (children != [hub] or not os.path.samefile(f'/proc/{init}/ns/pid', f'/proc/{hub}/ns/pid')
+                    or os.path.samefile(f'/proc/{init}/ns/pid', '/proc/self/ns/pid') or poller.poll(0)):
+                raise ValueError('expected a live private init/Hub process pair')
+
+        check_pair()
+        run.check(inspect_name(run.name), True)
+        check_pair()
+        pinned = datetime.now(timezone.utc)
+        if not datetime.fromisoformat(run.started) < pinned:
+            raise ValueError('invalid predecessor start time')
+
+        def verify():
+            events = poller.poll(0)
+            exited = {fd for fd, flags in events if flags & select.POLLIN
+                      and not flags & (select.POLLERR | select.POLLNVAL)}
+            if len(fds) != 2 or exited != fds:
+                raise ValueError('both original processes must have exited')
+            node = inspect_name(run.name)
+            run.check(node, False)
+            finished = node['State']['FinishedAt']
+            if not pinned < datetime.fromisoformat(finished) <= datetime.now(timezone.utc):
+                raise ValueError('exit outside observation window')
+            return {'containerId': run.container_id, 'started': run.started, 'finished': finished,
+                    'initPid': init, 'hubPid': hub, 'physicalExitOnly': True}
+
+        yield verify
 
 
 def _read_receipt(path):

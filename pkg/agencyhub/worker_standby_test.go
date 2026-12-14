@@ -47,6 +47,14 @@ func TestDomesticSelectedHandoffAcrossDialects(t *testing.T) {
 			require.NoError(t, tx.Create(&ordinary).Error)
 			for _, capture := range []string{"", "false", "TRUE"} {
 				t.Setenv("OPS_DISTRIBUTOR_EVENTS_ENABLED", capture)
+				full := New(tx, tx, Config{InstanceID: "full-blue", FactProjectionEnabled: true, CommissionEnabled: true})
+				fullDone, fullErr := full.StartStandbyWorker(t.Context(), func() bool {
+					t.Fatal("should not seek a grant without event capture")
+					return true
+				})
+				require.ErrorIs(t, fullErr, ErrStandbyPreflight)
+				require.ErrorContains(t, fullErr, "OPS_DISTRIBUTOR_EVENTS_ENABLED")
+				require.Nil(t, fullDone)
 				done, err := app.StartDomesticCommissionProjection(t.Context(), func() bool { return true })
 				require.ErrorIs(t, err, ErrStandbyPreflight)
 				require.Nil(t, done)

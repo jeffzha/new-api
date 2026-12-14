@@ -18,6 +18,12 @@ var ErrStandbyPreflight = errors.New("standby preflight refused")
 // StartStandbyWorker performs the last read-only veto after potentially slow
 // configuration and schema checks, before even the sender starts polling.
 func (a *App) StartStandbyWorker(ctx context.Context, granted func() bool) (<-chan struct{}, error) {
+	// A disabled sender is valid for other Hub modes. This first domestic
+	// handoff must keep both the outbox hooks and their sender: subsequent
+	// delivery of an already posted fact cannot recreate a missing event.
+	if os.Getenv("OPS_DISTRIBUTOR_EVENTS_ENABLED") != "true" {
+		return nil, fmt.Errorf("%w: full-once requires OPS_DISTRIBUTOR_EVENTS_ENABLED=true", ErrStandbyPreflight)
+	}
 	return a.startWorker(ctx, true, func() error {
 		if err := a.CheckIdleSuccessor(ctx); err != nil {
 			return fmt.Errorf("%w: %w", ErrStandbyPreflight, err)

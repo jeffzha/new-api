@@ -69,6 +69,70 @@ function pricingHookWrapper(props: PropsWithChildren) {
 
 describe('viewer-scoped customer price loading', () => {
   it.each([
+    { role: 1, sales: undefined, amount: '$10' },
+    { role: 100, sales: 8000, amount: '$10' },
+    { role: 1, sales: 8000, amount: '$8' },
+    { role: 1, sales: 12500, amount: '$12.5' },
+  ])(
+    'uses the same OPS video base for role $role with sales $sales',
+    ({ role, sales, amount }) => {
+      const client = new QueryClient()
+      clients.push(client)
+      const response = pricingResponse(sales)
+      const local = response.data[0]
+      response.list_price_data = [
+        {
+          ...local,
+          sales_bps: undefined,
+          list_price: {
+            source: 'ops',
+            comparison: 'review',
+            local,
+            display_rows: [
+              { when: { resolution: '720p' }, prices: { per_second: '73' } },
+            ],
+          },
+        },
+      ]
+      useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role })
+      client.setQueryData(['pricing', 1], response)
+      client.setQueryData(['status'], { price: 1, usd_exchange_rate: 7.3 })
+      client.setQueryData(['perf-metrics', local.model_name], {
+        success: true,
+        data: { groups: [] },
+      })
+      const hook = renderHook(() => usePricingData(false, true), {
+        wrapper: pricingHookWrapper,
+      })
+      const { models, groupRatio, usableGroup, priceRate, usdExchangeRate } =
+        hook.result.current
+      const detail = render(
+        <ModelDetailsContent
+          model={models[0]}
+          groupRatio={groupRatio}
+          usableGroup={usableGroup}
+          endpointMap={{}}
+          autoGroups={[]}
+          priceRate={priceRate}
+          usdExchangeRate={usdExchangeRate}
+          tokenUnit='K'
+        />,
+        { wrapper: pricingHookWrapper }
+      )
+      const view = within(detail.container)
+      expect(view.getByText(amount)).toBeVisible()
+      expect(view.getByText(amount).tagName).not.toBe('DEL')
+      const exclusive = view.queryByRole('button', {
+        name: 'View exclusive pricing',
+      })
+      if (role === 1 && sales != null) expect(exclusive).toBeVisible()
+      else expect(exclusive).toBeNull()
+      detail.unmount()
+      hook.unmount()
+    }
+  )
+
+  it.each([
     {
       name: 'doubao-seedance-2.0-pro',
       base: 46,
@@ -84,7 +148,7 @@ describe('viewer-scoped customer price loading', () => {
       highVideo: 46,
     },
   ])(
-    'renders configured $name customer rates instead of a raw formula',
+    'falls back to the configured $name customer matrix when OPS has no price',
     async (fixture) => {
       const client = new QueryClient({
         defaultOptions: { queries: { retry: false } },
@@ -116,11 +180,17 @@ describe('viewer-scoped customer price loading', () => {
           video_input: { enum: ['none', 'video'] },
         },
       }
+      const local = response.data[0]
+      response.list_price_data = fourK
+        ? []
+        : [
+            {
+              ...local,
+              sales_bps: undefined,
+              list_price: { source: 'local', comparison: 'unavailable', local },
+            },
+          ]
       const before = JSON.stringify(response)
-      response.list_price_data = response.data.map((model) => ({
-        ...model,
-        billing_expr: 'tier("ops", u("tokens") * 999 / 1000000)',
-      }))
       api.defaults.adapter = async (config) => ({
         config,
         status: 200,
@@ -133,7 +203,6 @@ describe('viewer-scoped customer price loading', () => {
       })
       await waitFor(() => expect(hook.result.current.models).toHaveLength(1))
       const model = hook.result.current.models[0]
-      expect(hook.result.current.listPricing).toBe(false)
       expect(model.provider_pricing?.tiers[0].without_video).toBeCloseTo(
         fixture.base
       )
@@ -145,9 +214,7 @@ describe('viewer-scoped customer price loading', () => {
       if (fourK) {
         expect(model.provider_pricing?.tiers[3].with_video).toBeCloseTo(16)
       }
-      expect(JSON.stringify({ ...response, list_price_data: undefined })).toBe(
-        before
-      )
+      expect(JSON.stringify(response)).toBe(before)
       const current = new Intl.NumberFormat(undefined, {
         style: 'currency',
         currency: 'CNY',
@@ -192,7 +259,7 @@ describe('viewer-scoped customer price loading', () => {
     }
   )
 
-  it('keeps authenticated customer prices when OPS list prices are also available', async () => {
+  it('matches OPS prices to the customer by model, preserving local fallback and editor prices', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -202,10 +269,22 @@ describe('viewer-scoped customer price loading', () => {
       .getState()
       .auth.setUser({ id: 1, username: 'customer-one', role: 1 })
     const response = pricingResponse(7000)
-    response.list_price_data = response.data.map((model) => ({
-      ...model,
-      model_ratio: 3,
-    }))
+    const local = response.data[0]
+    response.data.push({ ...local, model_name: 'local-only', sales_bps: 0 })
+    response.list_price_data = [
+      { ...local, model_name: 'not-visible' },
+      {
+        ...local,
+        sales_bps: undefined,
+        model_ratio: 3,
+        list_price: {
+          source: 'ops',
+          comparison: 'differ',
+          local,
+          display_rows: [{ when: {}, prices: { input_per_million: '73' } }],
+        },
+      },
+    ]
     response.list_price_status = { version: 'v1', stale: false }
     api.defaults.adapter = async (config) => ({
       config,
@@ -217,11 +296,23 @@ describe('viewer-scoped customer price loading', () => {
     const hook = renderHook(() => usePricingData(true, true), {
       wrapper: pricingHookWrapper,
     })
-    await waitFor(() => expect(hook.result.current.models).toHaveLength(1))
-    expect(hook.result.current.listPricing).toBe(false)
+    await waitFor(() => expect(hook.result.current.models).toHaveLength(2))
+    expect(hook.result.current.listPricing).toBe(true)
     expect(hook.result.current.agencyPricing).toBe(true)
-    expect(hook.result.current.models[0].sales_bps).toBe(7000)
-    expect(hook.result.current.models[0].model_ratio).toBe(2)
+    expect(hook.result.current.models).toMatchObject([
+      { model_name: 'hy3', model_ratio: 3, sales_bps: 7000 },
+      { model_name: 'local-only', model_ratio: 2, sales_bps: 0 },
+    ])
+    const table = render(
+      <PricingTable
+        models={hook.result.current.models}
+        usdExchangeRate={7.3}
+      />,
+      { wrapper: pricingHookWrapper }
+    )
+    expect(within(table.container).getByText('$7')).toBeVisible()
+    expect(within(table.container).getByText('$10').tagName).toBe('DEL')
+    table.unmount()
     const localHook = renderHook(usePricingData, {
       wrapper: pricingHookWrapper,
     })

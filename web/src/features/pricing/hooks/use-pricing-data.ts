@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useMemo } from 'react'
 
+import { useCanEditModelPricing } from '@/features/model-pricing/api'
 import { useStatus } from '@/hooks/use-status'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
@@ -29,6 +30,7 @@ import { getExpressionVideoTokenMatrixPricing } from '../lib/provider-pricing'
 export function usePricingData(enabled = true, preferListPrices = false) {
   const { status } = useStatus()
   const userId = useAuthStore((state) => state.auth.user?.id ?? 0)
+  const canCompare = useCanEditModelPricing()
   const queryClient = useQueryClient()
 
   const { data, isLoading, error, refetch } = useQuery({
@@ -56,9 +58,9 @@ export function usePricingData(enabled = true, preferListPrices = false) {
 
   // Editors and usage-log explanations also use this hook. Only the model
   // catalog opts into OPS display prices; all other consumers keep local data.
-  const agencyPricing = effectiveData?.pricing_scope === 'agency'
-  const listPricing =
-    preferListPrices && !agencyPricing && effectiveData?.list_price_data != null
+  const listPricing = preferListPrices && effectiveData != null
+  const agencyPricing =
+    effectiveData?.pricing_scope === 'agency' && !(listPricing && canCompare)
   const groupRatio = useMemo(() => {
     const ratios = effectiveData?.group_ratio ?? {}
     return listPricing
@@ -71,10 +73,19 @@ export function usePricingData(enabled = true, preferListPrices = false) {
 
     const vendorMap = new Map(effectiveData.vendors.map((v) => [v.id, v]))
 
-    const catalog = listPricing
-      ? (effectiveData.list_price_data ?? effectiveData.data)
-      : effectiveData.data
-    return catalog.map((model) => {
+    // The viewer's local rows own visibility and sales policy. OPS supplies
+    // only the base price, and may omit models or return a different order.
+    const prices = listPricing
+      ? new Map(
+          effectiveData.list_price_data?.map((row) => [row.model_name, row])
+        )
+      : undefined
+    return effectiveData.data.map((local) => {
+      const projected = prices?.get(local.model_name)
+      const model =
+        projected?.list_price?.source === 'local'
+          ? { ...local, list_price: projected.list_price }
+          : (projected ?? local)
       const vendor = model.vendor_id
         ? vendorMap.get(model.vendor_id)
         : undefined
@@ -88,11 +99,19 @@ export function usePricingData(enabled = true, preferListPrices = false) {
         vendor_name: vendor?.name,
         vendor_icon: vendor?.icon,
         vendor_description: vendor?.description,
-        sales_bps: listPricing ? undefined : model.sales_bps,
+        enable_groups: local.enable_groups,
+        sales_bps: listPricing && !agencyPricing ? undefined : local.sales_bps,
         group_ratio: groupRatio,
       }
     })
-  }, [effectiveData, error, groupRatio, listPricing, usdExchangeRate])
+  }, [
+    effectiveData,
+    error,
+    groupRatio,
+    listPricing,
+    agencyPricing,
+    usdExchangeRate,
+  ])
 
   return {
     models,

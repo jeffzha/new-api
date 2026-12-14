@@ -16,7 +16,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { useIsAdmin } from '@/hooks/use-admin'
+import { useCanEditModelPricing } from '@/features/model-pricing/api'
 import { toIntlLocale } from '@/i18n/languages'
 
 import { ModelPriceCell } from '../components/model-price-cell'
@@ -31,8 +31,8 @@ type ListPriceNoticeProps = {
 }
 
 export function ListPriceNotice(props: ListPriceNoticeProps) {
-  const isAdmin = useIsAdmin()
-  if (!isAdmin) return null
+  const canCompare = useCanEditModelPricing()
+  if (!canCompare) return null
   return <AdminListPriceNotice {...props} />
 }
 
@@ -142,8 +142,7 @@ function AdminListPriceNotice(props: ListPriceNoticeProps) {
                 if (info?.comparison === 'conversion_mismatch') {
                   comparison = t('Currency conversion settings differ')
                 }
-                const local = {
-                  ...(info?.local ?? model),
+                const standard = {
                   sales_bps: undefined,
                   group_ratio: Object.fromEntries(
                     model.enable_groups.map((group) => [group, 1])
@@ -163,14 +162,14 @@ function AdminListPriceNotice(props: ListPriceNoticeProps) {
                     </TableCell>
                     <TableCell>
                       <ModelPriceCell
-                        model={model}
+                        model={{ ...model, ...standard }}
                         options={options}
                         showExpression={false}
                       />
                     </TableCell>
                     <TableCell>
                       <ModelPriceCell
-                        model={local}
+                        model={{ ...(info?.local ?? model), ...standard }}
                         options={options}
                         showExpression={false}
                       />

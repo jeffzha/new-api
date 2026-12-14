@@ -46,22 +46,29 @@ const ops: PricingModel = {
 }
 
 it('opens the comparison with separate price sources and no discounts', async () => {
-  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 10 })
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'root', role: 100 })
   render(
     <ListPriceNotice
-      models={[ops]}
+      models={[
+        { ...ops, sales_bps: 7000 },
+        { ...local, model_name: 'local-only' },
+      ]}
       status={{ version: 'v1', stale: false }}
       priceRate={1}
       usdExchangeRate={7.3}
     />
   )
   const user = userEvent.setup()
+  expect(screen.getByRole('alert')).toHaveTextContent(
+    'Operations list prices: 1 models'
+  )
   const button = screen.getByRole('button', { name: 'Compare list prices' })
   button.focus()
   await user.keyboard('{Enter}')
   const dialog = screen.getByRole('dialog', { name: 'List price comparison' })
   expect(within(dialog).getByText('Operations platform')).toBeInTheDocument()
   expect(within(dialog).getByText('Unit prices differ')).toBeInTheDocument()
+  expect(dialog.querySelector('del')).not.toBeInTheDocument()
   expect(
     within(dialog).getByRole('region', { name: 'List price comparison' })
   ).toHaveClass('overflow-x-auto')
@@ -73,7 +80,7 @@ it('opens the comparison with separate price sources and no discounts', async ()
 })
 
 it('explains retained prices after a failed refresh', () => {
-  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 10 })
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'root', role: 100 })
   render(
     <ListPriceNotice
       models={[ops]}
@@ -107,8 +114,12 @@ it('explains local fallback before the first successful read and handles an empt
   expect(screen.getByRole('dialog')).toHaveTextContent('No models available')
 })
 
-it.each([null, { id: 2, username: 'customer', role: 1 }])(
-  'hides the list price notice and comparison for non-administrator %j',
+it.each([
+  null,
+  { id: 2, username: 'customer', role: 1 },
+  { id: 3, username: 'admin', role: 10 },
+])(
+  'hides the list price notice and comparison without super admin access: %j',
   (user) => {
     useAuthStore.getState().auth.setUser(user)
     render(
@@ -127,7 +138,7 @@ it.each([null, { id: 2, username: 'customer', role: 1 }])(
 )
 
 it('closes the administrator comparison when switching to a customer account', async () => {
-  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 10 })
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'root', role: 100 })
   render(
     <ListPriceNotice
       models={[ops]}
@@ -185,7 +196,6 @@ it('preserves resolution tiers and per-second units in projected task prices', (
 
 const detailed: PricingModel = {
   ...local,
-  sales_bps: 1000,
   group_ratio: { default: 0.1 },
   list_price: {
     source: 'ops',
@@ -349,7 +359,7 @@ it('converts OPS CNY prices once and scales only token units', () => {
   expect(screen.getByText('¥0.0204')).toBeInTheDocument()
 })
 
-it('uses OPS list prices in cards instead of customer discounted prices', () => {
+it('uses OPS list prices in cards without a group discount', () => {
   render(
     <ModelCard
       model={detailed}
@@ -361,6 +371,40 @@ it('uses OPS list prices in cards instead of customer discounted prices', () => 
     />
   )
   expect(screen.getByText('$0.2–$0.8')).toBeInTheDocument()
+})
+
+it('applies exclusive pricing once to OPS ranges, cache reads, and recharge amounts', () => {
+  const customer = { ...detailed, sales_bps: 8000 }
+  const options = {
+    priceRate: 0.5,
+    usdExchangeRate: 1,
+    showRechargePrice: true,
+  }
+  render(<ModelCard model={customer} onClick={() => {}} {...options} />)
+  expect(screen.getByText('$0.08–$0.32')).toBeVisible()
+  expect(screen.getByText('$0.1–$0.4').tagName).toBe('DEL')
+  render(
+    <CachedPriceCell
+      model={customer}
+      options={{ ...options, tokenUnit: 'K' }}
+    />
+  )
+  expect(screen.getByText('$0–$0.000064')).toBeVisible()
+})
+
+it('respects a zero customer coefficient in OPS details without labelling it a list price', () => {
+  render(
+    <OfficialPrice
+      model={{ ...detailed, sales_bps: 0 }}
+      usdExchangeRate={1}
+      variant='details'
+    />
+  )
+  expect(screen.getByText('Your price')).toBeVisible()
+  expect(
+    screen.queryByText('Operations list prices before discounts')
+  ).not.toBeInTheDocument()
+  expect(screen.getAllByText('$0').length).toBeGreaterThan(0)
 })
 
 it('applies the public recharge factor once to OPS prices in cards, tables and cache cells', () => {

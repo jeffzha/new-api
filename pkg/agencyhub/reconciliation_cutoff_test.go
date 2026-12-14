@@ -2,6 +2,7 @@ package agencyhub
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -9,7 +10,62 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestDomesticDailySlowAuditJoinsDrainAcrossDialects(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			f := newReconciliationScanFixture(t, dialect)
+			now := time.Date(2026, 12, 14, 2, 30, 0, 0, time.FixedZone("Asia/Shanghai", 8*60*60))
+			key, cutoff, _ := agencyDailyReconciliationSchedule(now, "")
+			ctx, cancel := context.WithCancel(t.Context())
+			var workers sync.WaitGroup
+			started, release, returned := make(chan struct{}), make(chan struct{}), make(chan string, 1)
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer func() { cancel(); unblock(); workers.Wait() }()
+			block := sync.OnceFunc(func() { close(started); <-release })
+			require.NoError(t, f.db.Callback().Create().Before("gorm:begin_transaction").Register("test:slow-close", func(tx *gorm.DB) {
+				if tx.Statement.Table == (model.AgencyReconciliationRun{}).TableName() {
+					block()
+				}
+			}))
+			workers.Go(func() { returned <- f.app.runDailyIfDue(ctx, &workers, now, "", true) })
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("daily audit did not start")
+			}
+			select {
+			case date := <-returned:
+				require.Equal(t, "2026-12-14", date)
+			case <-time.After(time.Second):
+				t.Fatal("billing loop waited for the daily audit")
+			}
+			cancel()
+			drained := make(chan struct{})
+			go func() { workers.Wait(); close(drained) }()
+			select {
+			case <-drained:
+				t.Fatal("released worker before the audit completed")
+			case <-time.After(100 * time.Millisecond):
+			}
+			unblock()
+			<-drained
+			var run model.AgencyReconciliationRun
+			require.NoError(t, f.db.Where("run_key = ?", key).First(&run).Error)
+			f.rows = append(f.rows, &run)
+			require.Equal(t, "failed", run.Status)
+			require.Equal(t, errHistoricalReconciliationUnavailable.Error(), run.Error)
+			require.ErrorIs(t, f.app.recordDomesticClose(t.Context(), key, cutoff), errReconciliationRunExists)
+			require.ErrorContains(t, f.app.recordDomesticClose(t.Context(), key, cutoff+1), "conflicts")
+			require.ErrorIs(t, f.app.recordDomesticClose(ctx, key, cutoff), context.Canceled)
+			var original model.AgencyReconciliationRun
+			require.NoError(t, f.db.Where("run_key = ?", key).First(&original).Error)
+			require.Equal(t, run, original)
+		})
+	}
+}
 
 func TestReconciliationHistoricalCutoffCannotCertifyCurrentBalancesAcrossDialects(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {

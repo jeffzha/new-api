@@ -151,16 +151,7 @@ func (a *App) startWorker(ctx context.Context, strict bool) (<-chan struct{}, er
 				if ctx.Err() != nil {
 					return
 				}
-				localNow := time.Now().In(shanghai)
-				if dailyKey, cutoff, due := agencyDailyReconciliationSchedule(localNow, dailyRunDate); due {
-					dailyCtx, dailyCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
-					_, err := a.RunReconciliation(dailyCtx, "daily", dailyKey, cutoff)
-					dailyCancel()
-					if err != nil && !errors.Is(err, errReconciliationRunExists) {
-						common.SysError("agency daily reconciliation failed: " + err.Error())
-					}
-					dailyRunDate = localNow.Format("2006-01-02")
-				}
+				dailyRunDate = a.runDailyIfDue(ctx, &workers, time.Now().In(shanghai), dailyRunDate, pagedReconciliation)
 				if ctx.Err() != nil {
 					return
 				}
@@ -224,6 +215,34 @@ func (a *App) startWorker(ctx context.Context, strict bool) (<-chan struct{}, er
 		close(done)
 	}()
 	return done, nil
+}
+
+// The billing loop alone advances lastDate. A domestic close belongs to the
+// same drain barrier, but a slow audit write must not delay the next delivery.
+func (a *App) runDailyIfDue(ctx context.Context, workers *sync.WaitGroup, localNow time.Time, lastDate string, domestic bool) string {
+	key, cutoff, due := agencyDailyReconciliationSchedule(localNow, lastDate)
+	if !due || ctx.Err() != nil {
+		return lastDate
+	}
+	run := func() {
+		dailyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		var err error
+		if domestic {
+			err = a.recordDomesticClose(dailyCtx, key, cutoff)
+		} else {
+			_, err = a.RunReconciliation(dailyCtx, "daily", key, cutoff)
+		}
+		if err != nil && !errors.Is(err, errReconciliationRunExists) {
+			common.SysError("agency daily reconciliation failed: " + err.Error())
+		}
+	}
+	if domestic {
+		workers.Go(run)
+	} else {
+		run()
+	}
+	return localNow.Format("2006-01-02")
 }
 
 // agencyDailyReconciliationSchedule retains the previous natural-day cutoff

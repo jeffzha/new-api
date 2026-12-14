@@ -42,6 +42,25 @@ func (a *App) createReconciliationRun(c *gin.Context) {
 var errReconciliationRunExists = errors.New("reconciliation run already exists")
 var errHistoricalReconciliationUnavailable = errors.New("historical reconciliation requires immutable snapshots at the requested money sequence; current-state reconciliation cannot certify the requested cutoff")
 
+func (a *App) recordDomesticClose(ctx context.Context, key string, cutoff int64) error {
+	// Bound the audit writes too. A slot restart normally finds the prior
+	// close; keep it (including failures) without attempting another insert.
+	db := a.db.WithContext(ctx)
+	var prior model.AgencyReconciliationRun
+	if err := db.Select("id", "trigger", "cutoff_at_ms").Where("run_key = ?", key).Limit(1).Find(&prior).Error; err != nil {
+		return err
+	}
+	if prior.ID != 0 {
+		if prior.Trigger != "daily" || prior.CutoffAtMS != cutoff {
+			return errors.New("agency daily reconciliation key conflicts with prior run")
+		}
+		return errReconciliationRunExists
+	}
+	// The unique key still arbitrates simultaneous starts after the read.
+	_, err := a.recordReconciliation(ctx, db, "daily", key, cutoff)
+	return err
+}
+
 // RunReconciliation is shared by the HTTP endpoint and the daily scheduler.
 // It records a durable run before checking any projections, so a crash leaves
 // an explicit running record for operators to investigate.
@@ -55,11 +74,15 @@ func (a *App) RunReconciliation(parent context.Context, trigger, key string, cut
 	if parent == nil {
 		parent = context.Background()
 	}
+	return a.recordReconciliation(parent, a.db, trigger, key, cutoffAtMS)
+}
+
+func (a *App) recordReconciliation(parent context.Context, db *gorm.DB, trigger, key string, cutoffAtMS int64) (model.AgencyReconciliationRun, error) {
 	now := time.Now().UnixMilli()
 	run := model.AgencyReconciliationRun{RunKey: key, Trigger: trigger, Status: "running", CutoffAtMS: cutoffAtMS, StartedAtMS: now}
-	if err := a.db.Create(&run).Error; err != nil {
+	if err := db.Create(&run).Error; err != nil {
 		var existing model.AgencyReconciliationRun
-		if errors.Is(err, gorm.ErrDuplicatedKey) || a.db.WithContext(parent).Where("run_key = ?", key).First(&existing).Error == nil {
+		if errors.Is(err, gorm.ErrDuplicatedKey) || db.WithContext(parent).Where("run_key = ?", key).First(&existing).Error == nil {
 			return model.AgencyReconciliationRun{}, errReconciliationRunExists
 		}
 		return model.AgencyReconciliationRun{}, err
@@ -92,10 +115,10 @@ func (a *App) RunReconciliation(parent context.Context, trigger, key string, cut
 			updates["summary_json"] = string(payload)
 		}
 	}
-	if updateErr := a.db.Model(&run).Updates(updates).Error; updateErr != nil {
+	if updateErr := db.Model(&run).Updates(updates).Error; updateErr != nil {
 		return model.AgencyReconciliationRun{}, updateErr
 	}
-	if reloadErr := a.db.First(&run, run.ID).Error; reloadErr != nil {
+	if reloadErr := db.First(&run, run.ID).Error; reloadErr != nil {
 		return run, reloadErr
 	}
 	if err != nil {

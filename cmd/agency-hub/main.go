@@ -40,14 +40,15 @@ func run() error {
 		command = os.Args[1]
 	}
 	selectedDir, selected := os.LookupEnv("AGENCY_HUB_SELECTED_HANDOFF_DIR")
-	if selected {
+	standbyDir, standby := os.LookupEnv("AGENCY_HUB_STANDBY_HANDOFF_DIR")
+	if selected || standby {
 		// Older state binaries ignore this opt-in. Keep their full worker
 		// explicitly disabled even on rollback, and reject drift before DDL.
 		_, fullHandoff := os.LookupEnv("AGENCY_HUB_HANDOFF_DIR")
-		if command != "serve" || selectedDir == "" || fullHandoff || os.Getenv("AGENCY_HUB_BACKGROUND_DISABLED") != "true" ||
+		if command != "serve" || selected == standby || selectedDir+standbyDir == "" || fullHandoff || os.Getenv("AGENCY_HUB_BACKGROUND_DISABLED") != "true" ||
 			os.Getenv("AGENCY_HUB_AUTO_MIGRATE") != "false" || os.Getenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED") != "false" ||
 			os.Getenv("OPS_GATEWAY_ID") != "gateway-production" || os.Getenv("AGENCY_HUB_INSTANCE_ID") != config.InstanceID || !config.FactProjectionEnabled {
-			return errors.New("selected handoff requires an explicit domestic HTTP-only Hub without migration or admission")
+			return errors.New("standby or selected handoff requires an explicit domestic HTTP-only Hub without migration or admission")
 		}
 	}
 	if command == "migrate" {
@@ -215,7 +216,13 @@ func run() error {
 	var runID string
 	workerCtx, stopWorker := context.WithCancel(context.Background())
 	defer stopWorker()
-	if selected {
+	if standby {
+		stop, err := armFullStandby(workerCtx, standbyDir, config, app)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	} else if selected {
 		// Arm, but do not claim on startup. HTTP remains available throughout
 		// an explicit handoff, even if another process still holds the lock.
 		stop, err := armSelectedProjection(workerCtx, selectedDir, config)

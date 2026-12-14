@@ -20,6 +20,14 @@ import (
 // One read-only regional bind mount, on one host. The owner marker may be
 // replaced atomically by the operator. The lock inode must NEVER be replaced.
 func lockWorker(dir, instance, selectedRun string) (*os.File, error) {
+	want := "v1 gateway-production " + instance + "\n"
+	if selectedRun != "" {
+		want = "v2 gateway-production selected-only " + instance + " " + selectedRun + "\n"
+	}
+	return lockMarkedWorker(dir, instance, want)
+}
+
+func lockMarkedWorker(dir, instance, want string) (*os.File, error) {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || instance == "" || strings.ContainsAny(instance, " \t\r\n/") {
 		return nil, errors.New("invalid agency worker handoff configuration")
 	}
@@ -27,19 +35,7 @@ func lockWorker(dir, instance, selectedRun string) (*os.File, error) {
 	if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 {
 		return nil, errors.New("untrusted agency worker handoff directory")
 	}
-	open := func(name string) (*os.File, error) {
-		f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-		if err != nil {
-			return nil, err
-		}
-		st, err := f.Stat()
-		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0022 != 0 || st.Size() > 256 {
-			f.Close()
-			return nil, errors.New("invalid agency worker control file")
-		}
-		return f, nil
-	}
-	lock, err := open("worker.lock")
+	lock, err := workerControlFile(dir, "worker.lock")
 	if err != nil {
 		return nil, err
 	}
@@ -47,25 +43,60 @@ func lockWorker(dir, instance, selectedRun string) (*os.File, error) {
 		lock.Close()
 		return nil, errors.New("agency worker lock unavailable")
 	}
-	marker, err := open("owner")
-	if err != nil {
+	if err := matchWorkerOwner(dir, want); err != nil {
 		lock.Close()
 		return nil, err
+	}
+	return lock, nil
+}
+
+func workerControlFile(dir, name string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0022 != 0 || st.Size() > 256 {
+		f.Close()
+		return nil, errors.New("invalid agency worker control file")
+	}
+	return f, nil
+}
+
+func matchWorkerOwner(dir, want string) error {
+	marker, err := workerControlFile(dir, "owner")
+	if err != nil {
+		return err
 	}
 	defer marker.Close()
 	var buf [257]byte
 	n, err := marker.Read(buf[:])
-	want := "v1 gateway-production " + instance + "\n"
-	if selectedRun != "" {
-		// Separate authorizations, same lock. A marker for this narrow
-		// role must never authorize the entire legacy job set.
-		want = "v2 gateway-production selected-only " + instance + " " + selectedRun + "\n"
-	}
 	if err != nil || string(buf[:n]) != want {
-		lock.Close()
-		return nil, errors.New("agency worker owner mismatch")
+		return errors.New("agency worker owner mismatch")
 	}
-	return lock, nil
+	return nil
+}
+
+// The first migration must keep the same validated container for the OPS
+// bridge. A v1 owner or a v2 projection must never grant this authority.
+func lockStandby(dir, instance, run string) (*os.File, error) {
+	if run == "" || strings.ContainsAny(run, " \t\r\n/") {
+		return nil, errors.New("invalid standby run")
+	}
+	return lockMarkedWorker(dir, instance, standbyOwner(instance, run))
+}
+
+func standbyOwner(instance, run string) string {
+	return "v3 gateway-production full-once " + instance + " " + run + "\n"
+}
+
+func sameStandbyGrant(lock *os.File, dir, instance, run string) bool {
+	old, err := lock.Stat()
+	if err != nil {
+		return false
+	}
+	cur, err := os.Lstat(filepath.Join(dir, "worker.lock"))
+	return err == nil && os.SameFile(old, cur) && matchWorkerOwner(dir, standbyOwner(instance, run)) == nil
 }
 
 func acquireWorker(dir, instance string) (*os.File, chan os.Signal, error) {
@@ -89,37 +120,83 @@ func armSelectedProjection(ctx context.Context, dir string, config agencyhub.Con
 	// used by this projection is fact-only. Never call StartBackground here.
 	config.CommissionEnabled, config.WithdrawalsEnabled = false, false
 	facts := agencyhub.New(model.DB, model.LOG_DB, config)
+	return armOnce(ctx, dir, config.InstanceID, nil, facts.StartDomesticCommissionProjection)
+}
+
+func armFullStandby(ctx context.Context, dir string, config agencyhub.Config, app *agencyhub.App) (func(), error) {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || config.InstanceID == "" || strings.ContainsAny(config.InstanceID, " \t\r\n/") ||
+		config.ReconcileInterval <= 0 || os.Getenv("AGENCY_HUB_RECONCILE_MOUNTS") == "" || os.Getenv("AGENCY_HUB_PREVIOUS_COMMISSION_OWNER") != "" {
+		return nil, errors.New("invalid full standby handoff configuration")
+	}
+	return armOnce(ctx, dir, config.InstanceID, app.CheckIdleSuccessor, app.StartWorker)
+}
+
+// One run ID per process. A standby authorization is issued only after
+// independent proof the unfenced predecessor cannot take new work.
+func armOnce(ctx context.Context, dir, instance string, check func(context.Context) error, start func(context.Context) (<-chan struct{}, error)) (func(), error) {
+	full := check != nil
+	role, acquire := "selected-only", lockWorker
+	if full {
+		role, acquire = "full-once", lockStandby
+	}
 	run := rand.Text()
-	label := fmt.Sprintf("instance=%q run=%s", config.InstanceID, run)
+	label := fmt.Sprintf("instance=%q run=%s", instance, run)
+	prefix := "agency " + role + " "
 	commands := make(chan os.Signal, 2)
 	signal.Notify(commands, syscall.SIGUSR1, syscall.SIGUSR2)
 	ctx, cancel := context.WithCancel(ctx)
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		common.SysLog("agency selected-only armed " + label)
+		common.SysLog(prefix + "armed " + label)
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case cmd := <-commands:
 				if cmd == syscall.SIGUSR1 {
-					common.SysLog("agency selected-only disarmed " + label)
+					common.SysLog(prefix + "disarmed " + label)
 					return
 				}
 			}
-			lock, err := lockWorker(dir, config.InstanceID, run)
+			lock, err := acquire(dir, instance, run)
 			if err != nil {
-				common.SysError("agency selected-only authorization refused " + label)
+				common.SysError(prefix + "authorization refused " + label)
+				if full {
+					return
+				}
 				continue
 			}
-			done, err := facts.StartDomesticCommissionProjection(ctx)
+			if full {
+				if err := check(ctx); err != nil || !sameStandbyGrant(lock, dir, instance, run) {
+					lock.Close()
+					common.SysError(prefix + "preflight refused " + label)
+					return
+				}
+				select {
+				case <-commands:
+					lock.Close()
+					common.SysLog(prefix + "disarmed " + label)
+					return
+				default:
+				}
+			}
+			if ctx.Err() != nil {
+				lock.Close()
+				return
+			}
+			done, err := start(ctx)
 			if err != nil {
 				lock.Close()
-				common.SysError("agency selected-only readiness refused " + label)
+				common.SysError(prefix + "readiness refused " + label)
+				if full {
+					// A failed check consumes this grant. Rebuild the evidence
+					// for a new run; queued signals must not retry activation.
+					return
+				}
 				continue
 			}
-			common.SysLog("agency selected-only started " + label)
+			common.SysLog(prefix + "started " + label)
 			for ctx.Err() == nil {
 				select {
 				case <-ctx.Done():
@@ -129,13 +206,13 @@ func armSelectedProjection(ctx context.Context, dir string, config agencyhub.Con
 					}
 				}
 			}
-			common.SysLog("agency selected-only drain requested " + label)
+			common.SysLog(prefix + "drain requested " + label)
 			<-done
 			if err := lock.Close(); err != nil {
-				common.SysError("agency selected-only lock release failed " + label)
+				common.SysError(prefix + "lock release failed " + label)
 				return
 			}
-			common.SysLog("agency selected-only drained " + label)
+			common.SysLog(prefix + "drained " + label)
 			return
 		}
 	}()

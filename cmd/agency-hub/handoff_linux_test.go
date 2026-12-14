@@ -73,3 +73,38 @@ func TestWorkerHandoffExclusiveUntilExit(t *testing.T) {
 	_, _, err = acquireWorker(dir, "green")
 	require.Error(t, err)
 }
+
+func TestStandbyRejectsStaleRunAndRevokedGrant(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "owner")
+	path := filepath.Join(dir, "worker.lock")
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	mark := func(text string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(marker+".new", []byte(text+"\n"), 0600))
+		require.NoError(t, os.Rename(marker+".new", marker))
+	}
+	for _, wrong := range []string{"v1 gateway-production blue", "v2 gateway-production selected-only blue run1", "v3 overseas full-once blue run1", "v3 gateway-production full-once green run1", "v3 gateway-production full-once blue old-run"} {
+		mark(wrong)
+		_, err := lockStandby(dir, "blue", "run1")
+		require.ErrorContains(t, err, "owner mismatch")
+	}
+	const grant = "v3 gateway-production full-once blue run1"
+	mark(grant)
+	_, err := lockWorker(dir, "blue", "")
+	require.ErrorContains(t, err, "owner mismatch")
+	_, err = lockWorker(dir, "blue", "run1")
+	require.ErrorContains(t, err, "owner mismatch")
+	lock, err := lockStandby(dir, "blue", "run1")
+	require.NoError(t, err)
+	defer lock.Close()
+	require.True(t, sameStandbyGrant(lock, dir, "blue", "run1"))
+	mark("v3 gateway-production full-once green run2")
+	require.False(t, sameStandbyGrant(lock, dir, "blue", "run1"))
+	_, err = lockStandby(dir, "green", "run2")
+	require.ErrorContains(t, err, "lock unavailable")
+	mark(grant)
+	require.NoError(t, os.Rename(path, path+".prior"))
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	require.False(t, sameStandbyGrant(lock, dir, "blue", "run1"))
+}

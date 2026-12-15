@@ -17,9 +17,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// One read-only regional bind mount, on one host. The owner marker may be
-// replaced atomically by the operator. The lock inode must NEVER be replaced.
-func lockWorker(dir, instance, selectedRun string) (*os.File, error) {
+// Keep the original file lock for older builds. Also lock the regional bind
+// directory so recreating worker.lock cannot admit a second upgraded worker.
+type workerLock struct {
+	directory, file *os.File
+}
+
+func (l *workerLock) Close() error {
+	return errors.Join(l.file.Close(), l.directory.Close())
+}
+
+func lockWorker(dir, instance, selectedRun string) (*workerLock, error) {
 	return lockMarkedWorker(dir, instance, workerOwner(instance, selectedRun))
 }
 
@@ -30,25 +38,71 @@ func workerOwner(instance, selectedRun string) string {
 	return "v1 gateway-production " + instance + "\n"
 }
 
-func lockMarkedWorker(dir, instance, want string) (*os.File, error) {
+func openWorkerLock(dir, instance string) (*workerLock, error) {
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || instance == "" || strings.ContainsAny(instance, " \t\r\n/") {
 		return nil, errors.New("invalid agency worker handoff configuration")
 	}
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 {
-		return nil, errors.New("untrusted agency worker handoff directory")
-	}
-	lock, err := workerControlFile(dir, "worker.lock")
+	directory, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
-	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		lock.Close()
-		return nil, errors.New("agency worker lock unavailable")
+	info, err := directory.Stat()
+	if err != nil || info.Mode().Perm()&0022 != 0 {
+		directory.Close()
+		return nil, errors.New("untrusted agency worker handoff directory")
 	}
-	if err := matchWorkerOwner(dir, want); err != nil {
-		lock.Close()
+	file, err := workerControlFile(dir, "worker.lock")
+	if err != nil {
+		directory.Close()
 		return nil, err
+	}
+	return &workerLock{directory: directory, file: file}, nil
+}
+
+func (l *workerLock) current() bool {
+	for _, f := range []*os.File{l.directory, l.file} {
+		pinned, err := f.Stat()
+		if err != nil {
+			return false
+		}
+		current, err := os.Lstat(f.Name())
+		if err != nil || !os.SameFile(pinned, current) || current.Mode().Perm()&0022 != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Keep the original descriptors open until the grant check. Inode numbers
+// cannot be recycled while a candidate still holds the unlinked files.
+func (l *workerLock) matches(other *workerLock) bool {
+	for _, pair := range [][2]*os.File{{l.directory, other.directory}, {l.file, other.file}} {
+		old, err := pair[0].Stat()
+		if err != nil {
+			return false
+		}
+		cur, err := pair[1].Stat()
+		if err != nil || !os.SameFile(old, cur) {
+			return false
+		}
+	}
+	return true
+}
+
+func lockMarkedWorker(dir, instance, want string) (*workerLock, error) {
+	lock, err := openWorkerLock(dir, instance)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range []*os.File{lock.directory, lock.file} {
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			lock.Close()
+			return nil, errors.New("agency worker lock unavailable")
+		}
+	}
+	if !sameWorkerGrant(lock, dir, want) {
+		lock.Close()
+		return nil, errors.New("agency worker owner mismatch")
 	}
 	return lock, nil
 }
@@ -82,7 +136,7 @@ func matchWorkerOwner(dir, want string) error {
 
 // The first migration must keep the same validated container for the OPS
 // bridge. A v1 owner or a v2 projection must never grant this authority.
-func lockStandby(dir, instance, run string) (*os.File, error) {
+func lockStandby(dir, instance, run string) (*workerLock, error) {
 	if run == "" || strings.ContainsAny(run, " \t\r\n/") {
 		return nil, errors.New("invalid standby run")
 	}
@@ -93,16 +147,11 @@ func standbyOwner(instance, run string) string {
 	return "v3 gateway-production full-once " + instance + " " + run + "\n"
 }
 
-func sameWorkerGrant(lock *os.File, dir, want string) bool {
-	old, err := lock.Stat()
-	if err != nil {
-		return false
-	}
-	cur, err := os.Lstat(filepath.Join(dir, "worker.lock"))
-	return err == nil && os.SameFile(old, cur) && matchWorkerOwner(dir, want) == nil
+func sameWorkerGrant(lock *workerLock, dir, want string) bool {
+	return matchWorkerOwner(dir, want) == nil && lock.current()
 }
 
-func acquireWorker(dir, instance string) (*os.File, chan os.Signal, error) {
+func acquireWorker(dir, instance string) (*workerLock, chan os.Signal, error) {
 	lock, err := lockWorker(dir, instance, "")
 	if err != nil {
 		return nil, nil, err
@@ -141,6 +190,14 @@ func armOnce(ctx context.Context, dir, instance string, full bool, start func(co
 	if full {
 		role, acquire, owner = "full-once", lockStandby, standbyOwner
 	}
+	// Pin both objects before advertising this run. Even when the active
+	// predecessor only knows the file lock, never follow a replacement.
+	pinned, err := openWorkerLock(dir, instance)
+	if err != nil {
+		// Preserve the serving slot, without accepting any activation.
+		common.SysError("agency " + role + " not armed: handoff lock unavailable")
+		return func() {}, nil
+	}
 	run := rand.Text()
 	want := owner(instance, run)
 	label := fmt.Sprintf("instance=%q run=%s", instance, run)
@@ -151,6 +208,7 @@ func armOnce(ctx context.Context, dir, instance string, full bool, start func(co
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
+		defer pinned.Close()
 		common.SysLog(prefix + "armed " + label)
 		for {
 			select {
@@ -169,6 +227,12 @@ func armOnce(ctx context.Context, dir, instance string, full bool, start func(co
 					return
 				}
 				continue
+			}
+			if !pinned.matches(lock) {
+				lock.Close()
+				common.SysError(prefix + "authorization refused " + label + " lock identity changed")
+				common.SysLog(prefix + "disarmed " + label)
+				return
 			}
 			granted := func() bool {
 				if !sameWorkerGrant(lock, dir, want) {

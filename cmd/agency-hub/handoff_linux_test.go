@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestWorkerHandoffExclusiveUntilExit(t *testing.T) {
@@ -112,4 +113,36 @@ func TestStandbyRejectsStaleRunAndRevokedGrant(t *testing.T) {
 	require.NoError(t, os.Rename(path, path+".prior"))
 	require.NoError(t, os.WriteFile(path, nil, 0600))
 	require.False(t, sameWorkerGrant(lock, dir, grant+"\n"))
+	mark("v2 gateway-production selected-only green run2")
+	_, err = lockWorker(dir, "green", "run2")
+	require.ErrorContains(t, err, "lock unavailable", "a re-created file must not split ownership")
+}
+
+func TestWorkerHandoffCoexistsWithFileOnlyPredecessor(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "worker.lock")
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "owner"), []byte("v2 gateway-production selected-only green run2\n"), 0600))
+	old, err := os.Open(path)
+	require.NoError(t, err)
+	defer old.Close()
+	require.NoError(t, unix.Flock(int(old.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	pinned, err := openWorkerLock(dir, "green")
+	require.NoError(t, err)
+	defer pinned.Close()
+	_, err = lockWorker(dir, "green", "run2")
+	require.ErrorContains(t, err, "lock unavailable")
+	require.NoError(t, unix.Flock(int(old.Fd()), unix.LOCK_UN))
+	green, err := lockWorker(dir, "green", "run2")
+	require.NoError(t, err)
+	require.True(t, pinned.matches(green))
+	require.ErrorIs(t, unix.Flock(int(old.Fd()), unix.LOCK_EX|unix.LOCK_NB), unix.EWOULDBLOCK)
+	require.NoError(t, green.Close())
+	require.NoError(t, unix.Flock(int(old.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	require.NoError(t, os.Rename(path, path+".old"))
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	replacement, err := lockWorker(dir, "green", "run2")
+	require.NoError(t, err)
+	defer replacement.Close()
+	require.False(t, pinned.matches(replacement), "the previous build still holds the originally reviewed file")
 }

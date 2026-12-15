@@ -220,6 +220,14 @@ receipt = integrated.check_selected_recovery(
 4. 核对预览后原参数加 `-apply -review-hash <review_hash>`。看到 `waiting` 后才允许按批准的相同字节发**一次** POST `/v1/chat/completions`。命令不持事务等候，最多 45 秒、一个连接，使用 0600 本机 Unix socket，核验 UID、PID 和启动时间。网关只交付原单号和摘要，不传正文或凭据，不在资金事务内等待；等待应答预算 750 ms，命令复验与登记使用 500 ms 上下文。仅第 2 个资金事件为该笔纯实付预扣、同批次、冻结价格及绑定一致、仍未结算才可登记。未命中、超时及未收到应答均沿用正常调用路径，不自动重发。
 5. `planned` 仅为计划的提交证据。超时、断线、进程退出或未见 `planned` **均不能证明未登记**。先按原单查计划、原始流水、结算归属、旧账和 OPS 回执，保留失败证据；不重复聊天、不重放、不改资金序号、不删除待核的 socket。命令结束即关闭监听，无新增常驻服务。停止新增后仍保留在途原单兼容范围，待核实完成再随蓝绿撤掉临时目录和作用域。只交接选单，不据此停止普通投递、桥接或其他后台。
 
+#### 首单三槽配置与真实进程身份（仅供显式发布时使用）
+
+使用 [first_chat_slots.py](../../scripts/domestic_commission/first_chat_slots.py) 将同一份已批准的首单范围应用到蓝、绿和热备候选。旧版 `bb60aec7b` 与 `d8ace7402` 不含此首单协议，不能只改环境。先验证三个源版本都支持首单预扣、结算和在途恢复；范围必须取自永久专用身份记录，不使用页面请求参数。该模块不修改在用容器、入口、普通业务开关或持久配置，不启动监听，也不批准登记。
+
+1. 在发布锁内选择尚未承流的三份候选定义，另核实持久部署来源、目标库、角色、共享目录挂载及主备恢复。宿主本地专用目录须绝对路径、0700、与进程同 UID，且为空；出现遗留文件先按原单核查。`prepare(slots, tenant=国内租户, identity=(代理商数字ID, 客户数字ID, Token内部数字ID), directory=目录)` 的 `slots` 精确包含 `blue`、`green`、`standby`，值为 `(已核实且无重名的环境字典, Linux 绑定列表)`。仅将各角色返回的 `environment` 两项增量及 `bind` 追加到对应候选及其重建定义，保留其他字段。在用槽不得原位强挂目录。重复试点、作用域不符、目录重叠、全局计费或生产者登记开关开启时停止。
+2. 候选通过真实蓝绿和热备验收后，分别从宿主发布程序传入 `operator_binding(inspect, pins, tenant=同一租户, identity=同一身份, directory=同一目录, guard=实时保护检查)`。`pins` 三个角色的值均为独立核准的 `(完整容器ID, 网关可执行文件SHA256)`，`inspect` 按完整 ID 现场取单个对象。检查实际只读挂载、进程用户、文件身份与重启状态；Docker init 的 PID 不能作为网关 PID。只将返回的三项加入当次受保护命令环境。任何换槽或进程变化均须重新复核、预览和批准，禁止复用上次的进程清单。
+3. 必须同时满足上节的财务及技术条件。确认线上 OPS 两个正式槽和回退路径都具备 HTTP 回执能力，单次核账 CLI 的空回执不是批准。未取得资金批准时只做候选验证，不能把测试进程或示例清单用于正式请求。
+
 ### 首单限定投递与中断恢复
 
 1. 只用国内单次命令 `agency-commission-claim`，不新增常驻进程或定时器，不开全站 `OPS_BRIDGE_ENABLED`。预检正式版本、国内绑定、资金证明、原单归属、旧账、实际处理者与租约。OPS 两槽和回退入口均须支持 `agency-center/domestic-commission/receipt`。确认入口不自动重试财务 POST。只用本区域 HTTPS `OPS_BRIDGE_URL` 和 `OPS_GATEWAY_KEY`，凭据与 PostgreSQL `SQL_DSN` 原地加载；明文 HTTP 仅本地回环隔离测试。核实 `OPS_GATEWAY_ID`、`AGENCY_COMMISSION_OPS_TENANT`、`AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE` 与原审批一致。

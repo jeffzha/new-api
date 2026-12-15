@@ -1,4 +1,5 @@
 """One-shot helpers for the guarded domestic release. No daemon or Docker calls."""
+from collections.abc import Callable
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -154,6 +155,9 @@ class LegacyHubRun:
     hub_sha256: str
 
     def check(self, node, running):
+        self._check_policy(node, running, 'no')
+
+    def _check_policy(self, node, running, expected):
         state, host = node['State'], node['HostConfig']
         if (not re.fullmatch(r'cn-agency-[a-z0-9-]+-worker', self.name)
                 or not re.fullmatch('sha256:[0-9a-f]{64}', self.image)
@@ -161,7 +165,7 @@ class LegacyHubRun:
                 or node['Id'] != self.container_id or node['Name'] != '/' + self.name
                 or node['Image'] != self.image or state['StartedAt'] != self.started
                 or node['RestartCount'] != self.restarts or host['Init'] is not True
-                or host['RestartPolicy']['Name'] != 'no' or host['AutoRemove'] is not False
+                or host['RestartPolicy']['Name'] != expected or host['AutoRemove'] is not False
                 or state['Status'] != ('running' if running else 'exited')
                 or state['Running'] is not running or state['Pid'] != (self.init_pid if running else 0)
                 or state['ExitCode'] != 0 or state['Error'] != ''
@@ -196,16 +200,29 @@ def _check_private_processes(init, hub):
             raise ValueError('legacy Hub procfs does not match pinned processes')
 
 
+@dataclass(frozen=True)
+class LegacyRestartGuard:
+    """Explicit host adapters. No default mutation, start, stop or signal."""
+    update_policy: Callable[[str, str], None]
+    still_sole_owner: Callable[[LegacyHubRun], bool]
+
+
 @contextmanager
-def observe_legacy_exit(run, inspect_name, *, postgres=None):
+def observe_legacy_exit(run, inspect_name, *, postgres=None, restart_guard=None):
     """Pin BOTH host processes across an independently controlled exit.
 
     Under the host release lock, pass a fresh Docker inspect by name. This
     only witnesses physical exit; it cannot authorize a stop or prove drain.
     Call verify.before_exit() after independently draining all bridge callers.
     Pass a fresh legacy_postgres.PostgresExit for the additional DB check.
+    An explicit restart_guard can temporarily inhibit Docker restart, never
+    job acquisition. It requires exclusive control of all launch/stop sources.
     """
-    run.check(inspect_name(run.name), True)
+    if restart_guard is not None and (postgres is None or not callable(restart_guard.update_policy)
+                                      or not callable(restart_guard.still_sole_owner)):
+        raise ValueError('restart guard requires policy, ownership and PostgreSQL adapters')
+    initial = 'no' if restart_guard is None else 'unless-stopped'
+    run._check_policy(inspect_name(run.name), True, initial)
     init, hub = run.init_pid, run.hub_pid
     if any(type(pid) is not int or pid <= 1 for pid in (init, hub)) or init == hub:
         raise ValueError('two distinct host PIDs required')
@@ -230,31 +247,64 @@ def observe_legacy_exit(run, inspect_name, *, postgres=None):
                 raise ValueError('expected a live private init/Hub process pair')
             _check_private_processes(init, hub)
 
-        def live_check():
+        def live_check(policy='no'):
             check_pair()
             live = inspect_name(run.name)
-            run.check(live, True)
+            run._check_policy(live, True, policy)
             if postgres is not None:
                 postgres.check_addresses(live)
             check_pair()
 
-        live_check()
+        live_check(initial)
         pinned = datetime.now(timezone.utc)
         if not datetime.fromisoformat(run.started) < pinned:
             raise ValueError('invalid predecessor start time')
 
         checked = None
+        released = False
+        exit_prepared = False
+
+        if restart_guard is not None:
+            def check_owner():
+                if restart_guard.still_sole_owner(run) is not True:
+                    raise ValueError('legacy Hub sole ownership not confirmed')
+
+            def restore_before_exit():
+                if released:
+                    return
+                # Once a stop may have been issued, a live PID is insufficient
+                # to infer cancellation. Never re-arm a possible predecessor.
+                if exit_prepared:
+                    raise ValueError('legacy exit pending or unverified; review restart policy manually')
+                check_owner()
+                policy = inspect_name(run.name)['HostConfig']['RestartPolicy']['Name']
+                if policy == initial:
+                    live_check(initial)  # update failed before it reached Docker
+                    return
+                live_check()
+                restart_guard.update_policy(run.container_id, initial)
+                live_check(initial)
+
+            check_owner()
+            live_check(initial)
+            # Register cleanup before the call: a lost response may still have
+            # changed the restart policy. ExitStack keeps both pidfds open.
+            stack.callback(restore_before_exit)
+            restart_guard.update_policy(run.container_id, 'no')
+            live_check()
 
         def before_exit():
-            nonlocal checked
+            nonlocal checked, exit_prepared
             checked = None
             live_check()
             if postgres is not None:
                 postgres.pin_idle(hub)
                 live_check()
             checked = datetime.now(timezone.utc)
+            exit_prepared = True
 
         def verify():
+            nonlocal released
             if checked is None:
                 raise ValueError('missing final live predecessor check')
             events = poller.poll(0)
@@ -272,6 +322,9 @@ def observe_legacy_exit(run, inspect_name, *, postgres=None):
             if postgres is not None:
                 proof.update(postgres.check_gone())
                 run.check(inspect_name(run.name), False)
+            if restart_guard is not None and proof.get('postgresExitObserved') is not True:
+                raise ValueError('legacy PostgreSQL exit unconfirmed')
+            released = True
             return proof
 
         verify.before_exit = before_exit

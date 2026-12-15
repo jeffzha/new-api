@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, mock_open, patch
 
 import integrated as release
 import legacy_postgres
@@ -25,6 +25,53 @@ def fixture():
 
 
 class IntegratedTest(unittest.TestCase):
+    def test_restart_guard_requires_all_adapters_before_any_update(self):
+        def forbidden(*args):
+            self.fail('must not access a container without all adapters')
+        for db, change, check in [(None, forbidden, forbidden), (object(), None, forbidden), (object(), forbidden, None)]:
+            guard = release.LegacyRestartGuard(change, check)
+            with self.assertRaisesRegex(ValueError, 'adapters'):
+                with release.observe_legacy_exit(None, forbidden, postgres=db, restart_guard=guard):
+                    self.fail('unexpected restart policy scope')
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux release process identities')
+    def test_restart_guard_recovers_lost_ack_only_before_exit(self):
+        run = release.LegacyHubRun('cn-agency-test-worker', 'a'*64, 'sha256:'+'b'*64,
+                                   '2026-01-01T00:00:00Z', 0, 101, 102, 'c'*64, 'd'*64)
+        node = dict(Id=run.container_id, Name='/'+run.name, Image=run.image, RestartCount=0, ExecIDs=[],
+                    Config=dict(Env=['OPS_GATEWAY_ID=gateway-production', 'AGENCY_HUB_INSTANCE_ID='+run.name,
+                                     'AGENCY_HUB_BACKGROUND_DISABLED=false']),
+                    HostConfig=dict(Init=True, AutoRemove=False, RestartPolicy={'Name': 'unless-stopped'}),
+                    State=dict(Status='running', Running=True, Pid=101, StartedAt=run.started,
+                               ExitCode=0, Error='', OOMKilled=False, Paused=False, Restarting=False, Dead=False))
+        calls = []
+
+        def update(cid, policy):
+            self.assertEqual(cid, run.container_id)
+            calls.append(policy)
+            node['HostConfig']['RestartPolicy']['Name'] = policy
+            if len(calls) == 1:
+                raise TimeoutError('ack lost')
+
+        guard = release.LegacyRestartGuard(update, lambda old: old == run)
+        child = Mock()
+        child.read_text.return_value = '102'
+        with (patch('integrated.os.pidfd_open', side_effect=[21, 22, 23, 24]), patch('integrated.os.close'),
+              patch('integrated.select.poll') as poll, patch('integrated._check_private_processes'),
+              patch('integrated.os.path.samefile', side_effect=lambda a, b: str(b) != '/proc/self/ns/pid'),
+              patch('integrated.Path.glob', return_value=[child]),
+              patch('builtins.open', mock_open()), patch('integrated.hashlib.file_digest') as digest):
+            poll.return_value.poll.return_value = []
+            digest.return_value.hexdigest.side_effect = [run.init_sha256, run.hub_sha256]*2
+            with self.assertRaises(TimeoutError):
+                with release.observe_legacy_exit(run, lambda _: node, postgres=Mock(), restart_guard=guard):
+                    self.fail('failed update returned success')
+            self.assertEqual(calls, ['no', 'unless-stopped'])
+            with self.assertRaisesRegex(ValueError, 'exit pending'):
+                with release.observe_legacy_exit(run, lambda _: node, postgres=Mock(), restart_guard=guard) as verify:
+                    verify.before_exit()
+            self.assertEqual(calls, ['no', 'unless-stopped', 'no'])
+
     @patch('legacy_postgres._hub_sockets', return_value={('172.19.0.5', 41900)})
     def test_legacy_pg_exit_requires_fresh_primary_and_no_late_sessions(self, _ports):
         source = '172.19.0.5'

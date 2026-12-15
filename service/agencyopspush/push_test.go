@@ -192,6 +192,53 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 				require.NoError(t, model.MigrateAgency(db))
 			}
 			require.True(t, db.Migrator().HasIndex(&model.AgencyOpsEvent{}, "idx_agency_ops_event_due"))
+			t.Run("mixed queue and lease expiry", func(t *testing.T) {
+				now := time.UnixMilli(1700000000000)
+				ms := now.UnixMilli()
+				rows := []model.AgencyOpsEvent{
+					{EventID: "retry", Status: "retry", NextAtMS: ms - 1},
+					{EventID: "queued", Status: "queued", NextAtMS: ms - 1},
+					{EventID: "expired", Status: "leased", LeaseUntil: ms, LeaseToken: "old"},
+					{EventID: "urgent", Status: "queued", NextAtMS: ms, Priority: 1},
+					{EventID: "live", Status: "leased", LeaseUntil: ms + 15000, LeaseToken: "live"},
+					{EventID: "later", Status: "queued", NextAtMS: ms + 5000},
+					{EventID: "backoff", Status: "retry", NextAtMS: ms + 2200, Priority: 1},
+					{EventID: "done", Status: "delivered"},
+					{EventID: "error", Status: "dead"},
+				}
+				for i := range rows {
+					rows[i].Payload = model.AgencyOpsPayload(fmt.Sprintf(`{"eventId":%q}`, rows[i].EventID))
+				}
+				require.NoError(t, db.Create(&rows).Error)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					var batch struct{ Events []struct{ EventID string } }
+					assert.NoError(t, common.DecodeJson(r.Body, &batch))
+					var ids []string
+					for _, event := range batch.Events {
+						ids = append(ids, event.EventID)
+					}
+					assert.Equal(t, []string{"urgent", "retry", "queued", "expired"}, ids)
+					_, _ = w.Write([]byte(`{"data":{"durable":true,"accepted":["urgent","retry","queued","expired"]}}`))
+				}))
+				defer server.Close()
+				sender, err := New(db, server.URL, "local-fixture", "local-fixture")
+				require.NoError(t, err)
+				sender.Now = func() time.Time { return now }
+				_, err = sender.Step(t.Context())
+				require.NoError(t, err)
+				wait, err := sender.Step(t.Context())
+				require.NoError(t, err)
+				assert.Equal(t, 2200*time.Millisecond, wait)
+				var stored []model.AgencyOpsEvent
+				require.NoError(t, db.Order("id").Find(&stored).Error)
+				require.Len(t, stored, len(rows))
+				for _, row := range stored[:4] {
+					assert.Equal(t, "delivered", row.Status)
+					assert.Equal(t, 1, row.Attempts)
+					assert.Empty(t, row.LeaseToken)
+				}
+				assert.Equal(t, rows[4:], stored[4:])
+			})
 			require.NoError(t, db.Migrator().DropTable(model.AgencyModels()...))
 			// Start with the released business schema and an existing fact, then
 			// upgrade twice without rewriting history or generating a full scan.

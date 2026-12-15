@@ -246,6 +246,10 @@ func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 		ctx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline)
 		defer cancel()
 	}
+	// Keep the closed set of queue states visible to PostgreSQL even for a
+	// generic prepared plan. It cannot prove a partial index matches status = $1.
+	// Priority, timestamps and all event data remain bound parameters.
+	readyLanes := [...]string{"status = 'queued'", "status = 'retry'"}
 	var leased []model.AgencyOpsEvent
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		owner, err := s.claimLease(tx, now)
@@ -256,7 +260,7 @@ func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 			return nil
 		}
 		var expired model.AgencyOpsEvent
-		err = tx.Where("status = ? AND lease_until <= ?", "leased", now).Order("lease_until").First(&expired).Error
+		err = tx.Where("status = 'leased' AND lease_until <= ?", now).Order("lease_until").First(&expired).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
@@ -271,9 +275,9 @@ func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 		// index. An IN plus mixed-direction sort can scan a whole backlog.
 		for _, priority := range []int{1, 0} {
 			var lane []model.AgencyOpsEvent
-			for _, status := range []string{"queued", "retry"} {
+			for _, predicate := range readyLanes {
 				var rows []model.AgencyOpsEvent
-				if err := tx.Where("status = ? AND priority = ? AND next_at_ms <= ?", status, priority, now).Order("next_at_ms,id").Limit(10).Find(&rows).Error; err != nil {
+				if err := tx.Where(predicate).Where("priority = ? AND next_at_ms <= ?", priority, now).Order("next_at_ms,id").Limit(10).Find(&rows).Error; err != nil {
 					return err
 				}
 				lane = append(lane, rows...)
@@ -330,9 +334,9 @@ func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 	if len(leased) == 0 {
 		_ = s.DB.WithContext(ctx).Model(&model.AgencyOpsSenderLease{}).Where("id = ? AND owner = ?", 1, s.Owner).Update("until_ms", 0).Error
 		wait := 30 * time.Second
-		for _, status := range []string{"queued", "retry"} {
+		for _, predicate := range readyLanes {
 			var next model.AgencyOpsEvent
-			err := s.DB.WithContext(ctx).Select("id,next_at_ms").Where("status = ?", status).Order("next_at_ms").First(&next).Error
+			err := s.DB.WithContext(ctx).Select("id,next_at_ms").Where(predicate).Order("next_at_ms").First(&next).Error
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				return 30 * time.Second, err
 			}

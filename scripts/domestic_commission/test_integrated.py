@@ -23,18 +23,26 @@ def fixture():
 
 
 class IntegratedTest(unittest.TestCase):
-    def test_selected_only_exit_is_bound_to_same_protected_invocation(self):
+    def selected_run(self):
         unit = 'domestic-commission-selected.service'
         base = dict(Id=unit, FragmentPath='/etc/systemd/system/'+unit, InvocationID='a'*32,
+                    HostBootID='12345678-1111-2222-3333-123456789abc', ConditionResult='yes',
+                    ExecMainStartTimestampMonotonic='1620', ExecMainExitTimestampMonotonic='0',
                     ActiveState='active', SubState='running', MainPID='117', ControlPID='0',
                     LoadState='loaded', UnitFileState='enabled', KillSignal='15', Result='success',
                     Job='', TriggeredBy='', NeedDaemonReload='no', NRestarts='0', Restart='on-failure',
                     DropInPaths='', StateChangeTimestampMonotonic='1622')
         guarded = dict(base, Restart='no', DropInPaths=release.SELECTED_HOLD)
         stopped = dict(guarded, ActiveState='inactive', SubState='dead', MainPID='0',
+                       ExecMainExitTimestampMonotonic='2460',
                        ExecMainCode='1', ExecMainStatus='0', StateChangeTimestampMonotonic='2467')
         hold = Path(__file__).with_name('selected-handoff.conf.template').read_text(encoding='utf-8').encode()
         options = dict(invocation='a'*32, pid=117, hold=hold)
+        return base, guarded, stopped, options
+
+    def test_selected_only_exit_is_bound_to_same_protected_invocation(self):
+        base, guarded, stopped, options = self.selected_run()
+        hold = options['hold']
         self.assertTrue(release.check_selected_handoff(base, guarded, stopped, **options)['systemdExitOnly'])
         for stage, changes in [(0, dict(MainPID='118')), (1, dict(InvocationID='b'*32)),
                                (1, dict(NeedDaemonReload='yes')), (1, dict(Restart='on-failure')),
@@ -49,6 +57,36 @@ class IntegratedTest(unittest.TestCase):
         for partial in (b'[Service]\nRestart=no\n', hold.split(b'ExecCondition=')[0]):
             with self.assertRaises(ValueError):
                 release.check_selected_handoff(base, guarded, stopped, **dict(options, hold=partial))
+
+    def test_selected_restoration_needs_fresh_stable_process_after_same_guarded_exit(self):
+        base, guarded, stopped, options = self.selected_run()
+        options['boot_id'] = base['HostBootID']
+        before = dict(stopped, ConditionResult='no')
+        restored = dict(base, InvocationID='b'*32, MainPID='128', ExecMainStartTimestampMonotonic='3010',
+                        StateChangeTimestampMonotonic='3055')
+        rows = [base, guarded, stopped, before, restored, dict(restored, CPUUsageNSec='4110')]
+        for row, observed in zip(rows, ('1800', '2000', '2500', '2700', '3100', '4003100')):
+            row['ObservedMonotonic'] = observed
+        proof = release.check_selected_recovery(*rows, **options)
+        self.assertTrue(proof['systemdRecoveryOnly'])
+        self.assertEqual((proof['invocation'], proof['pid']), ('b'*32, 128))
+        for stage, changes in [(0, dict(HostBootID='')), (1, dict(ExecMainStartTimestampMonotonic='1619')),
+                               (2, dict(ExecMainExitTimestampMonotonic='0')), (3, dict(MainPID='118')),
+                               (3, dict(StateChangeTimestampMonotonic='2477')), (3, dict(ExecMainStatus='1')),
+                               (3, dict(ExecMainExitTimestampMonotonic='2461')), (4, dict(HostBootID='other')),
+                               (1, dict(ObservedMonotonic='1800')), (3, dict(ObservedMonotonic='3040')),
+                               (5, dict(ObservedMonotonic='4003099')), (4, dict(ObservedMonotonic='3040')),
+                               (4, dict(DropInPaths=release.SELECTED_HOLD)), (4, dict(Restart='no')),
+                               (5, dict(Job='33')), (5, dict(InvocationID='c'*32)), (5, dict(NRestarts='1')),
+                               (5, dict(ExecMainExitTimestampMonotonic='4011')), (5, dict(ConditionResult='no'))]:
+            invalid = rows.copy()
+            invalid[stage] = rows[stage] | changes
+            with self.subTest(stage=stage, changes=changes), self.assertRaises(ValueError):
+                release.check_selected_recovery(*invalid, **options)
+        for changes in (dict(InvocationID='a'*32), dict(MainPID='117'), dict(ExecMainStartTimestampMonotonic='2450'),
+                        dict(StateChangeTimestampMonotonic='3000')):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                release.check_selected_recovery(*rows[:4], restored | changes, rows[-1] | changes, **options)
 
     def test_legacy_exit_rejects_wrong_slot_restart_and_abnormal_exit(self):
         run = release.LegacyHubRun('cn-agency-legacy-worker', 'a'*64, 'sha256:'+'b'*64,

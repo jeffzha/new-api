@@ -10,7 +10,9 @@ from pathlib import Path
 import re
 import select
 import stat
+import subprocess
 import tempfile
+import time
 
 from ops_route import TENANT
 
@@ -58,6 +60,84 @@ def check_selected_handoff(original, guarded, stopped, *, invocation, pid, hold)
             or guarded['StateChangeTimestampMonotonic'] != start or int(end) <= int(start)):
         raise ValueError('selected consumer run changed or exit is stale')
     return {'systemdExitOnly': True, 'invocation': invocation, 'pid': pid}
+
+
+def observe_selected_unit():
+    """Read one local observation without exporting credentials or unit contents."""
+    fields = ('Id,FragmentPath,LoadState,UnitFileState,NeedDaemonReload,TriggeredBy,Job,ControlPID,'
+              'KillSignal,NRestarts,InvocationID,Result,ActiveState,SubState,MainPID,Restart,'
+              'DropInPaths,ExecMainStatus,ExecMainCode,ConditionResult,StateChangeTimestampMonotonic,'
+              'ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic')
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    raw = subprocess.check_output(['/usr/bin/systemctl', '--no-pager', 'show', Path(SELECTED_UNIT).name,
+                                   '--property=' + fields], timeout=5, text=True,
+                                  env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
+    observed = time.monotonic_ns() // 1000
+    lines = raw.splitlines()
+    row = dict(line.split('=', 1) for line in lines)
+    if set(row) != set(fields.split(',')) or len(lines) != len(row):
+        raise ValueError('incomplete or ambiguous systemd observation')
+    return dict(row, HostBootID=boot, ObservedMonotonic=str(observed))
+
+
+def check_selected_recovery(original, guarded, stopped, before, restored, confirmed, *,
+                            invocation, pid, hold, boot_id):
+    """Verify the original service was restored on the same boot after drain.
+
+    The observer stamps every show result with HostBootID. This is a read-only
+    consistency check, not permission to remove the hold or start the service.
+    """
+    if (not re.fullmatch('[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot_id)
+            or boot_id.replace('-', '') == '0'*32
+            or any(row.get('HostBootID') != boot_id for row in
+                   (original, guarded, stopped, before, restored, confirmed))):
+        raise ValueError('selected recovery must stay on the reviewed boot')
+    for inactive in (stopped, before):
+        check_selected_handoff(original, guarded, inactive, invocation=invocation, pid=pid, hold=hold)
+    if before['StateChangeTimestampMonotonic'] != stopped['StateChangeTimestampMonotonic']:
+        raise ValueError('selected consumer changed while held')
+
+    def timestamp(row, name):
+        value = row.get(name)
+        if not isinstance(value, str) or not re.fullmatch('[1-9][0-9]*', value):
+            raise ValueError('missing selected recovery timestamp')
+        return int(value)
+
+    rows = (original, guarded, stopped, before, restored, confirmed)
+    times = [timestamp(row, 'ObservedMonotonic') for row in rows]
+    if (any(earlier >= later for earlier, later in zip(times, times[1:]))
+            or any(timestamp(row, 'StateChangeTimestampMonotonic') > observed
+                   for row, observed in zip(rows, times))
+            or times[-1] - times[-2] < 4_000_000):
+        raise ValueError('missing independent observations across two consumer poll intervals')
+    start = timestamp(original, 'ExecMainStartTimestampMonotonic')
+    end = timestamp(stopped, 'ExecMainExitTimestampMonotonic')
+    if (any(timestamp(row, 'ExecMainStartTimestampMonotonic') != start for row in (guarded, stopped, before))
+            or timestamp(before, 'ExecMainExitTimestampMonotonic') != end
+            or not start <= int(original['StateChangeTimestampMonotonic'])
+            or not times[1] < end <= int(stopped['StateChangeTimestampMonotonic'])):
+        raise ValueError('selected exit timestamps do not match the original run')
+    new_id, new_pid = restored.get('InvocationID', ''), restored.get('MainPID', '')
+    if (not re.fullmatch('[0-9a-f]{32}', new_id) or new_id in (invocation, '0'*32)
+            or not re.fullmatch('[1-9][0-9]*', new_pid) or int(new_pid) in (1, pid)):
+        raise ValueError('a new selected consumer invocation and PID are required')
+    new_start = timestamp(restored, 'ExecMainStartTimestampMonotonic')
+    running = timestamp(restored, 'StateChangeTimestampMonotonic')
+    if not times[3] < new_start <= running:
+        raise ValueError('selected consumer recovery predates the guarded exit')
+    # Compare only the reviewed service properties; other show fields (e.g.
+    # resource counters) may legitimately change between live observations.
+    expected = {key: original[key] for key in (
+        'Id', 'FragmentPath', 'LoadState', 'UnitFileState', 'NeedDaemonReload', 'TriggeredBy',
+        'Job', 'ControlPID', 'KillSignal', 'NRestarts', 'Result', 'ActiveState', 'SubState',
+        'Restart', 'DropInPaths')}
+    expected.update(InvocationID=new_id, MainPID=new_pid, ConditionResult='yes',
+                    ExecMainStartTimestampMonotonic=str(new_start), ExecMainExitTimestampMonotonic='0',
+                    StateChangeTimestampMonotonic=str(running))
+    if any(not expected.items() <= row.items() for row in (restored, confirmed)):
+        raise ValueError('selected consumer recovery unstable or guard still present')
+    return {'systemdRecoveryOnly': True, 'bootId': boot_id, 'previousInvocation': invocation,
+            'invocation': new_id, 'pid': int(new_pid)}
 
 
 @dataclass(frozen=True)

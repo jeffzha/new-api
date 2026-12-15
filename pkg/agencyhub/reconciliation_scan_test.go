@@ -502,6 +502,7 @@ func TestReconciliationEvidenceBatchMatchesPointChecks(t *testing.T) {
 			var events []model.AgencyBillingOutbox
 			var operations []model.AgencyBillingOperation
 			var deliveries []model.AgencyEventDelivery
+			var receipts []model.AgencySourceEvent
 			for i := range 100 {
 				id := common.GetUUID()
 				opID := id
@@ -518,14 +519,22 @@ func TestReconciliationEvidenceBatchMatchesPointChecks(t *testing.T) {
 				events = append(events, model.AgencyBillingOutbox{EventID: id, OperationID: emitted, SchemaVersion: event.SchemaVersion, EventKind: event.EventType, UserID: 17, MoneySeq: event.MoneySeq, EventCount: 1, Payload: string(payload), PayloadHash: hash})
 				operations = append(operations, model.AgencyBillingOperation{ChargeID: id, OperationID: opID, Operation: "topup", Revision: 1, InputHash: hash, CommittedResult: string(payload), MoneySeq: event.MoneySeq, EventCount: 1})
 				if i != 1 {
-					deliveries = append(deliveries, model.AgencyEventDelivery{EventID: id, Status: "pending"})
+					deliveries = append(deliveries, model.AgencyEventDelivery{EventID: id, Status: "done"})
+				}
+				if i != 4 {
+					receipts = append(receipts, model.AgencySourceEvent{EventID: id, SourceOperationID: emitted,
+						JournalRevision: 1, SchemaVersion: event.SchemaVersion, ProcessingStatus: "done", UserID: 17,
+						MoneySeq: event.MoneySeq, Payload: string(payload), PayloadHash: hash})
 				}
 			}
 			events[2].Payload = "invalid"
 			events[3].EventIndex = 1
+			receipts[0].PayloadHash = "mismatch"
+			deliveries[len(deliveries)-1].Status = "pending"
 			f.create(t, &events)
 			f.create(t, &operations)
 			f.create(t, &deliveries)
+			f.create(t, &receipts)
 			for _, kind := range []string{"billing_outbox", "billing_operation"} {
 				counter := &reconciliationQueryCounter{Interface: logger.Discard}
 				db := f.db.Session(&gorm.Session{Logger: counter})
@@ -546,6 +555,45 @@ func TestReconciliationEvidenceBatchMatchesPointChecks(t *testing.T) {
 				}
 				t.Logf("%s: %d evidence rows; individual statements=%d, page statements=%d", kind, len(rows), single, counter.reads)
 				assert.Less(t, counter.reads, single/10)
+			}
+		})
+	}
+}
+
+// A corrupt payload prevents the normal delivery check. Count missing deliveries
+// without turning a page of unreadable events back into one query per event.
+func TestReconciliationUnreadableOutboxPage(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "postgres", "mysql"} {
+		t.Run(dialect, func(t *testing.T) {
+			f := newReconciliationScanFixture(t, dialect)
+			events := make([]model.AgencyBillingOutbox, scheduledPageSize)
+			var deliveries []model.AgencyEventDelivery
+			for i := range events {
+				id := common.GetUUID()
+				events[i] = model.AgencyBillingOutbox{EventID: id, OperationID: id, Payload: "unreadable"}
+				if i%2 == 0 {
+					deliveries = append(deliveries, model.AgencyEventDelivery{EventID: id, Status: "pending"})
+				}
+			}
+			f.create(t, &events)
+			f.create(t, &deliveries)
+			counter := &reconciliationQueryCounter{Interface: logger.Discard}
+			db := f.db.Session(&gorm.Session{Logger: counter})
+			app := New(db, db, Config{})
+			counter.reads = 0
+			source := reconciliationSource{objectType: "billing_outbox", table: events[0].TableName(), primaryKey: "id", fields: "id, event_id"}
+			page, err := app.readReconciliationPage(t.Context(), source, events[0].ID-1, events[len(events)-1].ID, len(events))
+			require.NoError(t, err)
+			require.Equal(t, len(events), page.count)
+			require.Equal(t, len(events)-len(deliveries), page.missing)
+			require.Len(t, page.findings, len(events))
+			for i, finding := range page.findings {
+				require.Equal(t, events[i].EventID, finding.ObjectID)
+				require.Contains(t, finding.Difference, "outbox_payload_decodes")
+			}
+			t.Logf("%d events, %d missing deliveries, %d statements", page.count, page.missing, counter.reads)
+			if dialect != "mysql" { // MySQL deliberately retains collated point reads.
+				require.Less(t, counter.reads, len(events)/10)
 			}
 		})
 	}

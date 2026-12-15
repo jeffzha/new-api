@@ -187,13 +187,19 @@ func (a *App) readReconciliationPage(ctx context.Context, source reconciliationS
 				}
 			}
 			// Unreadable payloads can stop evidence inspection before the
-			// delivery check. Still count missing rows accurately.
+			// delivery check. Reuse the page's delivery rows even in that case.
 			if source.objectType == "billing_outbox" && !deliveryChecked {
-				var count int64
-				if err := tx.Model(&model.AgencyEventDelivery{}).Where("event_id = ?", objectID).Count(&count).Error; err != nil {
-					return err
+				var found bool
+				if batch != nil {
+					_, found = batch.deliveries[objectID]
+				} else {
+					var count int64
+					if err := tx.Model(&model.AgencyEventDelivery{}).Where("event_id = ?", objectID).Count(&count).Error; err != nil {
+						return err
+					}
+					found = count > 0
 				}
-				if count == 0 {
+				if !found {
 					missingDeliveries++
 				}
 			}

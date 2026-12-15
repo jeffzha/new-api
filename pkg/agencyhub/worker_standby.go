@@ -18,11 +18,17 @@ var ErrStandbyPreflight = errors.New("standby preflight refused")
 // StartStandbyWorker performs the last read-only veto after potentially slow
 // configuration and schema checks, before even the sender starts polling.
 func (a *App) StartStandbyWorker(ctx context.Context, granted func() bool) (<-chan struct{}, error) {
+	// Never admit a full consumer under an ordinary-only grant, even if the
+	// serving App was built before the command selected the standby scope.
+	scope, explicit := os.LookupEnv("AGENCY_HUB_STANDBY_SCOPE")
+	if explicit != a.config.KeepSelectedConsumer || explicit && (scope != "ordinary-only" || !a.config.CommissionEnabled) {
+		return nil, fmt.Errorf("%w: standby scope mismatch", ErrStandbyPreflight)
+	}
 	// A disabled sender is valid for other Hub modes. This first domestic
 	// handoff must keep both the outbox hooks and their sender: subsequent
 	// delivery of an already posted fact cannot recreate a missing event.
 	if os.Getenv("OPS_DISTRIBUTOR_EVENTS_ENABLED") != "true" {
-		return nil, fmt.Errorf("%w: full-once requires OPS_DISTRIBUTOR_EVENTS_ENABLED=true", ErrStandbyPreflight)
+		return nil, fmt.Errorf("%w: standby requires OPS_DISTRIBUTOR_EVENTS_ENABLED=true", ErrStandbyPreflight)
 	}
 	return a.startWorker(ctx, true, func() error {
 		if err := a.CheckIdleSuccessor(ctx); err != nil {

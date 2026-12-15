@@ -90,24 +90,38 @@ func TestStandbyRejectsStaleRunAndRevokedGrant(t *testing.T) {
 		require.NoError(t, os.WriteFile(marker+".new", []byte(text+"\n"), 0600))
 		require.NoError(t, os.Rename(marker+".new", marker))
 	}
-	for _, wrong := range []string{"v1 gateway-production blue", "v2 gateway-production selected-only blue run1", "v3 overseas full-once blue run1", "v3 gateway-production full-once green run1", "v3 gateway-production full-once blue old-run"} {
+	for _, wrong := range []string{"v1 gateway-production blue", "v2 gateway-production selected-only blue run1", "v3 overseas full-once blue run1", "v3 gateway-production full-once green run1", "v3 gateway-production full-once blue old-run", "v4 gateway-production ordinary-only blue run1"} {
 		mark(wrong)
-		_, err := lockStandby(dir, "blue", "run1")
+		_, err := lockMarkedWorker(dir, "blue", standbyOwner("blue", "run1"))
 		require.ErrorContains(t, err, "owner mismatch")
 	}
+	mark("v4 gateway-production ordinary-only blue run1")
+	for _, wrong := range []string{workerOwner("blue", ""), workerOwner("blue", "run1"), ordinaryOwner("blue", "run2")} {
+		_, err := lockMarkedWorker(dir, "blue", wrong)
+		require.ErrorContains(t, err, "owner mismatch")
+	}
+	ordinary, err := lockMarkedWorker(dir, "blue", ordinaryOwner("blue", "run1"))
+	require.NoError(t, err)
+	mark("v3 gateway-production full-once green run2")
+	require.False(t, sameWorkerGrant(ordinary, dir, ordinaryOwner("blue", "run1")))
+	_, err = lockMarkedWorker(dir, "green", standbyOwner("green", "run2"))
+	require.ErrorContains(t, err, "lock unavailable")
+	require.NoError(t, ordinary.Close())
 	const grant = "v3 gateway-production full-once blue run1"
 	mark(grant)
-	_, err := lockWorker(dir, "blue", "")
+	_, err = lockMarkedWorker(dir, "blue", ordinaryOwner("blue", "run1"))
+	require.ErrorContains(t, err, "owner mismatch")
+	_, err = lockWorker(dir, "blue", "")
 	require.ErrorContains(t, err, "owner mismatch")
 	_, err = lockWorker(dir, "blue", "run1")
 	require.ErrorContains(t, err, "owner mismatch")
-	lock, err := lockStandby(dir, "blue", "run1")
+	lock, err := lockMarkedWorker(dir, "blue", standbyOwner("blue", "run1"))
 	require.NoError(t, err)
 	defer lock.Close()
 	require.True(t, sameWorkerGrant(lock, dir, grant+"\n"))
 	mark("v3 gateway-production full-once green run2")
 	require.False(t, sameWorkerGrant(lock, dir, grant+"\n"))
-	_, err = lockStandby(dir, "green", "run2")
+	_, err = lockMarkedWorker(dir, "green", standbyOwner("green", "run2"))
 	require.ErrorContains(t, err, "lock unavailable")
 	mark(grant)
 	require.NoError(t, os.Rename(path, path+".prior"))

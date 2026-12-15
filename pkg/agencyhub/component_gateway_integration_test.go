@@ -383,6 +383,55 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 				"lease_token": 7, "lease_until": time.Now().Add(-time.Minute).Unix()}).Error)
 			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id=?", original.EventID).
 				Updates(map[string]any{"status": model.DomesticCommissionDeliveryClaimed, "lease_until": time.Now().Add(-time.Minute).Unix()}).Error)
+			// The ordinary-only replacement must not recover the independent
+			// consumer's expired lease, or skip the selected settlement to bill
+			// the same customer's next ordinary charge.
+			require.ErrorIs(t, tx.Transaction(func(y *gorm.DB) error {
+				worker := New(y, y, Config{InstanceID: "ordinary", FactProjectionEnabled: true, CommissionEnabled: true, KeepSelectedConsumer: true})
+				independent := New(y, y, Config{InstanceID: "independent", FactProjectionEnabled: true})
+				var expired, after, next model.AgencyEventDelivery
+				require.NoError(t, y.Where("event_id = ?", original.EventID).Take(&expired).Error)
+				require.NoError(t, worker.RunConsumerOnce(t.Context(), 50))
+				require.NoError(t, y.First(&after, expired.ID).Error)
+				require.Equal(t, expired, after)
+				peer := componentBillingFixture()
+				peer.EventID, peer.FinancialChargeID, peer.OperationID = key+"-peer", key+"-peer-charge", key+"-peer-op"
+				peerDelivery := commitComponentBillingFixture(t, y, peer)
+				require.NoError(t, y.Model(&after).Update("status", model.DomesticCommissionDeliveryRetry).Error)
+				require.NoError(t, y.First(&after, expired.ID).Error)
+				claimed, _, err := worker.claimDelivery(after)
+				require.Error(t, err)
+				require.False(t, claimed)
+				require.NoError(t, worker.RunConsumerOnce(t.Context(), 1))
+				require.NoError(t, y.First(&peerDelivery, peerDelivery.ID).Error)
+				require.Equal(t, "done", peerDelivery.Status, "another customer's first charge must not wait for the selected customer")
+				require.NoError(t, worker.RunConsumerOnce(t.Context(), 50))
+				require.NoError(t, y.Where("event_id = ?", legacy.EventID).Take(&next).Error)
+				require.Equal(t, "pending", next.Status)
+				require.Zero(t, next.Attempts)
+				processed, err := independent.RunDomesticCommissionConsumerOnce(t.Context(), 20)
+				require.NoError(t, err)
+				require.Equal(t, 1, processed, "only the original is ready")
+				require.NoError(t, worker.RunConsumerOnce(t.Context(), 50))
+				require.NoError(t, y.Model(&model.AgencyEventDelivery{}).Where("event_id=? AND status=?", refund.EventID, model.DomesticCommissionDeliveryRetry).Update("next_retry_at", time.Now().Unix()).Error)
+				processed, err = independent.RunDomesticCommissionConsumerOnce(t.Context(), 20)
+				require.NoError(t, err)
+				require.Equal(t, 1, processed, "refund follows the intervening ordinary charges")
+				processed, err = independent.RunDomesticCommissionConsumerOnce(t.Context(), 20)
+				require.NoError(t, err)
+				require.Zero(t, processed)
+				for id, owner := range map[string]string{original.EventID: "independent", refund.EventID: "independent", legacy.EventID: "ordinary", other.EventID: "ordinary"} {
+					var item model.AgencyEventDelivery
+					require.NoError(t, y.Where("event_id = ?", id).Take(&item).Error)
+					require.Equal(t, "done", item.Status)
+					require.Equal(t, owner, item.LeaseOwner)
+				}
+				for _, target := range []any{&model.AgencyCommissionLedger{}, &model.AgencyCommissionJob{}} {
+					require.NoError(t, y.Model(target).Where("event_id IN ?", []string{original.EventID, refund.EventID}).Count(&count).Error)
+					require.Zero(t, count)
+				}
+				return rolledBack
+			}), rolledBack)
 			var ordinaryBefore, ordinaryAfter []model.AgencyEventDelivery
 			ordinaryQuery := tx.Where("event_id NOT IN ?", []string{original.EventID, refund.EventID}).Order("id")
 			require.NoError(t, ordinaryQuery.Find(&ordinaryBefore).Error)

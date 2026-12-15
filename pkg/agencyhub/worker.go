@@ -356,7 +356,7 @@ func (a *App) runBillingDeliveryBatch(ctx context.Context, limit int, selectedOn
 	}
 	now := time.Now().Unix()
 	var statuses []string
-	if a.canConsumeDomesticCommission() {
+	if a.canConsumeDomesticCommission() && !a.config.KeepSelectedConsumer {
 		if err := a.db.WithContext(ctx).Model(&model.AgencyEventDelivery{}).Where("status = ? AND lease_until < ?", model.DomesticCommissionDeliveryClaimed, now).
 			Updates(map[string]any{"status": model.DomesticCommissionDeliveryRetry, "next_retry_at": now}).Error; err != nil {
 			return 0, err
@@ -378,12 +378,18 @@ func (a *App) runBillingDeliveryBatch(ctx context.Context, limit int, selectedOn
 	// rejected by the transaction's authoritative money-sequence check.
 	deliveryTable := (model.AgencyEventDelivery{}).TableName()
 	outboxTable := (model.AgencyBillingOutbox{}).TableName()
+	blocking := []string{"claimed", model.DomesticCommissionDeliveryClaimed, "poison"}
+	if a.config.KeepSelectedConsumer {
+		// A ready selected row is runnable only by the other consumer. Don't
+		// spend ordinary attempts on later money sequences while it catches up.
+		blocking = append(blocking, model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry)
+	}
 	barriers := a.db.WithContext(ctx).Table(deliveryTable+" AS waiting").
 		Select("prior.user_id, MIN(prior.money_seq) AS money_seq").
 		Joins("JOIN "+outboxTable+" AS prior ON prior.event_id = waiting.event_id").
 		Where("prior.money_seq > 0").
 		Where("waiting.status IN ? OR (waiting.status IN ? AND waiting.next_retry_at > ?)",
-			[]string{"claimed", model.DomesticCommissionDeliveryClaimed, "poison"}, []string{"pending", "retry", model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry}, now).
+			blocking, []string{"pending", "retry", model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry}, now).
 		Group("prior.user_id")
 	var deliveries []billingDeliveryCandidate
 	if err := a.db.WithContext(ctx).Table(deliveryTable+" AS delivery").
@@ -460,6 +466,9 @@ func (a *App) claimDelivery(delivery model.AgencyEventDelivery) (bool, int64, er
 }
 
 func (a *App) claimDeliveryContext(ctx context.Context, delivery model.AgencyEventDelivery) (bool, int64, error) {
+	if a.config.KeepSelectedConsumer && delivery.Status != "pending" && delivery.Status != "retry" {
+		return false, 0, errors.New("ordinary standby cannot claim selected deliveries")
+	}
 	now := time.Now().Unix()
 	token := time.Now().UnixNano()
 	claimed := "claimed"

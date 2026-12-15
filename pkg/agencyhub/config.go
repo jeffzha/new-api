@@ -40,6 +40,8 @@ type Config struct {
 	ExportDir                    string
 	CursorSecret                 string
 	ReconcileInterval            time.Duration
+	// Only set by the domestic first-handoff command, never by LoadConfig.
+	KeepSelectedConsumer bool
 }
 
 func LoadConfig() Config {

@@ -136,15 +136,12 @@ func matchWorkerOwner(dir, want string) error {
 
 // The first migration must keep the same validated container for the OPS
 // bridge. A v1 owner or a v2 projection must never grant this authority.
-func lockStandby(dir, instance, run string) (*workerLock, error) {
-	if run == "" || strings.ContainsAny(run, " \t\r\n/") {
-		return nil, errors.New("invalid standby run")
-	}
-	return lockMarkedWorker(dir, instance, standbyOwner(instance, run))
-}
-
 func standbyOwner(instance, run string) string {
 	return "v3 gateway-production full-once " + instance + " " + run + "\n"
+}
+
+func ordinaryOwner(instance, run string) string {
+	return "v4 gateway-production ordinary-only " + instance + " " + run + "\n"
 }
 
 func sameWorkerGrant(lock *workerLock, dir, want string) bool {
@@ -172,7 +169,7 @@ func armSelectedProjection(ctx context.Context, dir string, config agencyhub.Con
 	// used by this projection is fact-only. Never call StartBackground here.
 	config.CommissionEnabled, config.WithdrawalsEnabled = false, false
 	facts := agencyhub.New(model.DB, model.LOG_DB, config)
-	return armOnce(ctx, dir, config.InstanceID, false, facts.StartDomesticCommissionProjection)
+	return armOnce(ctx, dir, config.InstanceID, "selected-only", facts.StartDomesticCommissionProjection)
 }
 
 func armFullStandby(ctx context.Context, dir string, config agencyhub.Config, app *agencyhub.App) (func(), error) {
@@ -180,15 +177,25 @@ func armFullStandby(ctx context.Context, dir string, config agencyhub.Config, ap
 		config.ReconcileInterval <= 0 || os.Getenv("AGENCY_HUB_RECONCILE_MOUNTS") == "" || os.Getenv("AGENCY_HUB_PREVIOUS_COMMISSION_OWNER") != "" {
 		return nil, errors.New("invalid full standby handoff configuration")
 	}
-	return armOnce(ctx, dir, config.InstanceID, true, app.StartStandbyWorker)
+	if config.KeepSelectedConsumer {
+		return armOnce(ctx, dir, config.InstanceID, "ordinary-only", app.StartStandbyWorker)
+	}
+	return armOnce(ctx, dir, config.InstanceID, "full-once", app.StartStandbyWorker)
 }
 
 // One run ID per process. A standby authorization is issued only after
 // independent proof the unfenced predecessor cannot take new work.
-func armOnce(ctx context.Context, dir, instance string, full bool, start func(context.Context, func() bool) (<-chan struct{}, error)) (func(), error) {
-	role, acquire, owner := "selected-only", lockWorker, workerOwner
-	if full {
-		role, acquire, owner = "full-once", lockStandby, standbyOwner
+func armOnce(ctx context.Context, dir, instance, role string, start func(context.Context, func() bool) (<-chan struct{}, error)) (func(), error) {
+	var owner func(string, string) string
+	switch role {
+	case "selected-only":
+		owner = workerOwner
+	case "full-once":
+		owner = standbyOwner
+	case "ordinary-only":
+		owner = ordinaryOwner
+	default:
+		return nil, errors.New("invalid agency worker role")
 	}
 	// Pin both objects before advertising this run. Even when the active
 	// predecessor only knows the file lock, never follow a replacement.
@@ -220,10 +227,10 @@ func armOnce(ctx context.Context, dir, instance string, full bool, start func(co
 					return
 				}
 			}
-			lock, err := acquire(dir, instance, run)
+			lock, err := lockMarkedWorker(dir, instance, want)
 			if err != nil {
 				common.SysError(prefix + "authorization refused " + label)
-				if full {
+				if role != "selected-only" {
 					return
 				}
 				continue

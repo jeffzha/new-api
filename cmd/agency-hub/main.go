@@ -41,6 +41,12 @@ func run() error {
 	}
 	selectedDir, selected := os.LookupEnv("AGENCY_HUB_SELECTED_HANDOFF_DIR")
 	standbyDir, standby := os.LookupEnv("AGENCY_HUB_STANDBY_HANDOFF_DIR")
+	if scope, set := os.LookupEnv("AGENCY_HUB_STANDBY_SCOPE"); set {
+		if !standby || scope != "ordinary-only" || !config.CommissionEnabled {
+			return errors.New("ordinary-only requires a domestic standby with legacy commission processing")
+		}
+		config.KeepSelectedConsumer = true
+	}
 	if selected || standby {
 		// Older state binaries ignore this opt-in. Keep their full worker
 		// explicitly disabled even on rollback, and reject drift before DDL.

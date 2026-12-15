@@ -13,6 +13,22 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestDomesticWorkerDrainWithoutHandoffGrant(t *testing.T) {
+	require.Nil(t, domesticDrain("gateway-overseas", "blue", "blue"))
+	require.Nil(t, domesticDrain("gateway-production", "", ""))
+	require.Nil(t, domesticDrain("gateway-production", "blue", "green"))
+	request := domesticDrain("gateway-production", "blue", "blue")
+	require.NotNil(t, request)
+	defer signal.Stop(request)
+	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGUSR1))
+	select {
+	case sig := <-request:
+		require.Equal(t, syscall.SIGUSR1, sig)
+	case <-time.After(2 * time.Second):
+		t.Fatal("domestic drain request not received")
+	}
+}
+
 func TestWorkerHandoffExclusiveUntilExit(t *testing.T) {
 	if dir := os.Getenv("LOCAL_HUB_LOCK_FIXTURE"); dir != "" {
 		lock, signals, err := acquireWorker(dir, "green")

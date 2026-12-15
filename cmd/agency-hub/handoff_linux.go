@@ -148,14 +148,25 @@ func sameWorkerGrant(lock *workerLock, dir, want string) bool {
 	return matchWorkerOwner(dir, want) == nil && lock.current()
 }
 
+func domesticDrain(gateway, configured, instance string) chan os.Signal {
+	if gateway != "gateway-production" || configured == "" || configured != instance {
+		return nil
+	}
+	return workerDrainSignals()
+}
+
+func workerDrainSignals() chan os.Signal {
+	drain := make(chan os.Signal, 1)
+	signal.Notify(drain, syscall.SIGUSR1)
+	return drain
+}
+
 func acquireWorker(dir, instance string) (*workerLock, chan os.Signal, error) {
 	lock, err := lockWorker(dir, instance, "")
 	if err != nil {
 		return nil, nil, err
 	}
-	drain := make(chan os.Signal, 1)
-	signal.Notify(drain, syscall.SIGUSR1)
-	return lock, drain, nil
+	return lock, workerDrainSignals(), nil
 }
 
 // A state slot can take the selected queue without taking over any ordinary

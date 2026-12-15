@@ -255,9 +255,18 @@ func run() error {
 				return fmt.Errorf("start agency worker: %w", err)
 			}
 		} else {
+			// A rebuilt domestic Hub may still have the pre-lock launch spec.
+			// It can drain, but it cannot prove exclusion or grant a successor.
+			drain = domesticDrain(os.Getenv("OPS_GATEWAY_ID"), os.Getenv("AGENCY_HUB_INSTANCE_ID"), config.InstanceID)
+			if drain != nil {
+				defer signal.Stop(drain)
+			}
 			done = app.StartBackground(workerCtx)
 		}
 		runID = fmt.Sprintf("instance=%q run=%s", config.InstanceID, rand.Text())
+		if _, locked := os.LookupEnv("AGENCY_HUB_HANDOFF_DIR"); !locked && drain != nil {
+			common.SysLog("agency worker drain-only ready " + runID)
+		}
 		common.SysLog("agency worker started " + runID)
 		defer func() {
 			stopWorker()

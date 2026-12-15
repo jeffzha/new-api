@@ -10,6 +10,8 @@ import (
 	"github.com/QuantumNous/new-api/pkg/agencyhub"
 )
 
+func domesticDrain(_, _, _ string) chan os.Signal { return nil }
+
 func acquireWorker(_, _ string) (*os.File, chan os.Signal, error) {
 	return nil, nil, errors.New("agency worker handoff requires Linux file locks")
 }

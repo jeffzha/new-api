@@ -1,5 +1,25 @@
 # 索引变更与发布规则
 
+## 国内产品代理商发件调度索引 v1（2026-12-15，工具交付，未在目标库执行）
+
+由聚合管理同区域共享代理商主库 `public.agency_hub_ops_events`，非日志库、非 OPS 库。新库仍由原 ORM 建全量索引。下表只用于 PostgreSQL 16 在线准备；MySQL、SQLite 继续使用原索引和查询。不同网关按实际库分别验收，不共用回执。主键 `agency_hub_ops_events_pkey`、事件唯一键 `uidx_agency_ops_event`、复核 `idx_agency_ops_reviewed` 必须有效，全程不变。
+
+| 用途 / lane | 正式名 | 备用名 | 旧全量键 | 新活动键和条件 |
+| --- | --- | --- | --- | --- |
+| 到期待发 due | `idx_agency_ops_event_due` | `idx_agency_ops_active_due` | status,next_at_ms | status,next_at_ms,id；status IN ('queued','retry') |
+| 优先调度 priority | `idx_agency_ops_priority_due` | `idx_agency_ops_active_priority` | status,priority,next_at_ms,id | status,priority,next_at_ms,id；status IN ('queued','retry') |
+| 租约回收 lease | `idx_agency_ops_event_lease` | `idx_agency_ops_active_lease` | lease_until | lease_until,id；status = 'leased' |
+
+每次从干净且固定的发布提交 `go build -ldflags "-X main.revision=<完整提交号>" -o agency-queue-indexes ./cmd/agency-queue-indexes`。受保护环境提供 `SQL_DSN`（直连、独占会话）和 `OPS_GATEWAY_ID`。在本服务切流或替换前执行 `agency-queue-indexes -site <网关> -database <库名> -expect-live full -action check`。仅已验收活动布局时显式改为 `-expect-live active`。每次以当前目录核对名称、完整定义、有效性、所有者、OID 和文件号，逐项留存回执。必须退出 0、`stage=verified`、`ready=true` 且新旧两组的实际状态与发布单相符；备用组可以仅部分存在，不能据此认定能即时回退。缺正式项、混用两套正式定义、无效或未知索引均停止。常规发布不执行其他动作。
+
+**单独维护窗口**：先核准本机整库备份及恢复、OPS 同版就绪回执、所有真实发送器及可接班版本（含 Hub 后台、网关和回退）与 `6f96df3a1` 查询等价、普通/通用计划和业务回执。旧发送器在只有部分索引时可能顺扫；禁止只看容器名。外部发布锁、维护观察与故障撤销先就位，排除并发 DDL。Linux 数据库宿主机以低优先级运行，校验直连主库、宿主整机视图、库和目录归属，设置 `AGENCY_INDEX_PGDATA` 为宿主机实际目录，`AGENCY_INDEX_MOUNTS` 显式列出 `/`、该目录、表空间、临时目录及其他受影响挂载（冒号分隔）；工具另查 pg_wal、控制文件集群号、启动秒和端口。外部按最大临时文件、WAL、回退补建预算检查可用空间，监测 API 错误、延迟、锁、IO 和 WAL；75% CPU 不增载，85% 或任一盘 90% 撤销维护。工具内置采样仅作附加防护。
+
+1. 保持上述目标参数，改 `-action prepare -lane due`（另两项为 priority、lease），带 `-evidence <审核材料SHA256>` 预览。摘要只绑定材料，不能代替外部核准。核对 `planned` 和 `skipped` 后，以完全相同参数加 `-apply-plan <本次planHash>`。每项单独预览、执行、重新只读核验。维护锁 72432027；正确已有项跳过，每次最多并发方式建一个缺项，不开启平行维护。超时或取消可能留下无效项，必须重查并单独评估，禁止自动删除或盲重试。
+2. 三项齐备才可 `-action promote`（不带 lane，仍须预览和审核）。有界事务内借 `idx_agency_ops_queue_transition` 成组交换，保留 ORM 正式名，复核交换前后的实物对应。旧全量组仍在备用名下，仍会写入；观察期可 `-expect-live active -action rollback` 反向交换。交换后用目标布局重新 check，验证持续投递、重试、过期租约、金额与顺序、实际收件和复核。未知结果先查实物，不能凭进程退出推断是否提交。
+3. 只有另行验收通过、证明全部依赖支持新布局并批准失去即时回退后，才按 `-expect-live active -action retire -lane <单项>` 逐个并发退役备用全量索引。若需要回退，先同布局 `-action prepare-rollback -lane <单项>` 补齐旧组，重新验证，再 rollback。每步使用新预览，核实目标盘实际可用空间；旧组退役前不得计入回收。
+
+本机验收：`go test -count=1 ./service/agencyopspush ./cmd/agency-queue-indexes`，启用隔离外部库测试，SQLite 3.50.4、MySQL 8.4.8、PostgreSQL 16.16；在线工具仅对隔离 PostgreSQL 演练。覆盖重复初始化/升级、混合队列、错定义、锁冲突整组回滚、切换与退役后补回。持续写入命令行验收 66,980 条，含 6,980 条新增，无错漏。生产运行和物理收益须另留现场证据。
+
 ## 钱包与资金批次报告快照合并（2026-12-09，本地开发，未部署）
 
 - 归属：同区域聚合 Agency 主库，SQLite/MySQL/PostgreSQL；OPS 库及日志库不适用。`model/agency_ops_state.go` 新增 `agency_hub_ops_state_checkpoints`，复合主键 `(kind,object_id)`；非唯一 B-tree `idx_agency_ops_state_due(due_at_ms,kind,object_id)`，无表达式/过滤条件，用于每页最多10个到期报告对象。

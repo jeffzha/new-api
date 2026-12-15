@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check versioned index rules and the OPS online index registry."""
+"""Check versioned index rules and applicable online index registries."""
 from pathlib import Path
 import re
 import subprocess
@@ -25,6 +25,19 @@ def main():
     ):
         if required not in agents:
             errors.append("root AGENTS.md is missing index policy requirement: " + required)
+    queue = root / "cmd/agency-queue-indexes/indexes.go"
+    if queue.is_file():
+        policy = (root / paths[1]).read_text(encoding="utf-8")
+        entries = re.findall(
+            r'\{"(due|priority|lease)",\s*"(idx_agency_ops_\w+)",\s*"(idx_agency_ops_\w+)"',
+            queue.read_text(encoding="utf-8"),
+        )
+        names = [name for _, live, spare in entries for name in (live, spare)]
+        if sorted(item[0] for item in entries) != ["due", "lease", "priority"] or len(set(names)) != 6:
+            errors.append("agency queue requires distinct live and spare names for each lane")
+        for name in names:
+            if f"`{name}`" not in policy:
+                errors.append(name + " must be documented in " + paths[1])
     directory = root / "internal/db/feeindexes"
     if directory.is_dir():
         registered = re.findall(

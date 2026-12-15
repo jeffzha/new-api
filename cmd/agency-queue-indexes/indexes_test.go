@@ -1,0 +1,118 @@
+package main
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/QuantumNous/new-api/model"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func TestOnlineQueueIndexLifecycle(t *testing.T) {
+	dsn := os.Getenv("AGENCY_HUB_TEST_POSTGRES_DSN")
+	if dsn == "" || os.Getenv("AGENCY_HUB_RUN_EXTERNAL_DB_TESTS") != "1" {
+		t.Skip("requires disposable PostgreSQL")
+	}
+	ctx := t.Context()
+	cfg, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer conn.Close(context.Background())
+	// A dedicated database avoids conflicts with concurrently running packages.
+	var dbname string
+	require.NoError(t, conn.QueryRow(ctx, "select 'isolated_queue_'||pg_backend_pid()").Scan(&dbname))
+	_, err = conn.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{dbname}.Sanitize())
+	require.NoError(t, err)
+	defer func() {
+		_, e := conn.Exec(context.Background(), "DROP DATABASE "+pgx.Identifier{dbname}.Sanitize())
+		require.NoError(t, e)
+	}()
+	cfg.Database = dbname
+	cfg.RuntimeParams["search_path"] = "public"
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	require.NoError(t, err)
+	defer c.Close(context.Background())
+	pool := stdlib.OpenDB(*cfg)
+	defer pool.Close()
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: pool}), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	migrate := func() { t.Helper(); require.NoError(t, db.AutoMigrate(&model.AgencyOpsEvent{})) }
+	migrate()
+	migrate()
+	event := model.AgencyOpsEvent{Status: "queued", EventID: "keep-original", Payload: `{"eventId":"keep-original"}`, PayloadHash: strings.Repeat("a", 64)}
+	require.NoError(t, db.Create(&event).Error)
+	_, err = c.Exec(ctx, "SET search_path=pg_catalog; SET lock_timeout='80ms'")
+	require.NoError(t, err)
+	get := func() layout { t.Helper(); v, e := inspect(ctx, c, dbname); require.NoError(t, e); return v }
+	initial := get()
+	require.False(t, initial.ActiveOnly)
+	apply := func(op operation) {
+		t.Helper()
+		pre := get()
+		require.NoError(t, op.apply(ctx, c, dbname, pre))
+		require.True(t, matches(pre, get(), op))
+	}
+	promote := operation{Action: "promote"}
+	rollback := operation{Action: "rollback"}
+	require.Error(t, promote.apply(ctx, c, dbname, initial))
+	_, err = c.Exec(ctx, "CREATE INDEX idx_agency_ops_active_priority ON public.agency_hub_ops_events(id)")
+	require.NoError(t, err)
+	_, err = inspect(ctx, c, dbname)
+	require.Error(t, err)
+	_, err = c.Exec(ctx, "DROP INDEX public.idx_agency_ops_active_priority")
+	require.NoError(t, err)
+	for _, l := range lanes {
+		op := operation{Action: "prepare", Lane: l.Key}
+		apply(op)
+		before := get().identity()
+		apply(op)
+		require.Equal(t, before, get().identity())
+	}
+	full := get()
+	require.Error(t, (operation{Action: "retire", Lane: "due"}).apply(ctx, c, dbname, full))
+	blocker, err := pool.Begin()
+	require.NoError(t, err)
+	defer blocker.Rollback()
+	_, err = blocker.Exec("COMMENT ON INDEX public.idx_agency_ops_active_lease IS 'held'")
+	require.NoError(t, err)
+	require.Error(t, promote.apply(ctx, c, dbname, full))
+	require.NoError(t, blocker.Rollback())
+	require.Equal(t, full.identity(), get().identity())
+	apply(promote)
+	require.True(t, get().ActiveOnly)
+	// A known layout does not imply compatibility with the intended sender.
+	check := report{Database: dbname, Expected: "full", operation: operation{Action: "check"}}
+	require.Error(t, execute(ctx, c, &check, "", ""))
+	check.Expected = "active"
+	require.NoError(t, execute(ctx, c, &check, "", ""))
+	require.True(t, check.Verified.ActiveOnly)
+	apply(rollback)
+	require.Equal(t, full.identity(), get().identity())
+	apply(promote)
+	for _, l := range lanes {
+		apply(operation{Action: "retire", Lane: l.Key})
+		require.Error(t, rollback.apply(ctx, c, dbname, get()))
+	}
+	small := get()
+	migrate()
+	migrate()
+	require.Equal(t, small.identity(), get().identity())
+	for _, l := range lanes {
+		apply(operation{Action: "prepare-rollback", Lane: l.Key})
+	}
+	apply(rollback)
+	require.False(t, get().ActiveOnly)
+	var original model.AgencyOpsEvent
+	require.NoError(t, db.First(&original, event.ID).Error)
+	require.Equal(t, event, original)
+	event.ID = 0
+	require.Error(t, db.Create(&event).Error)
+}

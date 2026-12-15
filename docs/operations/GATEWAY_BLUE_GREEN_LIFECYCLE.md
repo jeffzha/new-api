@@ -153,6 +153,16 @@
 - `AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED=true` 仅用于受保护的单次登记命令。只对已预扣、未结算且经复核的准确原单预检再登记，核对租户、分销商、版本、证据哈希和时间窗。命令若晚于结算，不追认、不重发付费请求。关闭新登记不改变在途范围。仅普通 `/v1/chat/completions`（无查询串）、单层人民币、正价差、全部为可计佣模型费用且窗口内的成功结算可复用默认单项分摊；冻结异步任务、已有显式分项及未选业务沿用原路径。不要用赠送额度作为实付证明。
 - 结算时锁定原 journal 后读取准确计划。归属仍由原 outbox 事务核对 v2、实际正佣金、事件时间和数据库时间等条件后产生。逐一核对已提交的计划、原单、`default` 分项、唯一归属、投递和 OPS 回执；窗口过期、无正佣金、旧实例生成 v1 等无归属的订单不得手工补归属。先停止新增登记，待已选在途结算全部核实再撤范围；原单重试、退款和提现恢复仍需保留兼容消费者、原始凭据和查单能力。禁止通过切换端口或补写旧账来模拟通过。
 
+#### 短请求：原单预扣后、转发前的一次性登记（Linux，默认关闭）
+
+请求号由网关生成。不要让客户端指定原单，也不要等模型响应后再猜测原单。只有已获准的国内单级人民币验收可以使用下述模式，不能用来接管整户或整个站点。原有按已知 `-charge` 复核的方式仍保留。
+
+1. 先验收蓝、绿、热备和原消费者，核实 OPS 原单回执、实际生效的代理商、绑定版本、分销商、受限 Token、来源 IP、模型及系数。专用身份必须只有第一笔成功实付回调（资金序号 1、无赠送、欠款或撤回），初始 Token 未使用、有限、单模型、default、不跨组。核对旧单、财务批准和余额。任何条件未满足都不发起真实请求，不制造充值或凭证。
+2. 准备同机独占、无符号链接、同有效 UID 的 0700 目录 `AGENCY_DOMESTIC_FIRST_CHAT_DIR`，仅挂载给审核过的 Gateway（只读）和受保护的宿主命令（可写）。不与其他任务共享。Gateway 保持 PLAN 和全局组件计费关闭，按上文精确设置 `CHAT_SCOPE`。宿主命令还要设置 `OPS_GATEWAY_ID=gateway-production`、同一 `AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE`、`AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED=true`、`AGENCY_COMMISSION_OPS_TENANT` 和受保护的 PostgreSQL `SQL_DSN`。命令在宿主 PID 命名空间运行，`AGENCY_DOMESTIC_FIRST_CHAT_PRODUCERS` 为一至三个已核对二进制和容器的网关实际进程 `宿主PID:/proc/<pid>/stat第22字段`，逗号分隔。重启或换槽重新审核。只读挂载、UID、内核凭据或权限不匹配时不要放宽目录权限。
+3. 执行 `agency-commission-claim -first-chat`，带 `-tenant -distributor -agency -user -binding -token-id -model -sales-bps -settlement-bps -funding-hash -body-hash -evidence-hash -review-version -effective-at-ms -expires-at-ms` 各自的值。资金摘要取已核实的首条实付事件 `payload_hash`，请求摘要为非敏感验收 JSON 原始字节的 SHA-256（不超过 64 KiB，内存缓存，禁止加入密钥），另附批准证据摘要。有效窗口已开始且总长不超过 15 分钟，为正常结算留足时间。预检不登记。不得附 `-charge`、`-event`、`-delivery`。
+4. 核对预览后原参数加 `-apply -review-hash <review_hash>`。看到 `waiting` 后才允许按批准的相同字节发**一次** POST `/v1/chat/completions`。命令不持事务等候，最多 45 秒、一个连接，使用 0600 本机 Unix socket，核验 UID、PID 和启动时间。网关只交付原单号和摘要，不传正文或凭据，不在资金事务内等待；等待应答预算 750 ms，命令复验与登记使用 500 ms 上下文。仅第 2 个资金事件为该笔纯实付预扣、同批次、冻结价格及绑定一致、仍未结算才可登记。未命中、超时及未收到应答均沿用正常调用路径，不自动重发。
+5. `planned` 仅为计划的提交证据。超时、断线、进程退出或未见 `planned` **均不能证明未登记**。先按原单查计划、原始流水、结算归属、旧账和 OPS 回执，保留失败证据；不重复聊天、不重放、不改资金序号、不删除待核的 socket。命令结束即关闭监听，无新增常驻服务。停止新增后仍保留在途原单兼容范围，待核实完成再随蓝绿撤掉临时目录和作用域。只交接选单，不据此停止普通投递、桥接或其他后台。
+
 ### 首单限定投递与中断恢复
 
 1. 只用国内单次命令 `agency-commission-claim`，不新增常驻进程或定时器，不开全站 `OPS_BRIDGE_ENABLED`。预检正式版本、国内绑定、资金证明、原单归属、旧账、实际处理者与租约。OPS 两槽和回退入口均须支持 `agency-center/domestic-commission/receipt`。确认入口不自动重试财务 POST。只用本区域 HTTPS `OPS_BRIDGE_URL` 和 `OPS_GATEWAY_KEY`，凭据与 PostgreSQL `SQL_DSN` 原地加载；明文 HTTP 仅本地回环隔离测试。核实 `OPS_GATEWAY_ID`、`AGENCY_COMMISSION_OPS_TENANT`、`AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE` 与原审批一致。

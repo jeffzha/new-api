@@ -787,7 +787,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 	// 钱包路径需要先检查用户额度
 	tryWallet := func() (relaycommon.BillingSettler, *types.NewAPIError) {
 		if model.IsAgencyDurableUser(relayInfo.UserId) {
-			return NewAgencyBillingSession(relayInfo, preConsumedQuota)
+			return newAgencySessionWithFirstChatReview(c, relayInfo, preConsumedQuota)
 		}
 		if model.CNDurableWalletRequested() && relayInfo.AgencyPricing == nil && !model.CNDurableWalletAvailable() {
 			return nil, types.NewError(model.ErrCNWalletBindingRequired, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())

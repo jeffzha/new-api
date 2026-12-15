@@ -42,43 +42,47 @@ func EnrollDomesticCommissionPlan(ctx context.Context, db *gorm.DB, plan Domesti
 		return err
 	}
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// The finalizer holds this same row from the eligibility check through
-		// delivery creation. An enrollment that loses the lock cannot take over.
-		var journal AgencyBillingJournal
-		if err := AgencyLockForUpdate(tx).Where("charge_id = ? AND segment_no = 0", plan.ChargeID).Take(&journal).Error; err != nil {
-			return err
-		}
-		if journal.ChargeID != plan.ChargeID || journal.UserID != plan.UserID {
-			return errors.New("domestic commission plan does not match the exact source charge")
-		}
-		var previous DomesticCommissionPlan
-		err := AgencyLockForUpdate(tx).Where("charge_id = ?", plan.ChargeID).Take(&previous).Error
-		if err == nil {
-			if previous != plan {
-				return errors.New("domestic commission plan conflicts with committed review")
-			}
-			return nil
-		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-		if journal.UserID != plan.UserID || journal.CurrencyCode != "CNY" || time.Now().UnixMilli() >= plan.ExpiresAtMS ||
-			(journal.Status != "reserved" && journal.Status != "submitted") {
-			return errors.New("domestic charge must be reserved, unsettled and eligible for planning")
-		}
-		var snapshot agencycontract.PricingSnapshot
-		if err := common.UnmarshalJsonStr(journal.PricingSnapshot, &snapshot); err != nil {
-			return err
-		}
-		if snapshot.AgencyID != plan.AgencyID || snapshot.UserID != plan.UserID || snapshot.FinancialChargeID != plan.ChargeID ||
-			snapshot.CurrencyCode != "CNY" || !snapshot.CommissionEligible || len(snapshot.Hierarchy) > 1 {
-			return errors.New("domestic commission plan does not match the frozen single-level pricing")
-		}
-		if apply {
-			return tx.Create(&plan).Error
+		return enrollDomesticPlanTx(tx, plan, apply)
+	})
+}
+
+func enrollDomesticPlanTx(tx *gorm.DB, plan DomesticCommissionPlan, apply bool) error {
+	// The finalizer holds this same row from the eligibility check through
+	// delivery creation. An enrollment that loses the lock cannot take over.
+	var journal AgencyBillingJournal
+	if err := AgencyLockForUpdate(tx).Where("charge_id = ? AND segment_no = 0", plan.ChargeID).Take(&journal).Error; err != nil {
+		return err
+	}
+	if journal.ChargeID != plan.ChargeID || journal.UserID != plan.UserID {
+		return errors.New("domestic commission plan does not match the exact source charge")
+	}
+	var previous DomesticCommissionPlan
+	err := AgencyLockForUpdate(tx).Where("charge_id = ?", plan.ChargeID).Take(&previous).Error
+	if err == nil {
+		if previous != plan {
+			return errors.New("domestic commission plan conflicts with committed review")
 		}
 		return nil
-	})
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	if journal.UserID != plan.UserID || journal.CurrencyCode != "CNY" || time.Now().UnixMilli() >= plan.ExpiresAtMS ||
+		(journal.Status != "reserved" && journal.Status != "submitted") {
+		return errors.New("domestic charge must be reserved, unsettled and eligible for planning")
+	}
+	var snapshot agencycontract.PricingSnapshot
+	if err := common.UnmarshalJsonStr(journal.PricingSnapshot, &snapshot); err != nil {
+		return err
+	}
+	if snapshot.AgencyID != plan.AgencyID || snapshot.UserID != plan.UserID || snapshot.FinancialChargeID != plan.ChargeID ||
+		snapshot.CurrencyCode != "CNY" || !snapshot.CommissionEligible || len(snapshot.Hierarchy) > 1 {
+		return errors.New("domestic commission plan does not match the frozen single-level pricing")
+	}
+	if apply {
+		return tx.Create(&plan).Error
+	}
+	return nil
 }
 
 // Enrollment is opt-in. Once committed, a plan's original settlement and

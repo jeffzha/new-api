@@ -52,7 +52,7 @@ func DomesticCommissionBatch(ctx context.Context, db *gorm.DB, claim DomesticCom
 		if int64(len(out)) != account.MoneySeq {
 			return errors.New("commission batch incomplete")
 		}
-		return checkDomesticBatch(tx, claim, plan, journal, snapshot, out)
+		return checkDomesticTimeline(tx, claim, plan, journal, snapshot, out, false)
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -60,7 +60,7 @@ func DomesticCommissionBatch(ctx context.Context, db *gorm.DB, claim DomesticCom
 	return out, nil
 }
 
-func checkDomesticBatch(tx *gorm.DB, claim DomesticCommissionClaim, plan DomesticCommissionPlan, journal AgencyBillingJournal, snapshot agencycontract.PricingSnapshot, rows []AgencyBillingOutbox) error {
+func checkDomesticTimeline(tx *gorm.DB, claim DomesticCommissionClaim, plan DomesticCommissionPlan, journal AgencyBillingJournal, snapshot agencycontract.PricingSnapshot, rows []AgencyBillingOutbox, beforeSettlement bool) error {
 	var revision, reversed, earned int64
 	var selected []string
 	var size int
@@ -127,6 +127,12 @@ func checkDomesticBatch(tx *gorm.DB, claim DomesticCommissionClaim, plan Domesti
 			op.CommittedResult != row.Payload || op.OperationID != e.OperationID || op.MoneySeq != e.MoneySeq || op.EventCount != 1 {
 			return errors.New("commission batch operation not confirmed")
 		}
+	}
+	if beforeSettlement {
+		if earned != 0 || revision != journal.Revision {
+			return errors.New("commission preview must end before settlement")
+		}
+		return nil
 	}
 	if earned == 0 || revision != journal.Revision {
 		return errors.New("commission batch missing settlement or refund")

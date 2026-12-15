@@ -21,6 +21,15 @@ import (
 
 func main() {
 	var claim model.DomesticCommissionClaim
+	var first model.FirstChatReview
+	firstChat := flag.Bool("first-chat", false, "preview or wait for exactly one reviewed local chat reservation")
+	preview := flag.String("review-hash", "", "exact first chat preview hash required with -apply")
+	flag.Int64Var(&first.BindingID, "binding", 0, "reviewed first chat binding")
+	flag.StringVar(&first.Model, "model", "", "reviewed first chat model")
+	flag.IntVar(&first.SalesBPS, "sales-bps", 0, "reviewed sales coefficient")
+	flag.IntVar(&first.SettlementBPS, "settlement-bps", 0, "reviewed settlement coefficient")
+	flag.StringVar(&first.FundingHash, "funding-hash", "", "reviewed first paid event SHA-256")
+	flag.StringVar(&first.BodyHash, "body-hash", "", "reviewed non-sensitive JSON fixture SHA-256")
 	var agencyID, expiresAtMS int64
 	var tenant, distributor, evidence string
 	flag.StringVar(&tenant, "tenant", "", "exact domestic OPS tenant")
@@ -36,10 +45,19 @@ func main() {
 	flag.Int64Var(&expiresAtMS, "expires-at-ms", 0, "exclusive end of the enrollment window in UTC epoch milliseconds")
 	apply := flag.Bool("apply", false, "commit the reviewed pre-settlement plan; default validates only")
 	delivery := flag.Bool("delivery", false, "compare one owned charge with the domestic OPS receipt; no enrollment")
-	token := flag.Int64("token-id", 0, "reviewed source token ID for delivery")
+	token := flag.Int64("token-id", 0, "reviewed source token ID for first chat or delivery")
 	review := flag.String("batch-hash", "", "exact preview hash required for delivery with -apply")
 	flag.Parse()
-	if *delivery {
+	if !*firstChat && (first != (model.FirstChatReview{}) || *preview != "") {
+		fmt.Fprintln(os.Stderr, "first chat review arguments cannot be combined with other modes")
+		os.Exit(2)
+	}
+	if *firstChat {
+		if *delivery || *review != "" || claim.ChargeID != "" || claim.EventID != "" || claim.SourceHash != "" || *apply != (*preview != "") {
+			fmt.Fprintln(os.Stderr, "first chat requires a separate preview, without client-specified charge or event")
+			os.Exit(2)
+		}
+	} else if *delivery {
 		if claim.EventID == "" || agencyID <= 0 || *token <= 0 || expiresAtMS != 0 || *apply != (*review != "") {
 			fmt.Fprintln(os.Stderr, "delivery requires an owned event, agency, token ID and a fresh preview before applying")
 			os.Exit(2)
@@ -63,6 +81,15 @@ func main() {
 	// mapping changes between assignment and OPS registration.
 	bound := sha256.Sum256(fmt.Appendf(nil, "agency-domestic-commission-review/v2\n%d:%s\n%d:%s\n%s", len(tenant), tenant, len(distributor), distributor, evidence))
 	claim.EvidenceHash = hex.EncodeToString(bound[:])
+	if *firstChat {
+		first.TokenID = *token
+		first.Plan = model.DomesticCommissionPlan{UserID: claim.UserID, AgencyID: agencyID, EvidenceHash: claim.EvidenceHash, CutoverVersion: claim.CutoverVersion, EffectiveAtMS: claim.EffectiveAtMS, ExpiresAtMS: expiresAtMS}
+		if err := reviewFirstChat(first, *preview); err != nil {
+			fmt.Fprintln(os.Stderr, "first chat not confirmed; inspect original reservation, plan and ownership before any further action")
+			os.Exit(1)
+		}
+		return
+	}
 	if *delivery {
 		if err := deliver(claim, tenant, distributor, agencyID, *token, *review); err != nil {
 			fmt.Fprintln(os.Stderr, "delivery not confirmed; check the original OPS receipt, scope and attempt record before any further action")

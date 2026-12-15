@@ -197,12 +197,13 @@ def _check_private_processes(init, hub):
 
 
 @contextmanager
-def observe_legacy_exit(run, inspect_name):
+def observe_legacy_exit(run, inspect_name, *, postgres=None):
     """Pin BOTH host processes across an independently controlled exit.
 
     Under the host release lock, pass a fresh Docker inspect by name. This
     only witnesses physical exit; it cannot authorize a stop or prove drain.
     Call verify.before_exit() after independently draining all bridge callers.
+    Pass a fresh legacy_postgres.PostgresExit for the additional DB check.
     """
     run.check(inspect_name(run.name), True)
     init, hub = run.init_pid, run.hub_pid
@@ -231,7 +232,10 @@ def observe_legacy_exit(run, inspect_name):
 
         def live_check():
             check_pair()
-            run.check(inspect_name(run.name), True)
+            live = inspect_name(run.name)
+            run.check(live, True)
+            if postgres is not None:
+                postgres.check_addresses(live)
             check_pair()
 
         live_check()
@@ -245,6 +249,9 @@ def observe_legacy_exit(run, inspect_name):
             nonlocal checked
             checked = None
             live_check()
+            if postgres is not None:
+                postgres.pin_idle(hub)
+                live_check()
             checked = datetime.now(timezone.utc)
 
         def verify():
@@ -260,8 +267,12 @@ def observe_legacy_exit(run, inspect_name):
             finished = node['State']['FinishedAt']
             if not pinned <= checked < datetime.fromisoformat(finished) <= datetime.now(timezone.utc):
                 raise ValueError('exit outside observation window')
-            return {'containerId': run.container_id, 'started': run.started, 'finished': finished,
-                    'initPid': init, 'hubPid': hub, 'checked': checked.isoformat(), 'physicalExitOnly': True}
+            proof = {'containerId': run.container_id, 'started': run.started, 'finished': finished,
+                     'initPid': init, 'hubPid': hub, 'checked': checked.isoformat(), 'physicalExitOnly': True}
+            if postgres is not None:
+                proof.update(postgres.check_gone())
+                run.check(inspect_name(run.name), False)
+            return proof
 
         verify.before_exit = before_exit
         yield verify

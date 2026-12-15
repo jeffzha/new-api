@@ -5,8 +5,10 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import integrated as release
+import legacy_postgres
 import ops_route as route
 
 
@@ -23,6 +25,56 @@ def fixture():
 
 
 class IntegratedTest(unittest.TestCase):
+    @patch('legacy_postgres._hub_sockets', return_value={('172.19.0.5', 41900)})
+    def test_legacy_pg_exit_requires_fresh_primary_and_no_late_sessions(self, _ports):
+        source = '172.19.0.5'
+        active = [37, 'start', 'gateway', source, 41900, True]
+        first = ['123', 'boot', 'gateway', 5432, 15, True, 45, 't1', [active]]
+        last = first[:6] + [47, 't2', []]
+        def check(sample):
+            replies = iter((first, sample))
+            db = legacy_postgres.PostgresExit(lambda _: json.dumps(next(replies)), sources=[source],
+                                             server='172.19.0.3', port=5432, database='gateway')
+            db.pin_idle(1234)
+            return db.check_gone()
+
+        self.assertTrue(check(last)['postgresExitObserved'])
+        for index, value in [(0, 'other-cluster'), (1, 'restart'), (2, 'wrong'), (3, 6432), (4, 16),
+                             (5, False), (8, None), (8, [active]), (8, [[99, 'late', 'gateway', source, 42001, True]])]:
+            row = last.copy()
+            row[index] = value
+            with self.subTest(index=index, value=value), self.assertRaises(ValueError):
+                check(row)
+        with self.assertRaises(ValueError):
+            check(first[:-1] + [[]])
+
+    @patch('legacy_postgres._hub_sockets')
+    def test_legacy_pg_exit_rejects_empty_changed_or_busy_connections(self, ports):
+        source = '172.19.0.5'
+        idle = [37, 'start', 'gateway', source, 41900, True]
+        for sessions in ([], [idle[:-1]+[False]], [idle, idle], [idle[:-2]+[41901, True]], [idle]):
+            data = ['123', 'boot', 'gateway', 5432, 15, True, 45, 't1', sessions]
+            db = legacy_postgres.PostgresExit(lambda _: json.dumps(data), sources=[source],
+                                             server='172.19.0.3', port=5432, database='gateway')
+            ports.side_effect = [{(source, 41900)}, {(source, 41901)}]
+            with self.subTest(sessions=sessions), self.assertRaises(ValueError):
+                db.pin_idle(1234)
+            with self.assertRaises(ValueError):
+                db.check_gone()
+
+    def test_legacy_postgres_observes_all_attached_networks(self):
+        node = fixture()
+        db = legacy_postgres.PostgresExit(None, sources=['172.19.0.5', '172.20.0.5'],
+                                         server='172.19.0.3', port=5432, database='gateway')
+        with self.assertRaises(ValueError):
+            db.check_addresses(node)
+        node['NetworkSettings']['Networks']['internal'] = dict(IPAddress='172.20.0.5')
+        db.check_addresses(node)
+        for change in (dict(IPAddress='172.20.0.9'), dict(IPAddress='172.20.0.5', GlobalIPv6Address='fd00::2')):
+            node['NetworkSettings']['Networks']['internal'] = change
+            with self.assertRaises(ValueError):
+                db.check_addresses(node)
+
     def selected_run(self):
         unit = 'domestic-commission-selected.service'
         base = dict(Id=unit, FragmentPath='/etc/systemd/system/'+unit, InvocationID='a'*32,

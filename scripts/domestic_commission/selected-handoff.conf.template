@@ -1,0 +1,5 @@
+[Unit]
+ConditionPathExists=!/etc/systemd/system/domestic-commission-selected.service.d/91-commission-handoff.conf
+[Service]
+Restart=no
+ExecCondition=/usr/bin/false

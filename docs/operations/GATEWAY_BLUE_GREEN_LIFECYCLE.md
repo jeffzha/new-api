@@ -137,6 +137,15 @@
 3. 仅在获准且已独立确认原选单处理者自然交出职责、无在途及未知结果、无自动拉起风险后，持发布锁原子写入 `owner`：`v2 gateway-production selected-only <实例标识> <本次run>` 加 LF。两种角色标记不可混用。只向核准的状态槽发一次 `SIGUSR2`，核对同次 `agency selected-only started`、持锁者、逐笔投递状态及原始摘要。锁忙、标记不匹配或归属表保护检查失败时保留 HTTP，不自动重试启用；禁止仅凭进程存活判定成功。轮询错误有独立日志，暂停放量并核实业务进度。
 4. 交出职责用 `SIGUSR1`。必须先后看到同次 `agency selected-only drain requested` 和 `agency selected-only drained` 并复查锁释放、无旧租约、在途交易成功、原单结果可查。仅 armed 时收到排空命令只产生 `disarmed`，不是处理回执。已排空进程继续服务 HTTP，但不能再次激活。切换或回退须显式核准另一受验进程的新运行号；若回到原独立消费者，先核实两状态槽都不再领取，且无遗留授权。重启会产生新运行号，原授权失效，必须有值守并监测实际队列，不能无人值守接管。未完成交接保留原健康处理路径，不重发请求或改旧账。
 
+#### 独立选单消费者的 systemd 交接与回退
+
+仅适用于原 `domestic-commission-selected.service`（单一国内 `consume-domestic-commission`，不是旧完整 Hub）。以下是有人值守的交接步骤，不随安装自动执行。仅在原单、退款、提现唯一归属和回退能力等生产验收满足、已获交接授权时执行。首次验收前仍保留原消费者；不能在现有消费者可领取时启用状态槽。
+
+1. 持有发布锁，确认已有健康回退、同区域主库、原单可查、四项桥接正常、两状态槽完整后台关闭且新运行号已验收。核实 unit、可执行文件哈希、真实命令、进程环境和唯一实例，排除其他启动源。记录宿主启动 ID、原 PID、InvocationID、进程身份及原始 `systemctl show`。原件需为 enabled、active/running、on-failure、无额外 drop-in、无在排作业和自动重启记录。未决结果先核清，不暂停客户请求。
+2. `scripts/domestic_commission/selected-handoff.conf.template` 只供该单元使用，按 LF 原字节原子发布至 `/etc/systemd/system/domestic-commission-selected.service.d/91-commission-handoff.conf`（root 所有、目录 0755、文件 0644、无链接；拒绝覆盖）。路径是条件的一部分，不能改名或只放 `/run`。先确认目标 systemd 支持 `ExecCondition`，且 `/usr/bin/false` 为受信任的系统程序。`Restart=no` 阻止后续故障重启，文件条件拦截新启动；**重载前已排队的重启可能绕过文件条件**，因此还要用 `ExecCondition=/usr/bin/false` 在执行程序前再次拦截。三者都不会排空运行中的进程。单元重载涉及宿主管理器，先确认无并发发布和其他待加载变更。重载后确认原进程、调用编号、启动时间和状态时间未变，验证唯一覆盖文件、实际加载的 `ExecCondition` 和 `Restart=no`。出现 `auto-restart`、`exec-condition` 或重启计数增长说明交接异常，即使没有运行进程也不能交权。
+3. 按原单核对、排空后，只有原消费者支持正常退出，且能证明没有在途和未知结果，才可单独正常停止。等待该次调用成功结束、原进程确已退出、控制组和同命令进程为空。不要强杀、重放或手动解除租约。用同一宿主启动周期内的原始、加载后、停止后三份 `systemctl show` 字符串字典调用 `integrated.check_selected_handoff(original, guarded, stopped, invocation=原调用编号, pid=原整型PID, hold=现场文件字节)`。保留全部空字段，含 `Job`、`TriggeredBy`、`DropInPaths`。正常退出后可能保留原 InvocationID，确认与原件一致；重启、失败、来源不明或记录丢失均须重新核准。`systemdExitOnly` 仅核对服务管理器，不证明任务完成。另核对未决状态、原租约与哈希、两端回执及防复起配置仍有效，全部通过后才按上节交权。生产禁止用尝试启动第二个消费者来验证保护。
+4. 回退先让新槽真实排空、其他候选解除待命，核实原单成功、旧授权撤销、锁释放、无未决投递。复查原文件及持久配置，仅撤本次相同内容的覆盖文件并重载；确认原 unit、on-failure 和唯一启动源后，按授权恢复原消费者，核实新调用编号及真实处理回执。不能并行启动两条路径。未交接前若保护步骤失败，同样先排除新槽领取，及时恢复原启动策略。保留旧单、快照和回退材料。
+
 ### 国内产品首笔聊天原单的资金分项
 
 - 普通聊天在 `AGENCY_COMPONENT_BILLING_ENABLED=false` 且没有显式分项时原本产生 v1；数据库归属触发器只认 v2。**事前计划不是归属回执**。旧实例能处理已带分项的业务，不代表它会为普通聊天补分项。不得在旧生产者仍有可能结算首笔时登记该单，不全站开启组件计费。

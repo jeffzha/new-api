@@ -23,6 +23,33 @@ def fixture():
 
 
 class IntegratedTest(unittest.TestCase):
+    def test_selected_only_exit_is_bound_to_same_protected_invocation(self):
+        unit = 'domestic-commission-selected.service'
+        base = dict(Id=unit, FragmentPath='/etc/systemd/system/'+unit, InvocationID='a'*32,
+                    ActiveState='active', SubState='running', MainPID='117', ControlPID='0',
+                    LoadState='loaded', UnitFileState='enabled', KillSignal='15', Result='success',
+                    Job='', TriggeredBy='', NeedDaemonReload='no', NRestarts='0', Restart='on-failure',
+                    DropInPaths='', StateChangeTimestampMonotonic='1622')
+        guarded = dict(base, Restart='no', DropInPaths=release.SELECTED_HOLD)
+        stopped = dict(guarded, ActiveState='inactive', SubState='dead', MainPID='0',
+                       ExecMainCode='1', ExecMainStatus='0', StateChangeTimestampMonotonic='2467')
+        hold = Path(__file__).with_name('selected-handoff.conf.template').read_text(encoding='utf-8').encode()
+        options = dict(invocation='a'*32, pid=117, hold=hold)
+        self.assertTrue(release.check_selected_handoff(base, guarded, stopped, **options)['systemdExitOnly'])
+        for stage, changes in [(0, dict(MainPID='118')), (1, dict(InvocationID='b'*32)),
+                               (1, dict(NeedDaemonReload='yes')), (1, dict(Restart='on-failure')),
+                               (1, dict(StateChangeTimestampMonotonic='1623')), (2, dict(InvocationID='')),
+                               (2, dict(Job='33')), (2, dict(NRestarts='1')), (2, dict(ControlPID='111')),
+                               (2, dict(ExecMainStatus='15')), (2, dict(Result='timeout')),
+                               (2, dict(StateChangeTimestampMonotonic='1622')), (2, dict(DropInPaths=''))]:
+            snapshots = [base, guarded, stopped]
+            snapshots[stage] = snapshots[stage] | changes
+            with self.subTest(stage=stage, changes=changes), self.assertRaises(ValueError):
+                release.check_selected_handoff(*snapshots, **options)
+        for partial in (b'[Service]\nRestart=no\n', hold.split(b'ExecCondition=')[0]):
+            with self.assertRaises(ValueError):
+                release.check_selected_handoff(base, guarded, stopped, **dict(options, hold=partial))
+
     def test_legacy_exit_rejects_wrong_slot_restart_and_abnormal_exit(self):
         run = release.LegacyHubRun('cn-agency-legacy-worker', 'a'*64, 'sha256:'+'b'*64,
                                    '2026-12-10T02:38:52.515513263Z', 0, 101, 102, 'c'*64, 'd'*64)

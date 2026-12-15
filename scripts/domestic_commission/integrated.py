@@ -18,6 +18,46 @@ PORT = 18443
 GATEWAY = 'gateway-production'
 ROUTE = '/run/domestic-commission-routing/current'
 BRIDGE_ROLES = ('deliver', 'review', 'project', 'binding-watch')
+SELECTED_UNIT = '/etc/systemd/system/domestic-commission-selected.service'
+SELECTED_HOLD = SELECTED_UNIT + '.d/91-commission-handoff.conf'
+
+
+def check_selected_handoff(original, guarded, stopped, *, invocation, pid, hold):
+    """Validate three systemctl show observations of one domestic consumer.
+
+    The release lock holder verifies the live executable, unit, source and
+    process exit independently. This checks systemd only, not business drain.
+    """
+    if (not re.fullmatch('[0-9a-f]{32}', invocation) or invocation == '0'*32
+            or type(pid) is not int or pid <= 1):
+        raise ValueError('reviewed systemd invocation and PID required')
+    # Pin the precise guard rather than accepting an arbitrary drop-in that
+    # disables automatic restart but still permits an explicit start.
+    # A restart queued before reload can skip unit conditions. ExecCondition
+    # must independently suppress ExecStart before it can touch any orders.
+    if hold != (f'[Unit]\nConditionPathExists=!{SELECTED_HOLD}\n'
+                '[Service]\nRestart=no\nExecCondition=/usr/bin/false\n').encode():
+        raise ValueError('unexpected selected handoff drop-in')
+    common = dict(Id=Path(SELECTED_UNIT).name, FragmentPath=SELECTED_UNIT, LoadState='loaded',
+                  UnitFileState='enabled', NeedDaemonReload='no', TriggeredBy='', Job='',
+                  ControlPID='0', KillSignal='15', NRestarts='0', InvocationID=invocation,
+                  Result='success')
+    active = dict(ActiveState='active', SubState='running', MainPID=str(pid))
+    inhibited = dict(Restart='no', DropInPaths=SELECTED_HOLD)
+    exited = dict(ActiveState='inactive', SubState='dead', MainPID='0', ExecMainStatus='0', ExecMainCode='1')
+    for stage, actual, expected in (
+            ('original', original, active | dict(Restart='on-failure', DropInPaths='')),
+            ('guarded', guarded, active | inhibited), ('stopped', stopped, exited | inhibited)):
+        if not (common | expected).items() <= actual.items():
+            raise ValueError(f'{stage}: unexpected selected consumer state')
+    # systemd retains the original invocation after a clean stop. An empty
+    # invocation could instead be a cold boot without the original receipt.
+    start = original['StateChangeTimestampMonotonic']
+    end = stopped['StateChangeTimestampMonotonic']
+    if (not re.fullmatch('[1-9][0-9]*', start) or not re.fullmatch('[1-9][0-9]*', end)
+            or guarded['StateChangeTimestampMonotonic'] != start or int(end) <= int(start)):
+        raise ValueError('selected consumer run changed or exit is stale')
+    return {'systemdExitOnly': True, 'invocation': invocation, 'pid': pid}
 
 
 @dataclass(frozen=True)

@@ -295,11 +295,34 @@ def _read_receipt(path):
     return (before.st_dev, before.st_ino), json.loads(data)
 
 
-def check_bridge_receipts(container_id, bridge_hash, workers, paths, *, started, checked):
+def _live_bridge_run(container_id, inspect_hub):
+    node = inspect_hub(container_id)
+    state = node['State']
+    if (node['Id'] != container_id or state['Status'] != 'running' or state['Running'] is not True
+            or state['Paused'] is not False or state['Restarting'] is not False
+            or state.get('Health', {}).get('Status', 'healthy') != 'healthy'
+            or type(state['Pid']) is not int or state['Pid'] <= 1):
+        raise ValueError('bridge Hub unavailable')
+    unit = 'ops-agency-deliver.service'
+    fields = 'Id,InvocationID,MainPID,ActiveState,SubState,NeedDaemonReload'
+    lines = subprocess.check_output(['/usr/bin/systemctl', '--no-pager', 'show', unit, '--property=' + fields],
+                                    timeout=5, text=True, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'}).splitlines()
+    row = dict(line.split('=', 1) for line in lines)
+    if (len(lines) != len(row) or set(row) != set(fields.split(',')) or row['Id'] != unit
+            or row['ActiveState'] != 'active' or row['SubState'] != 'running' or row['NeedDaemonReload'] != 'no'
+            or not re.fullmatch('[0-9a-f]{32}', row['InvocationID']) or row['InvocationID'] == '0'*32
+            or not re.fullmatch('[1-9][0-9]*', row['MainPID']) or int(row['MainPID']) <= 1):
+        raise ValueError('delivery manager unavailable')
+    return (state['StartedAt'], state['Pid'],
+            dict(service=unit, invocation=row['InvocationID'], pid=int(row['MainPID'])))
+
+
+def check_bridge_receipts(container_id, bridge_hash, workers, paths, *, started, checked, inspect_hub):
     """Compare four independent checker results to an approved candidate.
 
     The host adapter supplies trusted per-unit results and a UTC observation
     window bounded by the candidate's latest start and the actual reread.
+    inspect_hub must return fresh local Docker inspect data for the full ID.
     This is never permission to stop a worker or activate its replacement.
     """
     def digest(value):
@@ -310,7 +333,9 @@ def check_bridge_receipts(container_id, bridge_hash, workers, paths, *, started,
             not all(digest(value) for value in workers.values()) or
             workers['binding-watch'] != workers['deliver']):
         raise ValueError('exact domestic Hub and four reviewed worker hashes required')
-    if (started.utcoffset() is None or checked.utcoffset() is None or started >= checked):
+    hub_start, hub_pid, manager = _live_bridge_run(container_id, inspect_hub)
+    if (started.utcoffset() is None or checked.utcoffset() is None
+            or not datetime.fromisoformat(hub_start) <= started < checked <= datetime.now(timezone.utc)):
         raise ValueError('invalid bridge verification window')
     seen_files, seen_times = set(), set()
     for role in BRIDGE_ROLES:
@@ -318,6 +343,14 @@ def check_bridge_receipts(container_id, bridge_hash, workers, paths, *, started,
         if not source or source in seen_files:
             raise ValueError('distinct receipt files required')
         seen_files.add(source)
+        if (receipt.get('handoffRole') != role or receipt.get('hubStartedAt') != hub_start
+                or type(receipt.get('hubPid')) is not int or receipt['hubPid'] != hub_pid):
+            raise ValueError(f'{role}: wrong role or Hub run')
+        if role == 'binding-watch':
+            if (receipt.get('deliveryRun') != manager or type(receipt['deliveryRun']['pid']) is not int):
+                raise ValueError('running delivery manager not verified')
+        elif 'deliveryRun' in receipt:
+            raise ValueError('expected a unit preflight, not the live manager check')
         if (receipt.get('bindingReady') is not True or receipt.get('storagePreviewReady') is not True
                 or 'error' in receipt or receipt.get('mode') != 'read-only'
                 or receipt.get('tenant') != TENANT or receipt.get('gateway') != GATEWAY
@@ -328,6 +361,8 @@ def check_bridge_receipts(container_id, bridge_hash, workers, paths, *, started,
         if (observed_at.utcoffset() is None or not started < observed_at <= checked or observed_at in seen_times):
             raise ValueError(f'{role}: stale or reused bridge receipt')
         seen_times.add(observed_at)
+    if _live_bridge_run(container_id, inspect_hub) != (hub_start, hub_pid, manager):
+        raise ValueError('bridge changed while reading receipts')
     return {'bridgeReceiptsChecked': len(seen_files), 'containerId': container_id}
 
 

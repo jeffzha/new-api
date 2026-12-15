@@ -171,29 +171,40 @@ class IntegratedTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == 'posix' and os.geteuid() == 0, 'Linux release file permissions')
     def test_hub_bridge_separate_versions_and_current_run_only(self):
-        start = datetime(2026, 12, 14, 10, tzinfo=timezone.utc)
+        start = datetime.now(timezone.utc) - timedelta(minutes=5)
         end = start + timedelta(minutes=4)
+        hub_start = (start - timedelta(seconds=10)).isoformat()
+        hub = dict(Id='a'*64, State=dict(StartedAt=hub_start, Pid=41, Status='running', Running=True,
+                                         Restarting=False, Paused=False))
+        manager = dict(service='ops-agency-deliver.service', pid=35, invocation='f'*32)
+        active = ('Id=ops-agency-deliver.service\nActiveState=active\nSubState=running\nMainPID=35\n'
+                  'NeedDaemonReload=no\nInvocationID=' + manager['invocation'] + '\n')
         versions = {'deliver': 'c'*64, 'binding-watch': 'c'*64, 'review': 'd'*64, 'project': 'e'*64}
         receipts = {role: (f'{role}.json', dict(mode='read-only', region='domestic-product',
                     bindingReady=True, storagePreviewReady=True, containerId='a'*64, bridgeSha256='b'*64,
                     workerSha256=version, tenant=route.TENANT, gateway=release.GATEWAY,
+                    handoffRole=role, hubStartedAt=hub_start, hubPid=41,
                     observedAt=(start + timedelta(seconds=i)).isoformat()))
                     for i, (role, version) in enumerate(versions.items(), 1)}
+        receipts['binding-watch'][1]['deliveryRun'] = manager
 
-        def verify(records):
-            with tempfile.TemporaryDirectory() as folder:
+        def verify(records, units=(active, active), nodes=(hub, hub)):
+            with tempfile.TemporaryDirectory() as folder, patch('integrated.subprocess.check_output', side_effect=units):
                 paths = {}
                 for role, (file, record) in records.items():
                     path = Path(folder).resolve() / file
                     paths[role] = path
                     path.write_text(json.dumps(record))
                     path.chmod(0o600)
-                return release.check_bridge_receipts('a'*64, 'b'*64, versions, paths, started=start, checked=end)
+                live = iter(nodes)
+                return release.check_bridge_receipts('a'*64, 'b'*64, versions, paths, started=start, checked=end,
+                                                     inspect_hub=lambda cid: next(live))
 
         self.assertEqual(verify(receipts)['bridgeReceiptsChecked'], 4)
         with self.assertRaises(ValueError):
             verify({k: v for k, v in receipts.items() if k != 'project'})
         for field, bad in [('tenant', 'other'), ('gateway', 'overseas'), ('containerId', '1'*64),
+                           ('hubStartedAt', start.isoformat()), ('hubPid', 42), ('handoffRole', 'review'),
                            ('workerSha256', versions['review']), ('bridgeSha256', '2'*64),
                            ('bindingReady', 1), ('storagePreviewReady', False), ('mode', 'write'),
                            ('observedAt', start.isoformat()), ('observedAt', (end + timedelta(seconds=1)).isoformat())]:
@@ -205,6 +216,22 @@ class IntegratedTest(unittest.TestCase):
                              (receipts['binding-watch'][0], receipts['deliver'][1])]:
             with self.assertRaises(ValueError):
                 verify(receipts | {'binding-watch': (file, record)})
+        # A second successful preflight has a unique file and timestamp and
+        # the same worker hash, but never checked the actual delivery process.
+        for changes in [dict(handoffRole='deliver'), dict(deliveryRun=manager | {'pid': 36}),
+                        dict(deliveryRun=manager | {'invocation': '1'*32}), {}]:
+            changed = copy.deepcopy(receipts)
+            live = changed['binding-watch'][1]
+            del live['deliveryRun']
+            live.update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                verify(changed)
+        for unit in [active.replace('35', '36'), active.replace('f'*32, '1'*32), active.replace('=no', '=yes'),
+                     active.replace('=active', '=inactive'), active + 'MainPID=35\n']:
+            with self.subTest(unit=unit), self.assertRaises(ValueError):
+                verify(receipts, units=(active, unit))
+        with self.assertRaises(ValueError):
+            verify(receipts, nodes=(hub, hub | {'State': hub['State'] | {'Pid': 42}}))
 
     def test_paired_routes_preserve_ordinary_traffic_and_require_exact_prior(self):
         ordinary = {'handle': [{'handler': 'reverse_proxy', 'upstreams': [{'dial': s+':8765'} for s in SLOTS]}]}

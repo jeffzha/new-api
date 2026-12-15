@@ -174,6 +174,26 @@ class LegacyHubRun:
                 raise ValueError('legacy domestic Hub role mismatch')
         if any('HANDOFF_DIR' in s.partition('=')[0] for s in env):
             raise ValueError('use the native drain protocol for handoff-aware Hubs')
+        if 'ExecIDs' not in node or node['ExecIDs'] not in (None, []):
+            raise ValueError('legacy Hub Docker exec state missing or busy')
+
+
+def _check_private_processes(init, hub):
+    # docker exec normally has a parent outside the container, not docker-init.
+    # Inspect the container's own procfs from the host, without an exec probe.
+    root = Path(f'/proc/{init}/root/proc')
+    pids = [p for p in root.iterdir() if p.name.isdecimal()]
+    if len(pids) != 2:
+        raise ValueError('unexpected legacy Hub namespace processes')
+    for pid in (init, hub):
+        proc = Path(f'/proc/{pid}')
+        ns_pid = next((line.split()[-1] for line in (proc / 'status').read_text().splitlines()
+                       if line.startswith('NSpid:')), '')
+        local = root / ns_pid
+        if ((pid == init) != (ns_pid == '1') or local not in pids
+                or not (local / 'ns/pid').samefile(proc / 'ns/pid')
+                or not (local / 'exe').samefile(proc / 'exe')):
+            raise ValueError('legacy Hub procfs does not match pinned processes')
 
 
 @contextmanager
@@ -182,6 +202,7 @@ def observe_legacy_exit(run, inspect_name):
 
     Under the host release lock, pass a fresh Docker inspect by name. This
     only witnesses physical exit; it cannot authorize a stop or prove drain.
+    Call verify.before_exit() after independently draining all bridge callers.
     """
     run.check(inspect_name(run.name), True)
     init, hub = run.init_pid, run.hub_pid
@@ -203,18 +224,32 @@ def observe_legacy_exit(run, inspect_name):
         def check_pair():
             children = [int(n) for path in Path(f'/proc/{init}/task').glob('*/children')
                         for n in path.read_text().split()]
-            if (children != [hub] or not os.path.samefile(f'/proc/{init}/ns/pid', f'/proc/{hub}/ns/pid')
+            if (len(fds) != 2 or children != [hub] or not os.path.samefile(f'/proc/{init}/ns/pid', f'/proc/{hub}/ns/pid')
                     or os.path.samefile(f'/proc/{init}/ns/pid', '/proc/self/ns/pid') or poller.poll(0)):
                 raise ValueError('expected a live private init/Hub process pair')
+            _check_private_processes(init, hub)
 
-        check_pair()
-        run.check(inspect_name(run.name), True)
-        check_pair()
+        def live_check():
+            check_pair()
+            run.check(inspect_name(run.name), True)
+            check_pair()
+
+        live_check()
         pinned = datetime.now(timezone.utc)
         if not datetime.fromisoformat(run.started) < pinned:
             raise ValueError('invalid predecessor start time')
 
+        checked = None
+
+        def before_exit():
+            nonlocal checked
+            checked = None
+            live_check()
+            checked = datetime.now(timezone.utc)
+
         def verify():
+            if checked is None:
+                raise ValueError('missing final live predecessor check')
             events = poller.poll(0)
             exited = {fd for fd, flags in events if flags & select.POLLIN
                       and not flags & (select.POLLERR | select.POLLNVAL)}
@@ -223,11 +258,12 @@ def observe_legacy_exit(run, inspect_name):
             node = inspect_name(run.name)
             run.check(node, False)
             finished = node['State']['FinishedAt']
-            if not pinned < datetime.fromisoformat(finished) <= datetime.now(timezone.utc):
+            if not pinned <= checked < datetime.fromisoformat(finished) <= datetime.now(timezone.utc):
                 raise ValueError('exit outside observation window')
             return {'containerId': run.container_id, 'started': run.started, 'finished': finished,
-                    'initPid': init, 'hubPid': hub, 'physicalExitOnly': True}
+                    'initPid': init, 'hubPid': hub, 'checked': checked.isoformat(), 'physicalExitOnly': True}
 
+        verify.before_exit = before_exit
         yield verify
 
 

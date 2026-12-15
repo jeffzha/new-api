@@ -91,7 +91,7 @@ class IntegratedTest(unittest.TestCase):
     def test_legacy_exit_rejects_wrong_slot_restart_and_abnormal_exit(self):
         run = release.LegacyHubRun('cn-agency-legacy-worker', 'a'*64, 'sha256:'+'b'*64,
                                    '2026-12-10T02:38:52.515513263Z', 0, 101, 102, 'c'*64, 'd'*64)
-        node = dict(Id=run.container_id, Name='/'+run.name, Image=run.image, RestartCount=0,
+        node = dict(Id=run.container_id, Name='/'+run.name, Image=run.image, RestartCount=0, ExecIDs=None,
                     Config=dict(Env=['OPS_GATEWAY_ID=gateway-production', 'AGENCY_HUB_INSTANCE_ID='+run.name,
                                      'AGENCY_HUB_BACKGROUND_DISABLED=false']),
                     HostConfig=dict(Init=True, AutoRemove=False, RestartPolicy={'Name': 'no'}),
@@ -101,7 +101,11 @@ class IntegratedTest(unittest.TestCase):
             if not running:
                 node['State'].update(Status='exited', Running=False, Pid=0)
             run.check(node, running)
+            run.check(node | {'ExecIDs': []}, running)
+            with self.assertRaisesRegex(ValueError, 'Docker exec'):
+                run.check({k: v for k, v in node.items() if k != 'ExecIDs'}, running)
             for changes in [dict(Name='/replacement'), dict(Id='1'*64), dict(Image='sha256:'+'2'*64),
+                            dict(ExecIDs=['f'*64]), dict(ExecIDs=''),
                             dict(RestartCount=1), dict(Config=dict(Env=node['Config']['Env']+['OPS_GATEWAY_ID=foreign'])),
                             dict(Config=dict(Env=node['Config']['Env']+['AGENCY_HUB_HANDOFF_DIR=/new'])),
                             dict(HostConfig=node['HostConfig'] | {'RestartPolicy': {'Name': 'unless-stopped'}})]:

@@ -122,6 +122,30 @@ func TestResponsesRequestToChatCompletionsRequestMultimodalInput(t *testing.T) {
 	assert.Equal(t, "https://example.test/v.mp4", parts[4].GetVideoUrl().Url)
 }
 
+func TestResponsesImagesUseChatWireFormat(t *testing.T) {
+	got, err := ResponsesRequestToChatCompletionsRequest(&dto.OpenAIResponsesRequest{
+		Model: "deepseek-flash",
+		Input: json.RawMessage(`[{"role":"user","content":[
+			{"type":"input_text","text":"compare"},
+			{"type":"input_image","image_url":"data:image/png;base64,AQID"},
+			{"type":"input_image","image_url":"https://example.test/a.png","detail":"low"},
+			{"type":"input_image","image_url":{"url":"https://example.test/b.png","detail":"high"}},
+			{"type":"input_image","file_id":"file_1"}
+		]}]`),
+	})
+	require.NoError(t, err)
+	// ParseContent accepts both strings and objects; strict Chat APIs require objects.
+	encoded, err := kitutil.Marshal(got)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[
+		{"type":"text","text":"compare"},
+		{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}},
+		{"type":"image_url","image_url":{"url":"https://example.test/a.png","detail":"low"}},
+		{"type":"image_url","image_url":{"url":"https://example.test/b.png","detail":"high"}},
+		{"type":"image_url","image_url":{"file_id":"file_1"}}
+	]`, gjson.GetBytes(encoded, "messages.0.content").Raw)
+}
+
 func TestResponsesRequestToChatCompletionsRequestAssistantTextAndFunctionCallCoexist(t *testing.T) {
 	got, err := ResponsesRequestToChatCompletionsRequest(&dto.OpenAIResponsesRequest{
 		Model: "gpt-test",

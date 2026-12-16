@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,7 +57,75 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 	default:
 		return nil, fmt.Errorf("unsupported relay format: %s", format)
 	}
+	if err == nil {
+		err = ValidateChannelInput(common.GetContextKeyInt(c, constant.ContextKeyChannelType), request)
+	}
 	return request, err
+}
+
+var errDeepSeekInputAudio = errors.New("DeepSeek does not support input_audio; transcribe the audio first or use an audio-capable model")
+
+// ValidateChannelInput runs before billing and again if a retry selects another provider.
+func ValidateChannelInput(channelType int, request dto.Request) error {
+	if channelType != constant.ChannelTypeDeepSeek {
+		return nil
+	}
+	switch req := request.(type) {
+	case *dto.GeneralOpenAIRequest:
+		for _, message := range req.Messages {
+			if hasInputAudio(message.Content) {
+				return errDeepSeekInputAudio
+			}
+		}
+	case *dto.ClaudeRequest:
+		for _, message := range req.Messages {
+			if hasInputAudio(message.Content) {
+				return errDeepSeekInputAudio
+			}
+		}
+	case *dto.OpenAIResponsesRequest:
+		if responsesHaveInputAudio(req.Input) {
+			return errDeepSeekInputAudio
+		}
+	case *dto.OpenAIResponsesCompactionRequest:
+		if responsesHaveInputAudio(req.Input) {
+			return errDeepSeekInputAudio
+		}
+	}
+	return nil
+}
+
+func hasInputAudio(content any) bool {
+	parts, _ := content.([]any)
+	for _, part := range parts {
+		block, _ := part.(map[string]any)
+		kind, _ := block["type"].(string)
+		if strings.TrimSpace(kind) == dto.ContentTypeInputAudio {
+			return true
+		}
+	}
+	return false
+}
+
+func responsesHaveInputAudio(input []byte) bool {
+	if common.GetJsonType(input) != "array" {
+		return false
+	}
+	// Avoid decoding large image histories unless the type may be present, including Unicode escapes.
+	if !bytes.Contains(input, []byte(dto.ContentTypeInputAudio)) && !bytes.Contains(input, []byte(`\u`)) {
+		return false
+	}
+	var items []map[string]any
+	if err := common.Unmarshal(input, &items); err != nil {
+		return false
+	}
+	for _, item := range items {
+		kind, _ := item["type"].(string)
+		if strings.TrimSpace(kind) == dto.ContentTypeInputAudio || hasInputAudio(item["content"]) || hasInputAudio(item["output"]) {
+			return true
+		}
+	}
+	return false
 }
 
 func GetAndValidAudioRequest(c *gin.Context, relayMode int) (*dto.AudioRequest, error) {

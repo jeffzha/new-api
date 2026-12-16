@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
@@ -47,6 +48,77 @@ func TestRelayRejectsVideoOnTextEndpointBeforeBilling(t *testing.T) {
 			assert.Contains(t, response.Error.Message, "POST /v1/videos")
 			assert.Contains(t, response.Error.Message, tc.path)
 			assert.NotContains(t, response.Error.Message, "expr")
+		})
+	}
+}
+
+func TestRelayRejectsDeepSeekAudioBeforeBilling(t *testing.T) {
+	t.Setenv("FEISHU_ALERT_WEBHOOK_URL", "")
+	const audio = `{"type":"input_audio","input_audio":{"data":"AQID","format":"wav"}}`
+	const history = `{"model":"deepseek-v4-pro","messages":[{"role":"user","content":[{"type":"text","text":"listen"},` + audio + `]},{"role":"user","content":"again"}]}`
+	for _, tc := range []struct {
+		name   string
+		path   string
+		format types.RelayFormat
+		body   string
+	}{
+		{"chat history", "/v1/chat/completions", types.RelayFormatOpenAI, history},
+		{"claude history", "/v1/messages", types.RelayFormatClaude, history},
+		{"streaming responses", "/v1/responses", types.RelayFormatOpenAIResponses,
+			`{"model":"deepseek-v4.1-flash","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"listen"},` + audio + `]}]}`},
+		{"responses item", "/v1/responses", types.RelayFormatOpenAIResponses,
+			`{"model":"deepseek-v4.1-flash","input":[` + audio + `]}`},
+		{"escaped type", "/v1/responses", types.RelayFormatOpenAIResponses,
+			`{"model":"deepseek-v4.1-flash","input":[{"role":"user","content":[{"type":"input\u005faudio","data":"AQID"}]}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			common.SetContextKey(ctx, constant.ContextKeyChannelType, constant.ChannelTypeDeepSeek)
+			defer common.CleanupBodyStorage(ctx)
+			Relay(ctx, tc.format)
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			var response struct {
+				Error types.OpenAIError `json:"error"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			if tc.format != types.RelayFormatClaude {
+				assert.Equal(t, "invalid_request", response.Error.Code)
+			}
+			assert.Contains(t, response.Error.Message, "DeepSeek does not support input_audio")
+			assert.Contains(t, response.Error.Message, "transcribe")
+			assert.NotContains(t, recorder.Body.String(), "AQID")
+		})
+	}
+}
+
+func TestRelayInputAudioValidationScope(t *testing.T) {
+	const audio = `[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AQID","format":"wav"}}]}]`
+	for _, tc := range []struct {
+		path    string
+		format  types.RelayFormat
+		channel int
+		body    string
+	}{
+		{"/v1/responses", types.RelayFormatOpenAIResponses, constant.ChannelTypeDeepSeek,
+			`{"model":"deepseek-v4.1-flash","input":[{"role":"user","content":[{"type":"input_text","text":"explain input_audio"},{"type":"input_image","image_url":"data:image/png;base64,AQID"}]}]}`},
+		{"/v1/chat/completions", types.RelayFormatOpenAI, constant.ChannelTypeOpenAI, `{"model":"gpt-audio","messages":` + audio + `}`},
+		{"/v1/responses", types.RelayFormatOpenAIResponses, constant.ChannelTypeOpenAI, `{"model":"audio-test","input":` + audio + `}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			common.SetContextKey(ctx, constant.ContextKeyChannelType, tc.channel)
+			defer common.CleanupBodyStorage(ctx)
+			request, err := helper.GetAndValidateRequest(ctx, tc.format)
+			require.NoError(t, err)
+			if tc.channel == constant.ChannelTypeOpenAI {
+				// A later retry must validate the same request against the newly selected channel.
+				assert.ErrorContains(t, helper.ValidateChannelInput(constant.ChannelTypeDeepSeek, request), "input_audio")
+			}
 		})
 	}
 }

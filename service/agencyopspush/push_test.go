@@ -1,9 +1,11 @@
 package agencyopspush
 
 import (
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -994,6 +996,68 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			t.Log(fmt.Sprintf("verified %s %s", dialect, version))
 		})
 	}
+}
+
+func TestPriceBatchNegotiationAndPlainRetry(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "prices.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	defer pool.Close()
+	require.NoError(t, db.AutoMigrate(&model.AgencyOpsEvent{}, &model.AgencyOpsSenderLease{}))
+	t.Setenv("OPS_DISTRIBUTOR_PRICE_GZIP_GATEWAY", "test-cn")
+	requests := make(chan [2]string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		encoding := r.Header.Get("Content-Encoding")
+		var input io.Reader = r.Body
+		if encoding == "gzip" {
+			z, err := gzip.NewReader(input)
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer z.Close()
+			input = z
+		}
+		data, err := io.ReadAll(input)
+		assert.NoError(t, err)
+		requests <- [2]string{encoding, string(data)}
+		if encoding != "" {
+			assert.Less(t, r.ContentLength, int64(len(data)))
+			w.WriteHeader(400) // an older slot during a rollout
+			return
+		}
+		w.Header().Set("X-Distributor-Accept-Encoding", "gzip")
+		_, _ = io.WriteString(w, `{"data":{"durable":true,"accepted":["a","b","c","d"]}}`)
+	}))
+	defer server.Close()
+	s, err := New(db, server.URL, "test-cn", "fixture")
+	require.NoError(t, err)
+	now := time.Now()
+	s.Now = func() time.Time { return now }
+	queue := func(id, kind string) {
+		payload := fmt.Sprintf(`{"kind":%q,"eventId":%q,"objectId":1,"revision":1,"record":{"id":1,"policy_json":%q}}`, kind, id, strings.Repeat("price", 300))
+		require.NoError(t, db.Create(&model.AgencyOpsEvent{EventID: id, Payload: model.AgencyOpsPayload(payload), Status: "queued"}).Error)
+	}
+	step := func(encoding string) string {
+		_, err := s.Step(t.Context())
+		require.NoError(t, err)
+		require.Len(t, requests, 1)
+		r := <-requests
+		require.Equal(t, encoding, r[0])
+		return r[1]
+	}
+	queue("a", "prices")
+	step("")
+	queue("b", "prices")
+	batch := step("gzip")
+	now = now.Add(5 * time.Second)
+	require.Equal(t, batch, step(""))
+	queue("c", "prices")
+	queue("d", "audit")
+	step("")
+	var n int64
+	require.NoError(t, db.Model(&model.AgencyOpsEvent{}).Where("status = ?", "delivered").Count(&n).Error)
+	assert.EqualValues(t, 4, n)
 }
 
 func TestHubDrainCompletesDurableAck(t *testing.T) {

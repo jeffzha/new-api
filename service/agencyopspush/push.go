@@ -3,6 +3,7 @@ package agencyopspush
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -32,6 +34,8 @@ type Sender struct {
 	Owner             string
 	FlushStats        bool
 	FlushStates       bool
+	priceGzip         bool
+	peerGzip          atomic.Bool
 }
 
 func New(db *gorm.DB, base, gateway, key string) (*Sender, error) {
@@ -54,6 +58,7 @@ func New(db *gorm.DB, base, gateway, key string) (*Sender, error) {
 		}
 	}
 	return &Sender{DB: db, URL: strings.TrimRight(base, "/"), Gateway: gateway, Key: key, Now: time.Now, Owner: common.NewRequestId(), FlushStats: flushStats, FlushStates: flushStates,
+		priceGzip: os.Getenv("OPS_DISTRIBUTOR_PRICE_GZIP_GATEWAY") == gateway,
 		Client: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			MaxConnsPerHost: 1, MaxIdleConnsPerHost: 1, IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: time.Second,
@@ -195,6 +200,20 @@ func (s *Sender) claimLease(tx *gorm.DB, now int64) (bool, error) {
 // retains its ID on retry, including after a successful receive with a lost ACK.
 func (s *Sender) Step(ctx context.Context) (time.Duration, error) {
 	return s.step(ctx, false)
+}
+
+// Keep mixed batches and every redelivery byte-for-byte compatible with old receivers.
+func priceBatch(events []model.AgencyOpsEvent) bool {
+	for _, row := range events {
+		var event struct {
+			Kind string `json:"kind"`
+		}
+		if row.Attempts != 1 || common.Unmarshal([]byte(row.Payload), &event) != nil ||
+			(event.Kind != "priceItems" && event.Kind != "prices" && event.Kind != "platformPrices") {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
@@ -374,14 +393,29 @@ func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 		body.WriteString(string(row.Payload))
 	}
 	body.WriteString(`]}`)
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL+path, &body)
+	var compressed bytes.Buffer
+	wire := &body
+	if s.priceGzip && s.peerGzip.Load() && body.Len() >= 1024 && body.Len() <= 512<<10 && priceBatch(leased) {
+		z, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+		if err == nil {
+			_, writeErr := z.Write(body.Bytes())
+			if z.Close() == nil && writeErr == nil && compressed.Len() < body.Len() {
+				wire = &compressed
+			}
+		}
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.URL+path, wire)
 	if err != nil {
 		return 30 * time.Second, err
 	}
 	request.Header.Set("Content-Type", "application/json")
+	if wire == &compressed {
+		request.Header.Set("Content-Encoding", "gzip")
+	}
 	request.Header.Set("X-Gateway-Id", s.Gateway)
 	request.Header.Set("X-Gateway-Key", s.Key)
 	response, sendErr := s.Client.Do(request)
+	s.peerGzip.Store(false)
 	ack := map[string]bool{}
 	invalid := false
 	if sendErr == nil {
@@ -395,11 +429,14 @@ func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 			} `json:"data"`
 		}
 		if response.StatusCode == 200 && readErr == nil && len(raw) <= 65536 && common.Unmarshal(raw, &receipt) == nil && receipt.Data.Durable {
+			s.peerGzip.Store(response.Header.Get("X-Distributor-Accept-Encoding") == "gzip")
 			for _, id := range append(receipt.Data.Accepted, receipt.Data.Duplicates...) {
 				ack[id] = true
 			}
 		}
-		invalid = response.StatusCode == 409 || response.StatusCode == 400 || response.StatusCode == 413
+		// An older slot may reject the encoding during a rollout. Retry on
+		// the existing schedule in plain JSON before isolating any event.
+		invalid = wire == &body && (response.StatusCode == 409 || response.StatusCode == 400 || response.StatusCode == 413)
 	}
 	err = s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, row := range leased {

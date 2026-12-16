@@ -114,26 +114,23 @@ def operator_binding(inspect, pins, *, tenant, identity, directory, guard):
     if (set(pins) != set(ROLES) or len({v[0] for v in pins.values()}) != 3 or
             any(len(v) != 2 or not all(re.fullmatch('[0-9a-f]{64}', s) for s in v) for v in pins.values())):
         raise ValueError('pin three distinct Gateway IDs and their approved binaries')
+    reviewed = tuple((pins[role][0], pins[role][1]) for role in ROLES)
     mark = _directory(directory)
     peers = []
-    for role in ROLES:
+    for cid, binary in reviewed:
         guard()
-        cid, binary = pins[role]
         node = inspect(cid)
         if node['Id'] != cid:
             raise ValueError('changed Gateway slot')
         peer = _producer(node, directory, scope, binary)
         peers.append((peer, node['State']['StartedAt'], node['RestartCount'], node['State']['Pid']))
-    for role, (peer, start, restarts, init_pid) in zip(ROLES, peers):
+    for (cid, binary), (peer, start, restarts, init_pid) in zip(reviewed, peers):
         guard()
-        cid, _ = pins[role]
         node = inspect(cid)
-        pid, ticks = peer.split(':')
+        # An exec can change the running binary without changing PID or start time.
         if (node['Id'] != cid or node['State']['StartedAt'] != start or node['RestartCount'] != restarts
-                or node['State']['Health']['Status'] != 'healthy' or node['State']['Status'] != 'running'
-                or node['State']['Pid'] != init_pid or node['State']['Paused'] or node['State']['Restarting']
-                or (Path('/proc') / pid / 'stat').read_text().rsplit(') ', 1)[1].split()[19] != ticks):
-            raise ValueError('Gateway restarted during review')
+                or node['State']['Pid'] != init_pid or _producer(node, directory, scope, binary) != peer):
+            raise ValueError('Gateway changed during review')
     guard()
     if mark != _directory(directory) or len(set(p[0] for p in peers)) != 3:
         raise ValueError('changed directory or duplicate producer')

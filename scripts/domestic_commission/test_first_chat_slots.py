@@ -1,3 +1,4 @@
+import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -48,3 +49,46 @@ class FirstChatSlotsTest(unittest.TestCase):
         (directory / 'first.sock').touch()
         with self.assertRaises(ValueError):
             slots.prepare(self.nodes, **self.options)
+
+    def test_binding_rechecks_all_slots_even_without_a_container_restart(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as private:
+            proc = Path(private)
+            pins = {}
+            directory = self.options['directory']
+            for pid, role in enumerate(slots.ROLES, 10):
+                root = proc / str(pid)
+                (root / 'root/run').mkdir(parents=True)
+                (root / 'root' / slots.TARGET[1:]).symlink_to(directory)
+                (root / 'status').write_text(f'Uid:\t0\t{os.geteuid()}\t0\t0\n')
+                (root / 'stat').write_text(f'{pid} (gateway) S ' + '0 ' * 18 + '701\n')
+                (root / 'exe').write_bytes(role.encode())
+                pins[role] = (f'{pid:064x}', hashlib.sha256(role.encode()).hexdigest())
+
+            def fake_path(p):
+                return proc if str(p) == '/proc' else Path(p)
+
+            def check(change):
+                seen = []
+
+                def inspect(cid):
+                    pid = int(cid, 16)
+                    seen.append(pid)
+                    env = self.nodes['blue'][0] | {slots.SCOPE: '7:8:9', slots.DIRECTORY: slots.TARGET}
+                    mount = dict(Type='bind', Source=str(directory), Destination=slots.TARGET, RW=False)
+                    if pid == 11 and seen.count(pid) == 2:
+                        change(proc / str(pid), env, mount)
+                    return dict(Id=cid, State=dict(Pid=pid, Status='running', Health={'Status': 'healthy'},
+                                StartedAt='unchanged', Restarting=False, Paused=False), RestartCount=0,
+                                Config=dict(Entrypoint=['/new-api'], Env=[f'{k}={v}' for k, v in env.items()]),
+                                HostConfig={}, Mounts=[mount])
+
+                with patch.object(slots, 'Path', fake_path):
+                    return slots.operator_binding(inspect, pins, guard=lambda: None, **self.options)
+
+            self.assertEqual(check(lambda *_: None)[slots.PRODUCERS], '10:701,11:701,12:701')
+            with self.assertRaisesRegex(ValueError, 'read-only'):
+                check(lambda _, env, mount: mount.update(RW=True))
+            with self.assertRaisesRegex(ValueError, 'scope'):
+                check(lambda _, env, mount: env.update({slots.SCOPE: '7:8:10'}))
+            with self.assertRaisesRegex(ValueError, 'executable'):
+                check(lambda root, *_: (root / 'exe').write_bytes(b'replaced'))

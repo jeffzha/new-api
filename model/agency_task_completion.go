@@ -62,6 +62,12 @@ func agencyTaskFrozenBasis(tx *gorm.DB, task *Task) (AgencyBillingJournal, Agenc
 // The provider call has already finished; no network operation runs under the
 // task/financial transaction. Failure leaves the prior task status pollable.
 func CompleteAgencyTask(observed *Task, expectedStatus TaskStatus, totalTokens int64) (*AgencyTaskCompletionResult, error) {
+	return CompleteAgencyTaskWithUsage(observed, expectedStatus, totalTokens, nil)
+}
+
+// CompleteAgencyTaskWithUsage receives only the adaptor's validated terminal
+// facts. Prices and customer identity are always read from locked storage.
+func CompleteAgencyTaskWithUsage(observed *Task, expectedStatus TaskStatus, totalTokens int64, facts map[string]any) (*AgencyTaskCompletionResult, error) {
 	if observed == nil || observed.ID <= 0 || (observed.Status != TaskStatusSuccess && observed.Status != TaskStatusFailure) {
 		return nil, ErrAgencyChargeConflict
 	}
@@ -108,6 +114,16 @@ func CompleteAgencyTask(observed *Task, expectedStatus TaskStatus, totalTokens i
 			return err
 		}
 		result.PreConsumedQuota = task.Quota
+		if task.CNBillingKey != "" {
+			return ErrAgencyChargeConflict
+		}
+		if task.Status != observed.Status && task.PrivateData.BillingContext != nil && task.PrivateData.BillingContext.TieredSnapshot != nil {
+			// Persist the poll result and the charge in one transaction. Keep the
+			// price, quota and owner from the locked task, never from the poller.
+			task.PrivateData.PluginState = observed.PrivateData.PluginState
+			task.PrivateData.OpsUsage, task.OpsUsagePending = observed.PrivateData.OpsUsage, observed.OpsUsagePending
+			task.SubmitTime = observed.SubmitTime
+		}
 		task.Status, task.Progress = observed.Status, observed.Progress
 		task.StartTime, task.FinishTime = observed.StartTime, observed.FinishTime
 		task.FailReason, task.Data = observed.FailReason, observed.Data
@@ -135,6 +151,11 @@ func CompleteAgencyTask(observed *Task, expectedStatus TaskStatus, totalTokens i
 				// Validate against the authoritative receipt that finalized it.
 				totalTokens = pendingReceipt.TotalTokens
 			}
+			if task.Status == TaskStatusSuccess {
+				if err := resolveAgencyTaskExpression(&task, &basis, pricing, &totalTokens, facts); err != nil {
+					return err
+				}
+			}
 			event, err := AgencyTaskFinalCharge(basis, pricing, totalTokens, task.Status == TaskStatusFailure)
 			if err != nil {
 				return err
@@ -146,9 +167,13 @@ func CompleteAgencyTask(observed *Task, expectedStatus TaskStatus, totalTokens i
 			result.Changed, result.TokenKey = changed, tokenKey
 			result.FinancialFinal = committed.FinancialFinal
 			result.QuotaDelta = task.Quota - result.PreConsumedQuota
+			if !changed && basis.Mode == "tiered_expr" {
+				// Do not replace the winning provider facts on duplicate callbacks.
+				return tx.First(&result.Task, task.ID).Error
+			}
 		}
 		updated := tx.Model(&Task{}).Where("id = ? AND status = ?", task.ID, expectedStatus).
-			Select("status", "progress", "start_time", "finish_time", "fail_reason", "data", "private_data", "quota", "billing_reconciliation_pending").Updates(&task)
+			Select("status", "progress", "submit_time", "ops_usage_pending", "start_time", "finish_time", "fail_reason", "data", "private_data", "quota", "billing_reconciliation_pending").Updates(&task)
 		if updated.Error != nil {
 			return updated.Error
 		}
@@ -218,7 +243,7 @@ func MarkAgencyTaskReconcileRequired(task *Task, reason string) error {
 		return ErrAgencyChargeConflict
 	}
 	switch reason {
-	case "task_timeout", "channel_unavailable", "provider_response_unknown", "final_usage_pending", "terminal_settlement_failed", "terminal_conflict":
+	case "task_timeout", "channel_unavailable", "provider_response_unknown", "final_usage_pending", "terminal_settlement_failed", "terminal_conflict", "expression_usage_invalid":
 	default:
 		reason = "terminal_settlement_failed"
 	}
@@ -301,7 +326,28 @@ func SettleAgencyTaskAtChargedQuota(task *Task, finalQuota int64) error {
 		if err := common.UnmarshalJsonStr(journal.PricingSnapshot, &snapshot); err != nil {
 			return err
 		}
-		event, err := agencyTaskChargedQuotaEvent(bc, snapshot, finalQuota)
+		// Legacy recovery may only confirm an unchanged parameter-priced
+		// reservation. Missing actual video tokens must never finalize an estimate.
+		var event agencycontract.BillingEvent
+		if snap := bc.TieredSnapshot; snap != nil && snap.TaskUsageBilling {
+			basis, basisErr := agencyChargeFrozenTaskBasis(journal.BillingBasis)
+			if basisErr != nil {
+				return basisErr
+			}
+			if basis.Mode != "tiered_expr" && !(basis.Mode == "tokens" && basis.ModelRatio == 0) {
+				return ErrAgencyTaskExpression
+			}
+			tokens := task.PrivateData.SettledTokens
+			if err := resolveAgencyTaskExpression(task, &basis, snapshot, &tokens, nil); err != nil {
+				return err
+			}
+			event, err = AgencyTaskFinalCharge(basis, snapshot, tokens, false)
+			if err != nil || event.ChargedTotalQuota != finalQuota {
+				return ErrAgencyChargeConflict
+			}
+		} else {
+			event, err = agencyTaskChargedQuotaEvent(bc, snapshot, finalQuota)
+		}
 		if err != nil {
 			return err
 		}

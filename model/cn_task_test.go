@@ -13,6 +13,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -338,6 +339,37 @@ func TestCNTaskAcrossDialects(t *testing.T) {
 					}
 				}
 			}
+			t.Run("terminal_usage_preserves_frozen_price", func(t *testing.T) {
+				task, row := prepare(t, "actual-facts", TaskBillingSourceWallet, 100)
+				accept(t, task)
+				snap := &billingexpr.BillingSnapshot{ExprHash: "frozen-hash", GroupRatio: .8, EstimatedTier: "high", UsageFacts: map[string]any{"resolution": "1080p"}}
+				task.PrivateData.BillingContext.TieredSnapshot = snap
+				require.NoError(t, task.Insert())
+				task.Status = TaskStatusSuccess
+				target := 60
+				task.PrepareCNFinancialTerminal(&target, "")
+				snap = task.PrivateData.BillingContext.TieredSnapshot
+				snap.ExprHash = "other-hash"
+				_, err := task.UpdateWithStatus(TaskStatusSubmitted)
+				require.ErrorIs(t, err, ErrCNConflict)
+				snap.ExprHash = "frozen-hash"
+				snap.GroupRatio = 1
+				snap.UsageFacts = map[string]any{"resolution": "720p", "tokens": 40.0}
+				snap.EstimatedTier = "low"
+				task.PrivateData.SettledTokens = 40
+				won, err := task.UpdateWithStatus(TaskStatusSubmitted)
+				require.NoError(t, err)
+				require.True(t, won)
+				require.NoError(t, CompleteCNTaskIntent(context.Background(), db, row.Key))
+				var stored Task
+				require.NoError(t, db.First(&stored, task.ID).Error)
+				saved := stored.PrivateData.BillingContext.TieredSnapshot
+				require.Equal(t, .8, saved.GroupRatio)
+				require.Equal(t, "low", saved.EstimatedTier)
+				require.Equal(t, "720p", saved.UsageFacts["resolution"])
+				require.EqualValues(t, 40, stored.PrivateData.SettledTokens)
+				check(t, &stored, 60, 60, 1)
+			})
 			t.Run("initial_correction_final_and_guards", func(t *testing.T) {
 				task, row := prepare(t, "correct", TaskBillingSourceWallet, 100)
 				_, err := ReserveCNWallet(row.RequestID, task.UserId, 100, true)

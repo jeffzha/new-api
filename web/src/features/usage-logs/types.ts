@@ -276,6 +276,9 @@ export interface LogStatistics {
   ops_fee?: {
     amount: string
     currency: string
+    net_amount?: string
+    net_confirmed?: number
+    net_pending?: number
     confirmed: number
     pending: number
   } | null

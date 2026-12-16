@@ -400,6 +400,12 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 			}
 			prepareOpsTaskUsage(task, ch.Type, task.Data)
 			PrepareCNTaskTerminal(adaptor, task, &responseItem.TaskInfo)
+			if isAgencyExpressionTask(task) && model.IsAgencyDurableUser(task.UserId) {
+				if err := completeAgencyTaskBilling(ctx, task, snap.Status, int64(responseItem.TaskInfo.TotalTokens), responseItem.TaskInfo.UsageFacts); err != nil {
+					logger.LogError(ctx, "batch agency task settlement failed: "+err.Error())
+				}
+				continue
+			}
 		}
 		won, updateErr := task.UpdateWithStatus(snap.Status)
 		if updateErr != nil {
@@ -692,6 +698,9 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	if isDone && snap.Status != task.Status {
 		PrepareCNTaskTerminal(adaptor, task, taskResult)
 		prepareOpsTaskUsage(task, ch.Type, opsResponseBody)
+		if managed && isAgencyExpressionTask(task) {
+			return completeAgencyTaskBilling(ctx, task, snap.Status, int64(taskResult.TotalTokens), taskResult.UsageFacts)
+		}
 		won, err := task.UpdateWithStatus(snap.Status)
 		if err != nil {
 			logger.LogError(ctx, fmt.Sprintf("UpdateWithStatus failed for task %s: %s", task.TaskID, err.Error()))
@@ -713,7 +722,7 @@ func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *
 	}
 
 	if shouldFinalizeBilling && managed {
-		if err := completeAgencyTaskBilling(ctx, task, task.Status, int64(taskResult.TotalTokens)); err != nil {
+		if err := completeAgencyTaskBilling(ctx, task, task.Status, int64(taskResult.TotalTokens), taskResult.UsageFacts); err != nil {
 			return err
 		}
 		return nil
@@ -953,7 +962,7 @@ func failTaskFromPoll(ctx context.Context, adaptor TaskPollingAdaptor, task *mod
 	if model.IsAgencyDurableUser(task.UserId) {
 		// An explicit terminal failure is safe to finalize, but if settlement
 		// itself cannot commit the journal, retain the reservation for retry.
-		return completeAgencyTaskBilling(ctx, task, model.TaskStatusFailure, 0)
+		return completeAgencyTaskBilling(ctx, task, model.TaskStatusFailure, 0, nil)
 	}
 	billingSettled := settleTaskBillingOnComplete(ctx, adaptor, task, taskResult)
 	if !billingSettled && task.Quota != 0 {

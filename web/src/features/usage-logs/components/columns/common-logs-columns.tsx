@@ -888,10 +888,10 @@ export function useCommonLogsColumns(
     )
     columns.splice(costIndex, 1, {
       id: 'ops_fee',
-      header: t('Cost'),
+      header: t('Net charged'),
       cell: ({ row }) =>
         row.original.type === 2 ? (
-          <OpsFeeCell fee={row.original.ops_fee} />
+          <OpsFeeCell fee={row.original.ops_fee} labelQuote />
         ) : null,
       size: 180,
     })

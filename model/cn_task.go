@@ -642,6 +642,14 @@ func cnUpdateTask(task *Task, fromStatus *TaskStatus) (bool, error) {
 		}
 		private := current.PrivateData
 		private.PluginState, private.ResultURL, private.PollFailures, private.OpsUsage, private.SettledTokens = task.PrivateData.PluginState, task.PrivateData.ResultURL, task.PrivateData.PollFailures, task.PrivateData.OpsUsage, task.PrivateData.SettledTokens
+		if task.Status == TaskStatusSuccess && task.cnFinalTarget != nil && task.cnFinalError == "" && private.BillingContext != nil && private.BillingContext.TieredSnapshot != nil {
+			observed := task.PrivateData.BillingContext
+			frozen := private.BillingContext.TieredSnapshot
+			if observed == nil || observed.TieredSnapshot == nil || observed.TieredSnapshot.ExprHash != frozen.ExprHash {
+				return ErrCNConflict
+			}
+			frozen.UsageFacts, frozen.EstimatedTier = observed.TieredSnapshot.UsageFacts, observed.TieredSnapshot.EstimatedTier
+		}
 		updates := map[string]any{"status": task.Status, "progress": task.Progress, "start_time": task.StartTime, "finish_time": task.FinishTime, "fail_reason": task.FailReason, "data": task.Data, "private_data": private, "ops_usage_pending": task.OpsUsagePending}
 		if err := tx.Model(current).Updates(updates).Error; err != nil {
 			return err

@@ -923,6 +923,12 @@ func executeTaskSubmissionWith(
 		}
 	}
 	service.LogTaskConsumption(c, relayInfo, task)
+	if result.Immediate != nil {
+		if err := service.FinalizeImmediateAgencyTask(c, task, result.Immediate); err != nil {
+			// The upstream task is already durable. Never resubmit it on a settlement error.
+			common.SysError("immediate agency settlement requires reconciliation: " + err.Error())
+		}
+	}
 	if task.BillingReconciliationPending && result.ProviderBilling != nil {
 		if enqueueErr := model.EnqueueTaskBillingReconciliation(task, result.ProviderBilling.Provider); enqueueErr != nil {
 			common.SysError("enqueue task billing reconciliation error: " + enqueueErr.Error())

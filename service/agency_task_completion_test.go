@@ -14,6 +14,7 @@ import (
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/agencycontract"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -241,4 +242,96 @@ func TestEnsureAgencyTaskFinalUsageNoopWithoutAgencyContext(t *testing.T) {
 	require.NoError(t, ensureAgencyTaskFinalUsage(plain, 100))
 	nilCtx := &model.Task{TaskID: "nil-ctx"}
 	require.NoError(t, ensureAgencyTaskFinalUsage(nilCtx, 100))
+}
+
+func TestAgencyTieredPollingPublishesFinalFactsOnce(t *testing.T) {
+	for _, test := range []struct {
+		name, expr    string
+		facts         map[string]any
+		tokens, quota int
+	}{
+		{"partial-refund", `u("resolution")=="720p" ? tier("low",u("tokens") / 4) : tier("high",u("tokens") / 2)`, map[string]any{"tokens": float64(40), "resolution": "720p"}, 40, 80},
+		{"immediate", `tier("base",u("tokens") / 4)`, map[string]any{"tokens": float64(45), "resolution": "720p"}, 45, 90},
+		{"batch", `tier("base",u("tokens") / 4)`, map[string]any{"tokens": float64(42), "resolution": "720p"}, 42, 84},
+		{"zero-delta", `tier("base",u("tokens") / 4)`, map[string]any{"tokens": float64(50), "resolution": "720p"}, 50, 100},
+		{"duration", `tier("base",u("seconds")+u("input_images") / 2)`, map[string]any{"seconds": float64(10)}, 0, 88},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, task, user, _, channel := agencyTerminalPollingFixture(t)
+			hash := billingexpr.ExprHashString(test.expr)
+			basis := model.AgencyTaskChargeBasis{Version: model.AgencyTaskChargeBasisVersion, ComponentBilling: true, Mode: "tiered_expr", ExpressionHash: hash, QuotaPerUnit: 10, OtherMultiplier: 1}
+			encoded, err := common.Marshal(basis)
+			require.NoError(t, err)
+			require.NoError(t, db.Model(&model.AgencyBillingJournal{}).Where("charge_id = ?", task.PrivateData.BillingContext.AgencyChargeID).Update("billing_basis", string(encoded)).Error)
+			task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ModelName: "video", ExprString: test.expr, ExprHash: hash, ExprVersion: billingexpr.ExprVersion(test.expr), TaskUsageBilling: true, QuotaPerUnit: 10, GroupRatio: .8, UsageFacts: map[string]any{"tokens": 50, "resolution": "1080p", "seconds": 11.5, "input_images": 2}, EstimatedQuotaAfterGroup: 100}
+			task.Properties.OriginModelName = "video"
+			if test.name == "immediate" {
+				task.Status = model.TaskStatusSuccess
+			}
+			require.NoError(t, db.Save(task).Error)
+			initial := *task
+			adaptor := &agencyTerminalPollingAdaptor{result: relaycommon.TaskInfo{Status: model.TaskStatusSuccess, TotalTokens: test.tokens, UsageFacts: test.facts}}
+			for _, item := range []*model.Task{task, &initial} {
+				ctx := context.Background()
+				id := item.GetUpstreamTaskID()
+				switch test.name {
+				case "immediate":
+					require.NoError(t, FinalizeImmediateAgencyTask(ctx, item, &adaptor.result))
+				case "batch":
+					adaptor.result.TaskID = id
+					batch := &batchPollingAdaptor{results: map[string]*BatchTaskResult{id: {TaskInfo: adaptor.result}}}
+					require.NoError(t, updateBatchTasks(ctx, batch, channel.Id, []string{id}, map[string]*model.Task{id: item}))
+				default:
+					require.NoError(t, updateVideoSingleTask(ctx, adaptor, &channel, id, map[string]*model.Task{id: item}))
+				}
+			}
+			var logs []model.Log
+			require.NoError(t, db.Where("user_id = ?", user.Id).Find(&logs).Error)
+			require.Len(t, logs, 1)
+			require.Equal(t, 100-test.quota, logs[0].Quota)
+			var other map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
+			require.Equal(t, "settle", other["settlement_stage"])
+			require.EqualValues(t, test.quota, other["actual_quota"])
+			usage := other["usage_facts"].(map[string]any)
+			if test.tokens > 0 {
+				require.EqualValues(t, test.tokens, other["billed_tokens"])
+				require.Equal(t, "720p", usage["resolution"])
+			} else {
+				require.EqualValues(t, 10, usage["seconds"])
+				require.EqualValues(t, 2, usage["input_images"])
+				require.NotContains(t, other, "billed_tokens")
+			}
+		})
+	}
+}
+
+func TestAgencyTieredPollingKeepsResultWithoutBillingEstimate(t *testing.T) {
+	db, task, user, _, channel := agencyTerminalPollingFixture(t)
+	const expr = `tier("video",u("tokens")/4)`
+	hash := billingexpr.ExprHashString(expr)
+	basis := model.AgencyTaskChargeBasis{Version: model.AgencyTaskChargeBasisVersion, Mode: "tiered_expr", ExpressionHash: hash, QuotaPerUnit: 10, OtherMultiplier: 1}
+	encoded, err := common.Marshal(basis)
+	require.NoError(t, err)
+	require.NoError(t, db.Model(&model.AgencyBillingJournal{}).Where("charge_id = ?", task.PrivateData.BillingContext.AgencyChargeID).Update("billing_basis", string(encoded)).Error)
+	task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ModelName: "video", ExprString: expr, ExprHash: hash,
+		ExprVersion: billingexpr.ExprVersion(expr), TaskUsageBilling: true, QuotaPerUnit: 10, GroupRatio: .8, UsageFacts: map[string]any{"tokens": 50}, EstimatedQuotaAfterGroup: 100}
+	require.NoError(t, db.Save(task).Error)
+	adaptor := &agencyTerminalPollingAdaptor{result: relaycommon.TaskInfo{Status: model.TaskStatusSuccess, Url: "https://example.test/result.mp4"}}
+	id := task.GetUpstreamTaskID()
+	require.ErrorIs(t, updateVideoSingleTask(context.Background(), adaptor, &channel, id, map[string]*model.Task{id: task}), model.ErrAgencyTaskExpression)
+	var persisted model.Task
+	require.NoError(t, db.First(&persisted, task.ID).Error)
+	require.Equal(t, model.TaskStatus(model.TaskStatusSuccess), persisted.Status)
+	require.Equal(t, adaptor.result.Url, persisted.PrivateData.ResultURL)
+	require.Equal(t, 100, persisted.Quota)
+	var journal model.AgencyBillingJournal
+	require.NoError(t, db.First(&journal).Error)
+	require.Equal(t, "reconcile_required", journal.Status)
+	require.Equal(t, "expression_usage_invalid", journal.LastError)
+	require.NoError(t, db.First(&user, user.Id).Error)
+	require.Zero(t, user.Quota)
+	var count int64
+	require.NoError(t, db.Model(&model.Log{}).Count(&count).Error)
+	require.Zero(t, count)
 }

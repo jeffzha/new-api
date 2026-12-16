@@ -111,7 +111,19 @@ describe('usage facts billing details', () => {
         currency: 'CNY',
       })
     )
-    expect(rowValue('Total Cost')).toBe('¥0.000040')
+    expect(rowValue('OPS calculated fee')).toBe('¥0.000040')
+  })
+  test('separates the confirmed net debit from the OPS quote', () => {
+    queryClients.push(
+      renderDetails({}, 0, {
+        status: 'available',
+        amount: '24.548832',
+        station_amount: '0',
+        currency: 'CNY',
+      })
+    )
+    expect(rowValue('Net charged')).toBe('¥0')
+    expect(rowValue('OPS calculated fee')).toBe('¥24.548832')
   })
   test('pending OPS total cost never falls back to a local charge', () => {
     queryClients.push(

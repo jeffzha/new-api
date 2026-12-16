@@ -84,6 +84,9 @@ it('shows unavailable statistics on failure and retries without presenting zero 
         tpm: 200,
         ops_fee: {
           amount: '0.123456',
+          net_amount: '0.000000',
+          net_confirmed: 5,
+          net_pending: 1,
           currency: 'CNY',
           confirmed: 4,
           pending: 2,
@@ -93,6 +96,10 @@ it('shows unavailable statistics on failure and retries without presenting zero 
   })
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
   await screen.findByText('¥0.123456')
+  expect(screen.getByText('Net charged')).toBeVisible()
+  expect(screen.getByText('¥0.000000')).toBeVisible()
+  expect(screen.getByText('OPS calculated fee')).toBeVisible()
+  expect(screen.getByText('Pending deductions')).toBeVisible()
   expect(screen.getByText('200')).toBeVisible()
   expect(screen.queryByText('Unavailable')).not.toBeInTheDocument()
 

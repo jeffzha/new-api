@@ -132,13 +132,35 @@ export function CommonLogsStats() {
     )
   }
 
-  let cost = stats?.ops_fee
-    ? `¥${stats.ops_fee.amount}`
-    : formatLogQuota(stats?.quota || 0)
-  if (!sensitiveVisible) cost = '••••'
+  const fee = stats.ops_fee
+  const showNet = fee?.net_amount != null
+  let cost = formatLogQuota(stats.quota || 0)
+  if (showNet) {
+    cost = !fee.net_confirmed && fee.net_pending ? '—' : `¥${fee.net_amount}`
+  }
   return (
     <div className='flex flex-wrap items-center gap-2'>
-      <StatBadge label={t('Usage')} value={cost} accent='bg-sky-500/70' />
+      {(!fee || showNet) && (
+        <StatBadge
+          label={showNet ? t('Net charged') : t('Usage')}
+          value={sensitiveVisible ? cost : '••••'}
+          accent='bg-sky-500/70'
+        />
+      )}
+      {!!fee?.net_pending && (
+        <StatBadge
+          label={t('Pending deductions')}
+          value={fee.net_pending}
+          accent='bg-amber-500/70'
+        />
+      )}
+      {fee && fee.confirmed > 0 && (
+        <StatBadge
+          label={t('OPS calculated fee')}
+          value={sensitiveVisible ? `¥${fee.amount}` : '••••'}
+          accent='bg-slate-400/70'
+        />
+      )}
       {!!stats?.ops_fee?.pending && (
         <StatBadge
           label={t('Awaiting operations fee')}

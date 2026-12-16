@@ -7,18 +7,29 @@ import (
 
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 )
 
-func completeAgencyTaskBilling(ctx context.Context, task *model.Task, expectedStatus model.TaskStatus, totalTokens int64) error {
-	result, err := model.CompleteAgencyTask(task, expectedStatus, totalTokens)
+func isAgencyExpressionTask(task *model.Task) bool {
+	bc := task.PrivateData.BillingContext
+	return task.CNBillingKey == "" && bc != nil && bc.AgencyPricing != nil && bc.ProviderBilling == nil && bc.TieredSnapshot != nil && bc.TieredSnapshot.TaskUsageBilling
+}
+
+// FinalizeImmediateAgencyTask follows the same receipt path as a terminal poll.
+func FinalizeImmediateAgencyTask(ctx context.Context, task *model.Task, result *relaycommon.TaskInfo) error {
+	if task == nil || result == nil || (task.Status != model.TaskStatusSuccess && task.Status != model.TaskStatusFailure) || !isAgencyExpressionTask(task) || !model.IsAgencyDurableUser(task.UserId) {
+		return nil
+	}
+	return completeAgencyTaskBilling(ctx, task, task.Status, int64(result.TotalTokens), result.UsageFacts)
+}
+
+func completeAgencyTaskBilling(ctx context.Context, task *model.Task, expectedStatus model.TaskStatus, totalTokens int64, facts map[string]any) error {
+	result, err := model.CompleteAgencyTaskWithUsage(task, expectedStatus, totalTokens, facts)
 	if err != nil {
-		// Tiered and plugin video models are priced from request parameters
-		// (seconds, resolution) and never report tokens, so the frozen token
-		// basis can never value their final charge. The wallet already holds
-		// the accepted charge: settle it at that quota instead of parking the
-		// charge in reconcile_required, where the call stays invisible to
-		// agency usage and commission forever.
-		if errors.Is(err, model.ErrAgencyTaskUsagePending) && task.Status == model.TaskStatusSuccess {
+		// Legacy providers without final usage may settle at the held quota.
+		// Invalid or incomplete expressions deliberately never use this fallback.
+		tiered := task.PrivateData.BillingContext != nil && task.PrivateData.BillingContext.TieredSnapshot != nil
+		if !tiered && errors.Is(err, model.ErrAgencyTaskUsagePending) && task.Status == model.TaskStatusSuccess {
 			if settleErr := ensureAgencyTaskFinalUsage(task, int64(task.Quota)); settleErr == nil {
 				logger.LogInfo(ctx, fmt.Sprintf("agency task %s finalized at charged quota without provider usage", task.TaskID))
 				return nil
@@ -31,7 +42,21 @@ func completeAgencyTaskBilling(ctx context.Context, task *model.Task, expectedSt
 			}
 		}
 		reason := "terminal_settlement_failed"
-		if errors.Is(err, model.ErrAgencyTaskUsagePending) {
+		if errors.Is(err, model.ErrAgencyTaskExpression) {
+			reason = "expression_usage_invalid"
+			// Preserve the provider result for the customer even when its usage
+			// cannot be valued. Never turn missing usage into a free success.
+			if expectedStatus != task.Status && isAgencyExpressionTask(task) {
+				won, saveErr := task.UpdateWithStatus(expectedStatus)
+				if saveErr != nil {
+					return saveErr
+				}
+				if !won {
+					return err
+				}
+				finalizeOpsTaskReservation(task)
+			}
+		} else if errors.Is(err, model.ErrAgencyTaskUsagePending) {
 			reason = "final_usage_pending"
 		} else if errors.Is(err, model.ErrAgencyChargeConflict) {
 			reason = "terminal_conflict"
@@ -46,8 +71,15 @@ func completeAgencyTaskBilling(ctx context.Context, task *model.Task, expectedSt
 		logger.LogError(ctx, fmt.Sprintf("agency task settlement failed task=%s charge=%s path=normal expected_status=%s error=%v", task.TaskID, chargeID, expectedStatus, err))
 		return err
 	}
+	if result.Changed && expectedStatus != task.Status && isAgencyExpressionTask(task) {
+		recordTaskUpstreamBalanceFailure(task)
+		finalizeOpsTaskReservation(task)
+	}
 	if result.Changed && result.QuotaDelta != 0 {
 		recordTaskQuotaAdjustment(ctx, task, result.PreConsumedQuota, task.Quota, "agency task terminal settlement")
+	}
+	if result.Changed && result.FinancialFinal && result.QuotaDelta == 0 && task.Status == model.TaskStatusSuccess && task.PrivateData.BillingContext.TieredSnapshot != nil {
+		recordTaskSettlementEvidence(ctx, task)
 	}
 	// Async video/provider-billing tasks (e.g. seedance) may never produce a
 	// final provider bill our resolver can reconcile (openai_seedance upstreams
@@ -57,7 +89,7 @@ func completeAgencyTaskBilling(ctx context.Context, task *model.Task, expectedSt
 	// canonical terminal event already exists, so the billing-reconciliation
 	// path (e.g. seedance_domestic) stays authoritative and nothing is
 	// finalized twice.
-	if expectedStatus == model.TaskStatusSuccess {
+	if expectedStatus == model.TaskStatusSuccess && !result.FinancialFinal {
 		// The provider-bill reconciler for the domestic Seedance channel stays
 		// authoritative: it replaces the pre-charged quota with the exact
 		// provider bill, which may be higher than the estimate. Every other

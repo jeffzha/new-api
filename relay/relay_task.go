@@ -502,6 +502,8 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 			if providerBilling.BillingUnit == "request" {
 				basis.Mode = "cny_request"
 			}
+		} else if snap := info.TieredBillingSnapshot; snap != nil && snap.TaskUsageBilling {
+			basis.Mode, basis.ExpressionHash = "tiered_expr", snap.ExprHash
 		} else if info.PriceData.UsePrice || basis.IgnoreOtherRatios {
 			basis.Mode = "fixed"
 		}
@@ -644,7 +646,10 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 
 	// 11. 提交后计费调整：让适配器根据上游实际返回调整 OtherRatios
 	finalQuota := info.PriceData.Quota
-	if parsed.Immediate != nil && parsed.Immediate.Status == model.TaskStatusFailure {
+	if agencyAttempt && managed && info.TieredBillingSnapshot != nil && info.TieredBillingSnapshot.TaskUsageBilling && !hasProviderBilling {
+		// Keep the reservation for the preconsume log. Even an immediate
+		// result must use the agency wallet's idempotent terminal transaction.
+	} else if parsed.Immediate != nil && parsed.Immediate.Status == model.TaskStatusFailure {
 		finalQuota = 0
 	} else if snap := info.TieredBillingSnapshot; snap != nil {
 		if parsed.Immediate != nil && parsed.Immediate.Status == model.TaskStatusSuccess && len(parsed.Immediate.UsageFacts) > 0 {

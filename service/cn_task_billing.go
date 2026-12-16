@@ -201,13 +201,14 @@ func PrepareCNTaskTerminal(adaptor TaskPollingAdaptor, task *model.Task, result 
 	case result == nil:
 		failure = "task_completion_usage_missing"
 	case bc.TieredSnapshot != nil:
-		settled, _, err := EvaluateTaskCompletionUsage(bc.TieredSnapshot, result.UsageFacts)
+		settled, facts, err := EvaluateTaskCompletionUsage(bc.TieredSnapshot, result.UsageFacts)
 		if err != nil {
 			failure = "task_completion_expression_failed"
 		} else if settled.Clamp != nil {
 			failure = "task_completion_quota_clamped"
 		} else {
 			target = settled.ActualQuotaAfterGroup
+			bc.TieredSnapshot.UsageFacts, bc.TieredSnapshot.EstimatedTier = facts, settled.MatchedTier
 			recordTaskSettledTokens(task, result)
 		}
 	case bc.PerCallBilling:

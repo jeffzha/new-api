@@ -799,10 +799,33 @@ type Stat struct {
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
-	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
+	return SumFilteredQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, LogStatScope{})
+}
+
+type LogStatScope struct {
+	UserID            int
+	RequestID         string
+	UpstreamRequestID string
+}
+
+func SumFilteredQuota(logType int, startTimestamp, endTimestamp int64, modelName, username, tokenName string, channel int, group string, scope LogStatScope) (stat Stat, err error) {
+	base := LOG_DB.Table("logs").Where("type = ?", LogTypeConsume)
+	if scope.UserID > 0 {
+		base = base.Where("user_id = ?", scope.UserID)
+	}
+	if scope.RequestID != "" {
+		base = base.Where("logs.request_id = ?", scope.RequestID)
+	}
+	if base, err = applyUpstreamLogFilter(base, scope.UpstreamRequestID); err != nil {
+		return stat, err
+	}
+	if logType != LogTypeUnknown && logType != LogTypeConsume {
+		base = base.Where("1 = 0")
+	}
+	tx := base.Session(&gorm.Session{}).Select("COALESCE(sum(quota), 0) quota")
 
 	// 为rpm和tpm创建单独的查询
-	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
+	rpmTpmQuery := base.Session(&gorm.Session{}).Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
 
 	if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
 		return stat, err
@@ -834,9 +857,6 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 		tx = tx.Where(logGroupCol+" = ?", group)
 		rpmTpmQuery = rpmTpmQuery.Where(logGroupCol+" = ?", group)
 	}
-
-	tx = tx.Where("type = ?", LogTypeConsume)
-	rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
 
 	// 只统计最近60秒的rpm和tpm
 	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())

@@ -18,13 +18,29 @@ import (
 // Reads stream narrow rows with a deadline and the existing fee primary key.
 // Separate log databases retain the indexed batch lookup instead of a join.
 type OpsFeeSummary struct {
-	Amount    string `json:"amount"`
-	Currency  string `json:"currency"`
-	Confirmed int    `json:"confirmed"`
-	Pending   int    `json:"pending"`
+	Amount       string `json:"amount"`
+	NetAmount    string `json:"net_amount"`
+	NetConfirmed int    `json:"net_confirmed"`
+	NetPending   int    `json:"net_pending"`
+	Currency     string `json:"currency"`
+	Confirmed    int    `json:"confirmed"`
+	Pending      int    `json:"pending"`
 }
 
 func (s *OpsFeeSummary) add(fee *OpsFee) {
+	// station_amount is already net of refunds. A quote can be missing even
+	// when the station has confirmed the debit (including a full refund).
+	if fee != nil && fee.Currency == "CNY" && fee.StationAmount != nil && (fee.Status == "available" || fee.Status == "unconfirmed") {
+		if net, err := decimal.NewFromString(*fee.StationAmount); err == nil && !net.IsNegative() {
+			total, _ := decimal.NewFromString(s.NetAmount)
+			s.NetAmount = total.Add(net).StringFixed(6)
+			s.NetConfirmed++
+		} else {
+			s.NetPending++
+		}
+	} else {
+		s.NetPending++
+	}
 	if fee == nil || fee.Status != "available" || fee.Amount == nil || fee.Currency != "CNY" {
 		s.Pending++
 		return
@@ -144,7 +160,7 @@ func aggregateOpsFeeLogs(query *gorm.DB, includeRows bool) (*opsFeeAggregation, 
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		result := &opsFeeAggregation{summary: OpsFeeSummary{Amount: "0.000000", Currency: "CNY"}, rows: []*QuotaData{}}
+		result := &opsFeeAggregation{summary: OpsFeeSummary{Amount: "0.000000", NetAmount: "0.000000", Currency: "CNY"}, rows: []*QuotaData{}}
 		type bucket struct {
 			model  string
 			at     int64
@@ -162,7 +178,7 @@ func aggregateOpsFeeLogs(query *gorm.DB, includeRows bool) (*opsFeeAggregation, 
 				if len(buckets) >= 50000 {
 					return errors.New("too many statistics groups; narrow the time range")
 				}
-				row = &QuotaData{UserID: log.UserId, Username: log.Username, ModelName: key.model, CreatedAt: key.at, OpsFee: &OpsFeeSummary{Amount: "0.000000", Currency: "CNY"}}
+				row = &QuotaData{UserID: log.UserId, Username: log.Username, ModelName: key.model, CreatedAt: key.at, OpsFee: &OpsFeeSummary{Amount: "0.000000", NetAmount: "0.000000", Currency: "CNY"}}
 				buckets[key] = row
 				result.rows = append(result.rows, row)
 			}

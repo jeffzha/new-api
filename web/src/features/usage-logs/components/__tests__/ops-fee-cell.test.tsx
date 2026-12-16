@@ -27,7 +27,7 @@ import { usageLogSchema } from '../../data/schema'
 import { OpsFeeCell } from '../ops-fee-cell'
 
 describe('operations fee display', () => {
-  test('shows the OPS amount exactly without a comparison popup on hover or keyboard navigation', async () => {
+  test('shows the net debit exactly without a comparison popup on hover or keyboard navigation', async () => {
     const user = userEvent.setup()
     render(
       <>
@@ -43,7 +43,7 @@ describe('operations fee display', () => {
         <button type='button'>Next action</button>
       </>
     )
-    const amount = screen.getByLabelText('¥0.004054')
+    const amount = screen.getByLabelText('¥0.004059')
     expect(amount).toBeVisible()
     await user.hover(amount)
     await user.tab()
@@ -55,8 +55,34 @@ describe('operations fee display', () => {
     expect(
       screen.queryByText(/Deduction minus calculated fee/)
     ).not.toBeInTheDocument()
-    expect(screen.queryByText(/0[.]004059|0[.]000005/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/0[.]004054|0[.]000005/)).not.toBeInTheDocument()
   })
+  test('keeps refunded and unpriced station charges distinct', () => {
+    const view = render(
+      <OpsFeeCell
+        fee={{
+          status: 'available',
+          amount: '24.548832',
+          currency: 'CNY',
+          station_amount: '0',
+          refund_amount: '24.548834',
+        }}
+      />
+    )
+    expect(screen.getByLabelText('¥0')).toBeVisible()
+    view.rerender(
+      <OpsFeeCell
+        fee={{
+          status: 'unconfirmed',
+          amount: null,
+          currency: 'CNY',
+          station_amount: '0.119997',
+        }}
+      />
+    )
+    expect(screen.getByLabelText('¥0.119997')).toBeVisible()
+  })
+
   test('Chinese users see translated fee labels and calculation states', async () => {
     const i18n = createInstance()
     await i18n.init({ lng: 'zh', resources: { zh } })

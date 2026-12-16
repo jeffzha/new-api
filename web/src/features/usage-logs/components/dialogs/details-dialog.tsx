@@ -306,6 +306,12 @@ function BillingBreakdown(props: {
 
   if (rows.length === 0) return null
 
+  let costLabel = t('Total Cost')
+  if (log.ops_fee?.station_amount != null) {
+    costLabel = t('Net charged')
+  } else if (log.ops_fee?.amount != null) {
+    costLabel = t('OPS calculated fee')
+  }
   return (
     <DetailSection label={t('Billing Details')}>
       {rows.map((row) => (
@@ -419,7 +425,7 @@ function BillingBreakdown(props: {
         mono
       />
       <DetailRow
-        label={t('Total Cost')}
+        label={costLabel}
         value={
           log.ops_fee ? (
             <OpsFeeCell fee={log.ops_fee} />
@@ -429,6 +435,17 @@ function BillingBreakdown(props: {
         }
         mono
       />
+      {log.ops_fee?.station_amount != null && (
+        <DetailRow
+          label={t('OPS calculated fee')}
+          value={
+            log.ops_fee.amount == null
+              ? t('Operations fee unconfirmed')
+              : `¥${log.ops_fee.amount}`
+          }
+          mono
+        />
+      )}
       {!log.ops_fee && !isTieredExpr && calculation.components.length > 0 && (
         <p className='text-muted-foreground pt-0.5 text-[11px] leading-relaxed'>
           {t(

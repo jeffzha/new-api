@@ -29,7 +29,10 @@ import {
 import type { UsageLog } from '../data/schema'
 import { LogCostBadge } from './log-cost-display'
 
-export function OpsFeeCell(props: { fee: UsageLog['ops_fee'] }) {
+export function OpsFeeCell(props: {
+  fee: UsageLog['ops_fee']
+  labelQuote?: boolean
+}) {
   const { t } = useTranslation()
   const fee = props.fee
   if (!fee) {
@@ -54,6 +57,9 @@ export function OpsFeeCell(props: { fee: UsageLog['ops_fee'] }) {
       </TooltipProvider>
     )
   }
+  if (fee.station_amount != null && fee.status !== 'waiting') {
+    return <LogCostBadge value={`¥${fee.station_amount}`} />
+  }
   if (fee.status !== 'available' || fee.amount === null) {
     const label =
       fee.status === 'waiting'
@@ -61,5 +67,13 @@ export function OpsFeeCell(props: { fee: UsageLog['ops_fee'] }) {
         : t('Operations fee unconfirmed')
     return <StatusBadge label={label} variant='neutral' copyable={false} />
   }
-  return <LogCostBadge value={`¥${fee.amount}`} />
+  if (!props.labelQuote) return <LogCostBadge value={`¥${fee.amount}`} />
+  return (
+    <span className='inline-flex flex-col items-start gap-0.5'>
+      <LogCostBadge value={`¥${fee.amount}`} />
+      <span className='text-muted-foreground text-xs'>
+        {t('OPS calculated fee')}
+      </span>
+    </span>
+  )
 }

@@ -14,15 +14,19 @@ import (
 // provider completion. It deliberately excludes credentials, raw task bodies,
 // response URLs and mutable gateway pricing configuration.
 type AgencyTaskChargeBasis struct {
-	Version           string                       `json:"version"`
-	ComponentBilling  bool                         `json:"component_billing"`
-	Mode              string                       `json:"mode"`
-	QuotaPerUnit      float64                      `json:"quota_per_unit"`
-	ModelPrice        float64                      `json:"model_price"`
-	ModelRatio        float64                      `json:"model_ratio"`
-	OtherMultiplier   float64                      `json:"other_multiplier"`
-	IgnoreOtherRatios bool                         `json:"ignore_other_ratios"`
-	ProviderBilling   *TaskProviderBillingSnapshot `json:"provider_billing,omitempty"`
+	Version           string  `json:"version"`
+	ComponentBilling  bool    `json:"component_billing"`
+	Mode              string  `json:"mode"`
+	QuotaPerUnit      float64 `json:"quota_per_unit"`
+	ModelPrice        float64 `json:"model_price"`
+	ModelRatio        float64 `json:"model_ratio"`
+	OtherMultiplier   float64 `json:"other_multiplier"`
+	IgnoreOtherRatios bool    `json:"ignore_other_ratios"`
+	ExpressionHash    string  `json:"expression_hash,omitempty"`
+	// Only the final receipt carries the unrounded result. The expression
+	// and input facts already live in the task's frozen billing context.
+	ExpressionQuota *float64                     `json:"expression_quota,omitempty"`
+	ProviderBilling *TaskProviderBillingSnapshot `json:"provider_billing,omitempty"`
 }
 
 const AgencyTaskChargeBasisVersion = "agency-task-basis-v1"
@@ -32,7 +36,14 @@ var ErrAgencyTaskUsagePending = errors.New("agency task final usage is not avail
 // FreezeAgencyTaskChargeBasis must finish before sending the provider request.
 // Repeated preparation verifies equality instead of replacing accepted prices.
 func FreezeAgencyTaskChargeBasis(userID int, chargeID string, basis AgencyTaskChargeBasis) error {
-	if _, err := basis.quotaAtRatio(1, 1); err != nil {
+	if basis.Mode == "tiered_expr" {
+		if err := basis.validate(1); err != nil {
+			return err
+		}
+		if basis.ExpressionHash == "" || basis.ExpressionQuota != nil || basis.ProviderBilling != nil {
+			return ErrAgencyChargeConflict
+		}
+	} else if _, err := basis.quotaAtRatio(1, 1); err != nil {
 		return err
 	}
 	encoded, err := common.Marshal(basis)
@@ -65,15 +76,27 @@ func FreezeAgencyTaskChargeBasis(userID int, chargeID string, basis AgencyTaskCh
 	})
 }
 
+func (basis AgencyTaskChargeBasis) validate(ratio float64) error {
+	if basis.Version != AgencyTaskChargeBasisVersion || basis.QuotaPerUnit <= 0 || math.IsNaN(basis.QuotaPerUnit) || math.IsInf(basis.QuotaPerUnit, 0) ||
+		ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) || basis.OtherMultiplier <= 0 || math.IsNaN(basis.OtherMultiplier) || math.IsInf(basis.OtherMultiplier, 0) {
+		return errors.New("invalid frozen agency task pricing basis")
+	}
+	return nil
+}
+
 // quotaAtRatio preserves the task engine's original rounding order. Fixed
 // prices truncate the price/group product before applying task multipliers;
 // token prices truncate the final product; CNY token prices use decimal math.
 func (basis AgencyTaskChargeBasis) quotaAtRatio(totalTokens int64, ratio float64) (int, error) {
-	if basis.Version != AgencyTaskChargeBasisVersion || basis.QuotaPerUnit <= 0 || math.IsNaN(basis.QuotaPerUnit) || math.IsInf(basis.QuotaPerUnit, 0) ||
-		ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) || basis.OtherMultiplier <= 0 || math.IsNaN(basis.OtherMultiplier) || math.IsInf(basis.OtherMultiplier, 0) {
-		return 0, errors.New("invalid frozen agency task pricing basis")
+	if err := basis.validate(ratio); err != nil {
+		return 0, err
 	}
 	switch basis.Mode {
+	case "tiered_expr":
+		if basis.ExpressionHash == "" || basis.ExpressionQuota == nil || *basis.ExpressionQuota < 0 {
+			return 0, ErrAgencyTaskExpression
+		}
+		return common.QuotaRoundStrict(*basis.ExpressionQuota * ratio)
 	case "fixed":
 		if basis.ModelPrice < 0 || math.IsNaN(basis.ModelPrice) || math.IsInf(basis.ModelPrice, 0) {
 			return 0, errors.New("invalid frozen task model price")
@@ -134,6 +157,19 @@ func AgencyTaskFinalCharge(basis AgencyTaskChargeBasis, snapshot agencycontract.
 		cost, err := basis.quotaAtRatio(totalTokens, float64(snapshot.SettlementBPS)/10000)
 		if err != nil {
 			return event, err
+		}
+		// Multi-level commissions use the canonical integer standard quota for
+		// every tier. Independent rounding otherwise differs by one quota unit.
+		if basis.Mode == "tiered_expr" && len(snapshot.Hierarchy) > 1 {
+			policy := agencycontract.ResolvedPolicy{SalesBPS: snapshot.SalesBPS, SettlementBPS: snapshot.SettlementBPS}
+			calculated, err := agencycontract.Calculate(int64(standard), policy, 0, true)
+			if err != nil {
+				return event, err
+			}
+			if calculated.ChargedQuota > int64(common.MaxQuota) || calculated.SettlementCostQuota > int64(common.MaxQuota) {
+				return event, ErrAgencyTaskExpression
+			}
+			charged, cost = int(calculated.ChargedQuota), int(calculated.SettlementCostQuota)
 		}
 		event.StandardQuota, event.ChargedTotalQuota = int64(standard), int64(charged)
 		if event.CommissionEligible {

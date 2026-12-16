@@ -7,7 +7,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation (text-to-video, image-to-video, and video-to-video)",
     zh: "火山引擎豆包 Seedance 视频生成（文生视频、图生视频、视频生视频）",
   },
-  version: "1.0.3",
+  version: "1.0.4",
   author: { name: "QuantumNous" },
   // Channel 1000 is also allowed to advertise the shared OpenAI video
   // protocol for the same model names.  After distribution the host swaps
@@ -122,6 +122,25 @@ function normalizeResolution(value) {
   if (max >= 1920) return "1080p";
   if (max >= 1280) return "720p";
   return "480p";
+}
+
+// Dengjia bills omitted resolution at its high tier even for 720p output.
+// Resolve once under the same rules in both the estimate and the wire body.
+function dengjiaResolution(ctx) {
+  if (!/^https:\/\/apihub\.dengjia-ai\.com\/?$/i.test(trimmed(ctx.baseUrl))) return null;
+  const model = ctx.upstreamModel || ctx.model;
+  if (!["doubao-seedance-2-0-260128", "doubao-seedance-2-5-260628", "doubao-seedance-2.0-pro", "doubao-seedance-2.5-pro"].includes(model)) return null;
+  const req = ctx.requestBody || {};
+  const metadata = req.metadata || {};
+  for (const value of [metadata.resolution, req.resolution, req.size, metadata.size]) {
+    if (value == null || (typeof value === "string" && !value.trim())) continue;
+    if (typeof value !== "string") throw new Error("invalid video resolution");
+    const raw = value.trim().toLowerCase();
+    if (["480p", "720p", "1080p", "4k"].includes(raw)) return raw;
+    if (/^[1-9]\d{1,4}[x*][1-9]\d{1,4}$/.test(raw)) return normalizeResolution(raw);
+    throw new Error("invalid video resolution");
+  }
+  return "720p";
 }
 
 function hasVideo(content) {
@@ -260,6 +279,8 @@ export function buildSubmitRequest(ctx) {
   const req = ctx.requestBody;
   const metadata = req.metadata || {};
   const body = Object.assign({ model: req.model || "", content: [] }, metadata);
+  const resolution = dengjiaResolution(ctx);
+  if (resolution) body.resolution = resolution;
   const imageContent = [];
   const images = Array.isArray(req.images) ? req.images : [];
   for (const url of images) imageContent.push({ type: "image_url", image_url: { url: url } });
@@ -289,8 +310,9 @@ export function parseSubmitResponse(ctx, resp) {
 export function extractUsage(ctx) {
   const req = ctx.requestBody || {};
   const metadata = req.metadata || {};
+  const selected = dengjiaResolution(ctx);
   if (ctx.usagePurpose === "billing_ratios") {
-    const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, metadata.resolution, metadata.content);
+    const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, selected || metadata.resolution, metadata.content);
     return ratio === 1 ? null : { video_input_ratio: ratio };
   }
   let seconds = Number(req.seconds || req.duration || metadata.duration || 0);
@@ -303,7 +325,7 @@ export function extractUsage(ctx) {
   const rawResolution = metadata.resolution || req.size;
   const raw = trimmed(rawResolution).toLowerCase();
   const recognized = ["480p", "720p", "1080p", "4k"].includes(raw) || raw.replace("*", "x").split("x").length === 2;
-  const resolution = recognized ? normalizeResolution(rawResolution) : "1080p";
+  const resolution = selected || (recognized ? normalizeResolution(rawResolution) : "1080p");
   return {
     tokens: estimateTokens(seconds, resolution),
     resolution: resolution,

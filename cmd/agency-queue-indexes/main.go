@@ -31,6 +31,7 @@ import (
 var revision string
 
 const buildTimeout = 120 * time.Second
+const maxObservedBuild = 10 * time.Minute
 
 // Two cold heap passes are a planning scenario, not an IO throttle or a
 // runtime prediction. Sort, index writes and waits require separate headroom.
@@ -48,6 +49,40 @@ func estimateScan(heapBytes int64) scanEstimate {
 	seconds := (2*heapBytes + rate - 1) / rate
 	limit := int64(buildTimeout / time.Second)
 	return scanEstimate{HeapBytes: heapBytes, ColdReadBytes: 2 * heapBytes, ReferenceMiBps: rate >> 20, ColdReadSeconds: seconds, TimeoutSeconds: limit, NoHeadroom: seconds >= limit}
+}
+
+// Only a separately observed, single concurrent build may use the longer
+// window. Reserve time for index validation and writes, never for lock waits.
+func (s *scanEstimate) observedWindow() {
+	required := s.ColdReadSeconds + (s.ColdReadSeconds+1)/2 + 30
+	ceiling := int64(maxObservedBuild / time.Second)
+	s.TimeoutSeconds = min(ceiling, max(s.TimeoutSeconds, required))
+	s.NoHeadroom = required > ceiling
+}
+
+func (r *report) statementBudget() time.Duration {
+	if r.Observer != "" && r.Scan != nil {
+		return time.Duration(r.Scan.TimeoutSeconds) * time.Second
+	}
+	return buildTimeout
+}
+
+// The external observer atomically replaces this short-lived permit only
+// while API, WAL, I/O, lock and host checks pass. A stale file cannot renew it.
+func (r *report) checkObserver(now time.Time) error {
+	if r.Observer == "" {
+		return nil
+	}
+	info, err := os.Lstat(r.Observer)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() != 65 ||
+		now.Before(info.ModTime()) || now.Sub(info.ModTime()) >= 3*time.Second {
+		return errors.New("observer expired")
+	}
+	permit, err := os.ReadFile(r.Observer)
+	if err != nil || string(permit) != r.PlanHash+"\n" {
+		return errors.New("observer plan mismatch")
+	}
+	return nil
 }
 
 type report struct {
@@ -72,6 +107,7 @@ type report struct {
 	PeakCPU    float64       `json:"peakHostCPU"`
 	PeakDisk   float64       `json:"peakDisk"`
 	Scan       *scanEstimate `json:"scanEstimate,omitempty"`
+	Observer   string        `json:"observerPermit,omitempty"`
 }
 
 func main() {
@@ -83,6 +119,7 @@ func main() {
 	live := flag.String("expect-live", "full", "required live layout before this action: full or active")
 	apply := flag.String("apply-plan", "", "reviewed plan SHA-256; empty for read-only preview")
 	evidence := flag.String("evidence", "", "release evidence SHA-256, required for changes")
+	observer := flag.String("observer-permit", "", "absolute local permit renewed by the release observer for one concurrent build")
 	flag.Parse()
 	r := report{operation: op, Revision: revision, At: time.Now().UTC(), Stage: "arguments", Registry: digest([]any{fixed, lanes})}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -90,6 +127,7 @@ func main() {
 	label := regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}$`)
 	if flag.NArg() == 0 && label.MatchString(*site) && label.MatchString(*name) && *site == os.Getenv("OPS_GATEWAY_ID") && regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(revision) {
 		r.Site, r.Database, r.Expected = *site, *name, *live
+		r.Observer = *observer
 		if err := run(ctx, &r, *apply, *evidence); err == nil {
 			r.Stage = "verified"
 			r.Ready = len(r.Plan) == 0 || r.Applied
@@ -167,6 +205,10 @@ func execute(ctx context.Context, conn *pgx.Conn, r *report, apply, evidence str
 		return err
 	}
 	r.Stage = "plan"
+	if r.Observer != "" && ((r.Action != "prepare" && r.Action != "prepare-rollback") ||
+		!filepath.IsAbs(r.Observer) || filepath.Clean(r.Observer) != r.Observer || !strings.HasPrefix(r.Observer, "/run/")) {
+		return errors.New("invalid observer scope")
+	}
 	if (r.Expected != "full" && r.Expected != "active") || r.Before.ActiveOnly != (r.Expected == "active") {
 		return errors.New("unexpected live indexes")
 	}
@@ -216,18 +258,24 @@ func execute(ctx context.Context, conn *pgx.Conn, r *report, apply, evidence str
 			return err
 		}
 		scan := estimateScan(heapBytes)
+		if r.Observer != "" {
+			scan.observedWindow()
+		}
 		r.Scan = &scan
 		// Ordinary deliveries can grow the heap between preview and apply.
 		// Re-approve a change in the rounded time budget, not each new page.
 		scanSeconds = scan.ColdReadSeconds
 	}
-	r.PlanHash = digest([]any{r.Site, r.Database, r.Expected, r.Registry, r.Revision, r.Executable, r.Evidence, r.operation, r.Before.identity(), conn.Config().Host, conn.Config().Port, boot, port, version, systemID, data, mounts, scanSeconds})
+	r.PlanHash = digest([]any{r.Site, r.Database, r.Expected, r.Registry, r.Revision, r.Executable, r.Evidence, r.operation, r.Before.identity(), conn.Config().Host, conn.Config().Port, boot, port, version, systemID, data, mounts, scanSeconds, r.Observer, r.statementBudget()})
 	if apply != "" {
 		if apply != r.PlanHash || evidence == "" || r.Action == "check" {
 			return errors.New("evidence or plan drift")
 		}
 		if len(r.Plan) > 0 {
 			r.Stage = "guard"
+			if r.Scan != nil && r.Scan.NoHeadroom {
+				return errors.New("insufficient scan window")
+			}
 			paths, err := databaseMounts(data, mounts, boot, port, systemID)
 			if err != nil {
 				return err
@@ -268,7 +316,7 @@ func change(ctx context.Context, conn *pgx.Conn, r *report) error {
 	if err != nil || busy {
 		return errors.New("busy database")
 	}
-	if _, err = conn.Exec(ctx, fmt.Sprintf(`SET maintenance_work_mem='16MB'; SET statement_timeout='%dms'; SET max_parallel_workers_per_gather=0`, buildTimeout.Milliseconds())); err != nil {
+	if _, err = conn.Exec(ctx, fmt.Sprintf(`SET maintenance_work_mem='16MB'; SET statement_timeout='%dms'; SET max_parallel_workers_per_gather=0`, r.statementBudget().Milliseconds())); err != nil {
 		return err
 	}
 	if _, err = conn.Exec(ctx, `SELECT set_config('max_parallel_maintenance_workers','0',false)
@@ -278,6 +326,9 @@ func change(ctx context.Context, conn *pgx.Conn, r *report) error {
 	current, err := inspect(ctx, conn, r.Database)
 	if err != nil || current.identity() != r.Before.identity() {
 		return errors.New("catalog changed")
+	}
+	if err = r.checkObserver(time.Now()); err != nil {
+		return err
 	}
 	r.Stage = "ddl"
 	return r.operation.apply(ctx, conn, r.Database, current)
@@ -339,7 +390,7 @@ func guarded(ctx context.Context, r *report, paths []string, job func(context.Co
 				return errors.New("disk guard")
 			}
 		}
-		return nil
+		return r.checkObserver(time.Now())
 	}
 	for range 3 {
 		if err := sample(ctx); err != nil {
@@ -349,7 +400,7 @@ func guarded(ctx context.Context, r *report, paths []string, job func(context.Co
 	if r.PeakCPU >= 75 {
 		return errors.New("CPU admission")
 	}
-	child, cancel := context.WithTimeout(ctx, 130*time.Second)
+	child, cancel := context.WithTimeout(ctx, r.statementBudget()+10*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- job(child) }()

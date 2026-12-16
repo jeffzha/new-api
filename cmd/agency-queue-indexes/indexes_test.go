@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/jackc/pgx/v5"
@@ -157,4 +159,24 @@ func TestColdScanBudget(t *testing.T) {
 	large := estimateScan(18928 << 20)
 	require.True(t, large.NoHeadroom)
 	require.Equal(t, int64(296), large.ColdReadSeconds)
+	large.observedWindow()
+	require.False(t, large.NoHeadroom)
+	require.EqualValues(t, 474, large.TimeoutSeconds)
+	over := estimateScan(25 << 30)
+	over.observedWindow()
+	require.True(t, over.NoHeadroom)
+	require.EqualValues(t, 600, over.TimeoutSeconds)
+}
+
+func TestObserverPermitBoundToReviewedBuild(t *testing.T) {
+	r := report{Observer: filepath.Join(t.TempDir(), "live"), PlanHash: strings.Repeat("a", 64)}
+	require.Error(t, r.checkObserver(time.Now()))
+	require.NoError(t, os.WriteFile(r.Observer, []byte(r.PlanHash+"\n"), 0600))
+	st, err := os.Stat(r.Observer)
+	require.NoError(t, err)
+	require.NoError(t, r.checkObserver(st.ModTime().Add(time.Second)))
+	require.Error(t, r.checkObserver(st.ModTime().Add(3*time.Second)))
+	require.Error(t, r.checkObserver(st.ModTime().Add(-time.Second)))
+	r.PlanHash = strings.Repeat("b", 64)
+	require.Error(t, r.checkObserver(st.ModTime()))
 }

@@ -83,6 +83,31 @@ describe('operations fee display', () => {
     expect(screen.getByLabelText('¥0.119997')).toBeVisible()
   })
 
+  test('keeps historical gaps, missing evidence and confirmed refunds separate', () => {
+    const renderState = (state: string, net?: string) => {
+      const log = usageLogSchema.parse({
+        id: 1, user_id: 1, created_at: 1, type: 2, content: '',
+        ops_fee: {
+          status: net ? 'unconfirmed' : 'waiting', amount: null, currency: 'CNY',
+          display_state: state, station_amount: net, refund_amount: net === '0' ? '2' : null,
+        },
+      })
+      return <OpsFeeCell fee={log.ops_fee} />
+    }
+    const view = render(renderState('historical'))
+    expect(screen.getByText('Historical fee not synced')).toBeVisible()
+    expect(screen.queryByText(/¥/)).not.toBeInTheDocument()
+    view.rerender(renderState('calculating'))
+    expect(screen.getByText('Calculating fee')).toBeVisible()
+    view.rerender(renderState('missing_basis', '0.119997'))
+    expect(screen.getByLabelText('¥0.119997')).toBeVisible()
+    expect(screen.getByText('Missing billing basis')).toBeVisible()
+    view.rerender(renderState('refunded', '0'))
+    expect(screen.getByLabelText('¥0')).toBeVisible()
+    expect(screen.getByText('Fully refunded')).toBeVisible()
+    expect(screen.queryByText('Calculating fee')).not.toBeInTheDocument()
+  })
+
   test('Chinese users see translated fee labels and calculation states', async () => {
     const i18n = createInstance()
     await i18n.init({ lng: 'zh', resources: { zh } })

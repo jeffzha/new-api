@@ -12,6 +12,10 @@ import type { UsageLog } from "../data/schema";
 type FeeRow = { request_id: string; ops_fee: UsageLog["ops_fee"] };
 type FeeSnapshot = { rows: FeeRow[]; pendingSince: Record<string, number> };
 
+function calculating(fee: UsageLog["ops_fee"]) {
+  return fee?.status === "waiting" && fee.display_state !== "historical";
+}
+
 export function useLogFees<T extends object>(
   rows: T[],
   isAdmin: boolean,
@@ -62,7 +66,7 @@ export function useLogFees<T extends object>(
       const fees = ids.map((id) => {
         // A temporarily omitted row is not evidence that its fee completed.
         const fee = received.get(id) ?? last.get(id) ?? initial.get(id);
-        if (fee?.status === "waiting") {
+        if (calculating(fee)) {
           pendingSince[id] = previous?.pendingSince[id] ?? Date.now();
         }
         return { request_id: id, ops_fee: fee };
@@ -74,9 +78,9 @@ export function useLogFees<T extends object>(
     refetchInterval: (query) => {
       if (query.state.status === "error") return 30_000;
       const pending = query.state.data
-        ? query.state.data.rows.some((row) => row.ops_fee?.status === "waiting")
+        ? query.state.data.rows.some((row) => calculating(row.ops_fee))
         : rows.some(
-            (row) => (row as Partial<UsageLog>).ops_fee?.status === "waiting",
+            (row) => calculating((row as Partial<UsageLog>).ops_fee),
           );
       if (!pending) return 30_000;
       const waiting = Object.values(query.state.data?.pendingSince ?? {});

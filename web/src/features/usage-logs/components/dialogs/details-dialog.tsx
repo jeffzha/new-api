@@ -435,7 +435,8 @@ function BillingBreakdown(props: {
         }
         mono
       />
-      {log.ops_fee?.station_amount != null && (
+      {log.ops_fee?.station_amount != null &&
+        !(log.ops_fee.display_state && log.ops_fee.amount == null) && (
         <DetailRow
           label={t('OPS calculated fee')}
           value={

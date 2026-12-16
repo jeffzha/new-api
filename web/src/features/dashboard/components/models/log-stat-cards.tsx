@@ -145,7 +145,7 @@ export function LogStatCards(props: LogStatCardsProps) {
       fullValue: formatted.fullValue,
       desc:
         config.key === 'quota' && stats?.opsPending
-          ? t('Awaiting operations fee') + ': ' + stats.opsPending
+          ? t('Calculating fee') + ': ' + stats.opsPending
           : config.description,
       icon: config.icon,
       iconTone: config.iconTone,

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -26,6 +27,39 @@ type OpsFee struct {
 	FetchedAt     int64   `json:"fetched_at"`
 	Status        string  `gorm:"type:varchar(32)" json:"status"`
 	Version       int64   `gorm:"-" json:"-"`
+	DisplayState  string  `gorm:"-" json:"display_state,omitempty"`
+}
+
+// FullyRefunded requires both a confirmed net zero and a positive refund.
+// A free call, an unknown debit or a partial refund is not a full refund.
+func (f *OpsFee) FullyRefunded() bool {
+	if f == nil || f.Currency != "CNY" || (f.Status != "available" && f.Status != "unconfirmed") || f.StationAmount == nil || f.RefundAmount == nil {
+		return false
+	}
+	net, err := decimal.NewFromString(*f.StationAmount)
+	if err != nil || !net.IsZero() {
+		return false
+	}
+	refund, err := decimal.NewFromString(*f.RefundAmount)
+	return err == nil && refund.IsPositive()
+}
+
+// Classify at read time, including cache hits. Never persist a time-dependent
+// label or change the receipt status used by existing API clients.
+func (f *OpsFee) displayState(created, since, now int64) string {
+	switch {
+	case f.FullyRefunded():
+		return "refunded"
+	case f.Status == "waiting":
+		if created > 0 && (created < since || created <= now-15*60) {
+			return "historical"
+		}
+		return "calculating"
+	case f.Status == "unconfirmed":
+		return "missing_basis"
+	default:
+		return ""
+	}
 }
 
 type OpsFeeSync struct {
@@ -159,6 +193,17 @@ func attachOpsFees(ctx context.Context, logs []*Log, fees []OpsFee, preloaded bo
 	ids := make([]string, 0, len(logs))
 	lookup := map[string]bool{}
 	now := time.Now()
+	defer func() {
+		for _, log := range logs {
+			if log.Type == LogTypeConsume && log.OpsFee != nil {
+				if state := log.OpsFee.displayState(log.CreatedAt, config.Since, now.Unix()); state != log.OpsFee.DisplayState {
+					copy := *log.OpsFee
+					copy.DisplayState = state
+					log.OpsFee = &copy
+				}
+			}
+		}
+	}()
 	for _, log := range logs {
 		if log.Type != LogTypeConsume {
 			continue

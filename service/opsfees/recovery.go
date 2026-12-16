@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/service/opsclient"
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -68,9 +69,9 @@ func (w *Worker) RecoverMissing(ctx context.Context) (err error) {
 			return err
 		}
 	}
-	found := make(map[string]bool, len(existing))
+	found := make(map[string]model.OpsFee, len(existing))
 	for _, fee := range existing {
-		found[fee.RequestID] = true
+		found[fee.RequestID] = fee
 	}
 	for _, log := range logs {
 		cursor.At, cursor.ID = log.CreatedAt, log.Id
@@ -78,10 +79,14 @@ func (w *Worker) RecoverMissing(ctx context.Context) (err error) {
 			Scope string `json:"billing_scope"`
 			Stage string `json:"settlement_stage"`
 		}
-		if found[log.RequestId] || log.Other != "" && common.UnmarshalJsonStr(log.Other, &meta) != nil || meta.Scope != w.Config.Scope {
+		old, exists := found[log.RequestId]
+		if exists && (old.Status != "unconfirmed" || old.Amount != nil || old.Currency != "CNY" || old.FullyRefunded() || old.FetchedAt > at.Add(-5*time.Minute).Unix() || old.Model != log.ModelName || old.UserID != strconv.Itoa(log.UserId)) {
 			continue
 		}
-		if meta.Stage == "preconsume" {
+		if log.Other != "" && common.UnmarshalJsonStr(log.Other, &meta) != nil || meta.Scope != w.Config.Scope {
+			continue
+		}
+		if !exists && meta.Stage == "preconsume" {
 			if err = w.recoverTaskSettlement(ctx, log); err != nil {
 				return err
 			}
@@ -97,7 +102,13 @@ func (w *Worker) RecoverMissing(ctx context.Context) (err error) {
 		}
 		if row != nil {
 			// A concurrent feed correction or refund wins over this older read.
-			result := w.DB.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(row)
+			db := w.DB.WithContext(ctx)
+			var result *gorm.DB
+			if exists {
+				result = refreshUnconfirmed(db, old, row)
+			} else {
+				result = db.Clauses(clause.OnConflict{DoNothing: true}).Create(row)
+			}
 			if err = result.Error; err != nil {
 				return err
 			}
@@ -113,6 +124,33 @@ func (w *Worker) RecoverMissing(ctx context.Context) (err error) {
 	}
 	encoded, _ := common.Marshal(cursor)
 	return model.SaveOpsFeePage(ctx, w.DB, connection, w.Owner, string(encoded), nil, at.Unix())
+}
+
+// The original charged_at often stays unchanged when OPS finishes pricing.
+// Compare the entire previous receipt, including nullable refund fields: a
+// concurrent incremental page must win even in the same fetched_at second.
+func refreshUnconfirmed(db *gorm.DB, old model.OpsFee, row *model.OpsFee) *gorm.DB {
+	previous, err := time.Parse(time.RFC3339Nano, old.ChargedAt)
+	current, parseErr := time.Parse(time.RFC3339Nano, row.ChargedAt)
+	if err != nil || parseErr != nil || current.Before(previous) || row.FetchedAt < old.FetchedAt || row.Amount == nil || row.Status != "available" || old.StationAmount != nil && row.StationAmount == nil {
+		return db.Session(&gorm.Session{})
+	}
+	if old.RefundAmount != nil {
+		if row.RefundAmount == nil {
+			return db.Session(&gorm.Session{})
+		}
+		before, e1 := decimal.NewFromString(*old.RefundAmount)
+		after, e2 := decimal.NewFromString(*row.RefundAmount)
+		if e1 != nil || e2 != nil || after.LessThan(before) {
+			return db.Session(&gorm.Session{})
+		}
+	}
+	return db.Model(&model.OpsFee{}).Where(map[string]any{
+		"connection": old.Connection, "request_id": old.RequestID, "user_id": old.UserID, "model": old.Model,
+		"currency": old.Currency, "status": "unconfirmed", "amount": nil, "station_amount": old.StationAmount,
+		"refund_amount": old.RefundAmount, "difference": old.Difference, "charged_at": old.ChargedAt, "fetched_at": old.FetchedAt,
+	}).Updates(map[string]any{"amount": row.Amount, "status": row.Status, "charged_at": row.ChargedAt, "fetched_at": row.FetchedAt,
+		"station_amount": row.StationAmount, "refund_amount": row.RefundAmount, "difference": row.Difference})
 }
 
 // recoverTaskSettlement repairs the HappyWan zero-delta gap using saved native

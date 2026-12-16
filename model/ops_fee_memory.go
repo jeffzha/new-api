@@ -116,7 +116,7 @@ func (m *opsFeeMemory) rememberLog(log *Log) {
 				raw, _ := common.Marshal(meta)
 				other = string(raw)
 			}
-			v.log = &Log{RequestId: log.RequestId, UserId: log.UserId, ModelName: log.ModelName, Type: log.Type, Other: other}
+			v.log = &Log{CreatedAt: log.CreatedAt, RequestId: log.RequestId, UserId: log.UserId, ModelName: log.ModelName, Type: log.Type, Other: other}
 		}
 	}
 }
@@ -217,7 +217,7 @@ func LogFeeLogs(ctx context.Context, ids []string, userID int) ([]*Log, error) {
 	key := strconv.Itoa(userID) + "\n" + strings.Join(missing, "\n")
 	value, err, _ := c.memory.loads.Do(key, func() (any, error) {
 		var rows []*Log
-		q := LOG_DB.WithContext(ctx).Select("request_id,user_id,model_name,type,other").Where("request_id IN ? AND type = ?", missing, LogTypeConsume)
+		q := LOG_DB.WithContext(ctx).Select("request_id,user_id,model_name,type,created_at,other").Where("request_id IN ? AND type = ?", missing, LogTypeConsume)
 		if userID > 0 {
 			q = q.Where("user_id = ?", userID)
 		}

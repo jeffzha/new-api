@@ -90,6 +90,9 @@ it('shows unavailable statistics on failure and retries without presenting zero 
           currency: 'CNY',
           confirmed: 4,
           pending: 2,
+          historical: 7,
+          missing_basis: 8,
+          refunded: 9,
         },
       },
     },
@@ -100,6 +103,10 @@ it('shows unavailable statistics on failure and retries without presenting zero 
   expect(screen.getByText('¥0.000000')).toBeVisible()
   expect(screen.getByText('OPS calculated fee')).toBeVisible()
   expect(screen.getByText('Pending deductions')).toBeVisible()
+  expect(screen.getByText('Calculating fee')).toBeVisible()
+  expect(screen.getByText('Historical fee not synced')).toBeVisible()
+  expect(screen.getByText('Missing billing basis')).toBeVisible()
+  expect(screen.getByText('Fully refunded')).toBeVisible()
   expect(screen.getByText('200')).toBeVisible()
   expect(screen.queryByText('Unavailable')).not.toBeInTheDocument()
 

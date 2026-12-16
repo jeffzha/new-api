@@ -93,7 +93,9 @@ func TestOpsFeeStatisticsAcrossDatabases(t *testing.T) {
 			own, err := SumFilteredQuota(2, at-1, at+1, "qwen", "", "", 0, "", LogStatScope{RequestID: "stat-pending", UserID: 2})
 			require.NoError(t, err)
 			require.Equal(t, net, own.OpsFee.NetAmount)
-			require.Equal(t, 1, own.OpsFee.Pending)
+			require.Zero(t, own.OpsFee.Pending)
+			require.Equal(t, 1, own.OpsFee.MissingBasis)
+			require.Equal(t, 1, filtered.OpsFee.Refunded)
 			otherUser, err := SumFilteredQuota(2, at-1, at+1, "qwen", "", "", 0, "", LogStatScope{RequestID: "stat-pending", UserID: 3})
 			require.NoError(t, err)
 			require.Zero(t, otherUser.OpsFee.NetConfirmed)
@@ -169,12 +171,13 @@ func TestOpsFeeStatisticsAcrossDatabases(t *testing.T) {
 				require.Len(t, rows, 1)
 				assert.Equal(t, "0.000080", rows[0].OpsFee.Amount)
 				assert.Equal(t, 2, rows[0].OpsFee.Confirmed)
-				assert.Equal(t, 1, rows[0].OpsFee.Pending)
+				assert.Equal(t, 1, rows[0].OpsFee.Historical)
 				canceled, cancel := context.WithCancel(context.Background())
 				cancel()
 				err = scanOpsFeeLogs(canceled, LOG_DB.Model(&Log{}), func(*Log) error { return nil })
 				assert.ErrorIs(t, err, context.Canceled)
-				assert.Equal(t, 3, stat.OpsFee.Pending)
+				assert.Zero(t, stat.OpsFee.Pending)
+				assert.Equal(t, 3, stat.OpsFee.Historical)
 				assert.Equal(t, 150003, stat.Quota)
 				rows, err = GetQuotaDataByUserId(2, at-7201, at-7199)
 				require.NoError(t, err)
@@ -225,4 +228,33 @@ func TestChannelRevisionRefreshesRemoteRouting(t *testing.T) {
 	selected, err := GetRandomSatisfiedChannel("revision-test", "qwen", 0, nil)
 	require.NoError(t, err)
 	require.Nil(t, selected)
+}
+
+func TestReceiptStateRequiresEvidenceAndSurvivesCache(t *testing.T) {
+	old := opsFeeRuntime.Load()
+	t.Cleanup(func() { opsFeeRuntime.Store(old) })
+	now := time.Now().Unix()
+	ConfigureOpsFees(&OpsFeeRuntime{Connection: "receipts", Since: now - 120})
+	l := &Log{Type: LogTypeConsume, UserId: 17, RequestId: "historical", ModelName: "m", CreatedAt: now - 121}
+	RememberOpsFeePending(l)
+	logs, err := LogFeeLogs(context.Background(), []string{l.RequestId}, 17)
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	require.NoError(t, AttachOpsFees(context.Background(), logs))
+	assert.Equal(t, "historical", logs[0].OpsFee.DisplayState)
+	assert.Equal(t, "waiting", logs[0].OpsFee.Status)
+	zero, positive := "0.000000", "0.3"
+	row := OpsFee{Connection: "receipts", RequestID: l.RequestId, UserID: "17", Model: "m", Status: "unconfirmed", Currency: "CNY", StationAmount: &zero}
+	assert.False(t, row.FullyRefunded())
+	row.RefundAmount = &positive
+	AcceptOpsFeeResults("receipts", []OpsFee{row}, true)
+	require.NoError(t, AttachOpsFees(context.Background(), logs))
+	var sum OpsFeeSummary
+	sum.add(logs[0].OpsFee)
+	assert.Equal(t, "refunded", logs[0].OpsFee.DisplayState)
+	assert.Equal(t, 1, sum.Refunded)
+	assert.Equal(t, "0.000000", sum.NetAmount)
+	assert.Zero(t, sum.NetPending+sum.Pending+sum.MissingBasis+sum.Historical)
+	row.StationAmount = &positive
+	assert.False(t, row.FullyRefunded())
 }

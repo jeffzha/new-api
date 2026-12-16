@@ -57,6 +57,26 @@ export function OpsFeeCell(props: {
       </TooltipProvider>
     )
   }
+  const states = {
+    calculating: t('Calculating fee'),
+    historical: t('Historical fee not synced'),
+    missing_basis: t('Missing billing basis'),
+    refunded: t('Fully refunded'),
+  }
+  if (fee.display_state) {
+    return (
+      <span className='inline-flex flex-col items-start gap-0.5'>
+        {fee.station_amount != null && fee.status !== 'waiting' && (
+          <LogCostBadge value={`¥${fee.station_amount}`} />
+        )}
+        <StatusBadge
+          label={states[fee.display_state]}
+          variant='neutral'
+          copyable={false}
+        />
+      </span>
+    )
+  }
   if (fee.station_amount != null && fee.status !== 'waiting') {
     return <LogCostBadge value={`¥${fee.station_amount}`} />
   }

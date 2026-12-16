@@ -174,6 +174,8 @@ func TestMissingReceiptRecoveryAcrossDialects(t *testing.T) {
 				case "unknown":
 					w.WriteHeader(404)
 					return
+				case "late-race":
+					require.NoError(t, db.Model(&model.OpsFee{}).Where("connection = ? AND request_id = ?", "missing", id).Updates(map[string]any{"station_amount": "0.75", "refund_amount": "0.50"}).Error)
 				case "racing":
 					amount := "9.99"
 					require.NoError(t, db.Create(&model.OpsFee{Connection: "missing", RequestID: id, UserID: "15", Model: "sample", Amount: &amount, Status: "available", Currency: "CNY", ChargedAt: now.UTC().Format(time.RFC3339)}).Error)
@@ -229,6 +231,34 @@ func TestMissingReceiptRecoveryAcrossDialects(t *testing.T) {
 			assert.Equal(t, "9.99", *fee.Amount, "later feed result wins")
 			require.NoError(t, db.Model(&model.OpsFee{}).Where("request_id = ?", "unknown").Count(&count).Error)
 			assert.Zero(t, count, "unknown cost must not become zero")
+			// A price may be resolved after the incremental cursor has passed it.
+			// Only re-read the receipt: do not replay a task or a wallet write.
+			zero, refund, net := "0.000000", "1.25", "1.25"
+			for j, id := range []string{"paid-back", "late-price", "late-race"} {
+				row := model.OpsFee{Connection: "missing", RequestID: id, UserID: "15", Model: "sample", Currency: "CNY", Status: "unconfirmed", StationAmount: &net, ChargedAt: now.Add(-time.Hour).UTC().Format(time.RFC3339), FetchedAt: now.Unix() - 900}
+				if j == 0 {
+					row.StationAmount, row.RefundAmount = &zero, &refund
+				}
+				require.NoError(t, db.Create(&row).Error)
+				require.NoError(t, db.Create(&model.Log{CreatedAt: now.Unix() - 130 + int64(j), Type: 2, UserId: 15, ModelName: "sample", RequestId: id}).Error)
+			}
+			for range 2 {
+				now = now.Add(30 * time.Second)
+				require.NoError(t, blue.RecoverMissing(context.Background()))
+			}
+			assert.Equal(t, []string{"pending-video", "refund", "unknown", "racing", "late-price", "late-race"}, calls)
+			fee = model.OpsFee{}
+			require.NoError(t, db.First(&fee, "connection = ? AND request_id = ?", "missing", "late-price").Error)
+			assert.Equal(t, "available", fee.Status)
+			require.NotNil(t, fee.Amount)
+			assert.Equal(t, "1.25", *fee.Amount)
+			assert.True(t, fee.FullyRefunded())
+			fee = model.OpsFee{}
+			require.NoError(t, db.First(&fee, "connection = ? AND request_id = ?", "missing", "late-race").Error)
+			assert.Equal(t, "unconfirmed", fee.Status)
+			require.NotNil(t, fee.RefundAmount)
+			assert.Equal(t, "0.50", *fee.RefundAmount, "concurrent partial refund must win even with same timestamp")
+
 			var state model.OpsFeeSync
 			require.NoError(t, db.First(&state, "connection = ?", "missing").Error)
 			assert.Equal(t, "normal-feed-unchanged", state.Cursor)

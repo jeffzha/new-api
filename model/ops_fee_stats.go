@@ -25,6 +25,9 @@ type OpsFeeSummary struct {
 	Currency     string `json:"currency"`
 	Confirmed    int    `json:"confirmed"`
 	Pending      int    `json:"pending"`
+	Historical   int    `json:"historical"`
+	MissingBasis int    `json:"missing_basis"`
+	Refunded     int    `json:"refunded"`
 }
 
 func (s *OpsFeeSummary) add(fee *OpsFee) {
@@ -41,13 +44,23 @@ func (s *OpsFeeSummary) add(fee *OpsFee) {
 	} else {
 		s.NetPending++
 	}
+	if fee != nil && fee.DisplayState == "refunded" {
+		s.Refunded++
+	}
 	if fee == nil || fee.Status != "available" || fee.Amount == nil || fee.Currency != "CNY" {
-		s.Pending++
+		switch {
+		case fee == nil || fee.DisplayState == "calculating":
+			s.Pending++
+		case fee.DisplayState == "historical":
+			s.Historical++
+		case fee.DisplayState != "refunded":
+			s.MissingBasis++
+		}
 		return
 	}
 	amount, err := decimal.NewFromString(*fee.Amount)
 	if err != nil {
-		s.Pending++
+		s.MissingBasis++
 		return
 	}
 	total, _ := decimal.NewFromString(s.Amount)

@@ -49,6 +49,9 @@ export const usageLogSchema = z.object({
   ops_fee: z
     .object({
       status: z.enum(['waiting', 'available', 'unconfirmed']),
+      display_state: z
+        .enum(['calculating', 'historical', 'missing_basis', 'refunded'])
+        .optional(),
       amount: z.string().nullable(),
       currency: z.string(),
       station_amount: z.string().nullable().optional(),

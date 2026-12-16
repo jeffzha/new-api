@@ -163,9 +163,30 @@ export function CommonLogsStats() {
       )}
       {!!stats?.ops_fee?.pending && (
         <StatBadge
-          label={t('Awaiting operations fee')}
+          label={t('Calculating fee')}
           value={stats.ops_fee.pending}
           accent='bg-amber-500/70'
+        />
+      )}
+      {!!fee?.historical && (
+        <StatBadge
+          label={t('Historical fee not synced')}
+          value={fee.historical}
+          accent='bg-slate-400/70'
+        />
+      )}
+      {!!fee?.missing_basis && (
+        <StatBadge
+          label={t('Missing billing basis')}
+          value={fee.missing_basis}
+          accent='bg-amber-500/70'
+        />
+      )}
+      {!!fee?.refunded && (
+        <StatBadge
+          label={t('Fully refunded')}
+          value={fee.refunded}
+          accent='bg-slate-400/70'
         />
       )}
       <StatBadge

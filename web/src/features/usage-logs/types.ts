@@ -281,6 +281,9 @@ export interface LogStatistics {
     net_pending?: number
     confirmed: number
     pending: number
+    historical?: number
+    missing_basis?: number
+    refunded?: number
   } | null
   quota: number
   rpm: number

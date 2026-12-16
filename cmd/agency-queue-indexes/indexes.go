@@ -56,12 +56,24 @@ type indexInfo struct {
 	ActiveOnly bool   `json:"activeOnly"`
 }
 
+// Report only registered objects on this table. A failed concurrent build can
+// be maintained by INSERT/UPDATE even though the planner cannot use it.
+type invalidIndex struct {
+	Name  string `json:"name"`
+	ID    uint32 `json:"oid"`
+	File  uint32 `json:"file"`
+	Valid bool   `json:"valid"`
+	Ready bool   `json:"readyForWrites"`
+	Live  bool   `json:"live"`
+}
+
 type layout struct {
 	TableID    uint32               `json:"tableOid"`
 	File       uint32               `json:"tableFile"`
 	DatabaseID uint32               `json:"databaseOid"`
 	ActiveOnly bool                 `json:"activeOnly"`
 	Indexes    map[string]indexInfo `json:"indexes"`
+	Invalid    []invalidIndex       `json:"invalidIndexes,omitempty"`
 }
 
 func digest(v any) string {
@@ -89,7 +101,8 @@ func inspect(ctx context.Context, db reader, database string) (layout, error) {
 	}
 	rows, err := db.Query(ctx, `SELECT d.oid,t.oid,pg_relation_filenode(t.oid),c.relname,c.oid,
  pg_relation_filenode(c.oid),pg_relation_size(c.oid),i.indisprimary,
- i.indrelid=t.oid AND i.indisvalid AND i.indisready AND i.indislive AND NOT i.indisreplident
+ i.indisvalid,i.indisready,i.indislive,
+ i.indrelid=t.oid AND NOT i.indisreplident
  AND NOT i.indisexclusion AND NOT i.indisclustered AND c.relkind='i' AND c.relowner=t.relowner,
  pg_get_indexdef(i.indexrelid)
  FROM pg_database d JOIN pg_class t ON t.oid='public.agency_hub_ops_events'::regclass
@@ -103,12 +116,12 @@ func inspect(ctx context.Context, db reader, database string) (layout, error) {
 	state.Indexes = make(map[string]indexInfo)
 	for rows.Next() {
 		var name, def string
-		var primary, valid bool
+		var primary, owned, valid, readyForWrites, live bool
 		var item indexInfo
-		if err = rows.Scan(&state.DatabaseID, &state.TableID, &state.File, &name, &item.ID, &item.File, &item.Bytes, &primary, &valid, &def); err != nil {
+		if err = rows.Scan(&state.DatabaseID, &state.TableID, &state.File, &name, &item.ID, &item.File, &item.Bytes, &primary, &valid, &readyForWrites, &live, &owned, &def); err != nil {
 			return state, err
 		}
-		if !valid || primary != (name == "agency_hub_ops_events_pkey") {
+		if !owned || primary != (name == "agency_hub_ops_events_pkey") {
 			return state, errors.New("invalid or unready index")
 		}
 		want, known := fixed[name]
@@ -128,10 +141,17 @@ func inspect(ctx context.Context, db reader, database string) (layout, error) {
 		if !known || def != prefix+name+" ON "+table+" USING btree "+want {
 			return state, errors.New("index definition conflict")
 		}
+		if !valid || !readyForWrites || !live {
+			state.Invalid = append(state.Invalid, invalidIndex{Name: name, ID: item.ID, File: item.File, Valid: valid, Ready: readyForWrites, Live: live})
+			continue
+		}
 		state.Indexes[name] = item
 	}
 	if err = rows.Err(); err != nil {
 		return state, err
+	}
+	if len(state.Invalid) != 0 {
+		return state, errors.New("invalid or unready index")
 	}
 	for n := range fixed {
 		if _, ok := state.Indexes[n]; !ok {

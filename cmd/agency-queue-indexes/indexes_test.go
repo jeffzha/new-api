@@ -54,6 +54,38 @@ func TestOnlineQueueIndexLifecycle(t *testing.T) {
 	get := func() layout { t.Helper(); v, e := inspect(ctx, c, dbname); require.NoError(t, e); return v }
 	initial := get()
 	require.False(t, initial.ActiveOnly)
+	prepare := operation{Action: "prepare", Lane: "due"}
+	preview := report{Database: dbname, Expected: "full", operation: prepare}
+	require.NoError(t, execute(ctx, c, &preview, "", ""))
+	require.NotNil(t, preview.Scan)
+	require.Positive(t, preview.Scan.HeapBytes)
+	require.Equal(t, preview.Scan.HeapBytes*2, preview.Scan.ColdReadBytes)
+	require.False(t, preview.Scan.NoHeadroom)
+	// A prior read snapshot can time out the last phase of a concurrent build.
+	// The planner ignores the leftover, but writers are already maintaining it.
+	hold, err := pool.Begin()
+	require.NoError(t, err)
+	defer hold.Rollback()
+	_, err = hold.Exec(`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`)
+	require.NoError(t, err)
+	_, err = hold.Exec(`SELECT id FROM public.agency_hub_ops_events LIMIT 1`)
+	require.NoError(t, err)
+	require.Error(t, prepare.apply(ctx, c, dbname, initial))
+	require.NoError(t, hold.Rollback())
+	blocked := report{Database: dbname, Expected: "full", operation: operation{Action: "check"}}
+	require.Error(t, execute(ctx, c, &blocked, "", ""))
+	require.Equal(t, "catalog", blocked.Stage)
+	require.Empty(t, blocked.PlanHash)
+	require.Len(t, blocked.Before.Invalid, 1)
+	residue := blocked.Before.Invalid[0]
+	require.Equal(t, "idx_agency_ops_active_due", residue.Name)
+	require.False(t, residue.Valid)
+	require.True(t, residue.Ready && residue.Live)
+	require.Positive(t, residue.ID)
+	require.Positive(t, residue.File)
+	_, err = c.Exec(ctx, `DROP INDEX CONCURRENTLY public.idx_agency_ops_active_due`)
+	require.NoError(t, err)
+	require.Equal(t, initial.identity(), get().identity())
 	apply := func(op operation) {
 		t.Helper()
 		pre := get()
@@ -115,4 +147,14 @@ func TestOnlineQueueIndexLifecycle(t *testing.T) {
 	require.Equal(t, event, original)
 	event.ID = 0
 	require.Error(t, db.Create(&event).Error)
+}
+
+func TestColdScanBudget(t *testing.T) {
+	// A single pass on this heap fits into 120 s; two without headroom do not.
+	boundary := estimateScan(7680 << 20)
+	require.True(t, boundary.NoHeadroom)
+	require.Equal(t, boundary.TimeoutSeconds, boundary.ColdReadSeconds)
+	large := estimateScan(18928 << 20)
+	require.True(t, large.NoHeadroom)
+	require.Equal(t, int64(296), large.ColdReadSeconds)
 }

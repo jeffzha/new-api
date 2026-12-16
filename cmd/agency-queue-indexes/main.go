@@ -30,27 +30,48 @@ import (
 // Set via -ldflags from a clean, pinned release checkout.
 var revision string
 
+const buildTimeout = 120 * time.Second
+
+// Two cold heap passes are a planning scenario, not an IO throttle or a
+// runtime prediction. Sort, index writes and waits require separate headroom.
+type scanEstimate struct {
+	HeapBytes       int64 `json:"heapBytes"`
+	ColdReadBytes   int64 `json:"coldReadBytes"`
+	ReferenceMiBps  int64 `json:"referenceMiBps"`
+	ColdReadSeconds int64 `json:"coldReadSeconds"`
+	TimeoutSeconds  int64 `json:"timeoutSeconds"`
+	NoHeadroom      bool  `json:"noColdScanHeadroom"`
+}
+
+func estimateScan(heapBytes int64) scanEstimate {
+	const rate = 128 << 20
+	seconds := (2*heapBytes + rate - 1) / rate
+	limit := int64(buildTimeout / time.Second)
+	return scanEstimate{HeapBytes: heapBytes, ColdReadBytes: 2 * heapBytes, ReferenceMiBps: rate >> 20, ColdReadSeconds: seconds, TimeoutSeconds: limit, NoHeadroom: seconds >= limit}
+}
+
 type report struct {
 	operation
-	Site       string    `json:"site"`
-	Database   string    `json:"database"`
-	Expected   string    `json:"expectedLive"`
-	Revision   string    `json:"revision"`
-	Executable string    `json:"toolSha256"`
-	Registry   string    `json:"definitionsSha256"`
-	At         time.Time `json:"at"`
-	Before     layout    `json:"before"`
-	Verified   layout    `json:"verified"`
-	Plan       []string  `json:"planned"`
-	Skipped    []string  `json:"skipped"`
-	Changed    []string  `json:"changed"`
-	PlanHash   string    `json:"planHash"`
-	Evidence   string    `json:"evidenceSha256,omitempty"`
-	Stage      string    `json:"stage"`
-	Applied    bool      `json:"applied"`
-	Ready      bool      `json:"ready"`
-	PeakCPU    float64   `json:"peakHostCPU"`
-	PeakDisk   float64   `json:"peakDisk"`
+	Site       string        `json:"site"`
+	Database   string        `json:"database"`
+	Expected   string        `json:"expectedLive"`
+	Revision   string        `json:"revision"`
+	Executable string        `json:"toolSha256"`
+	Registry   string        `json:"definitionsSha256"`
+	At         time.Time     `json:"at"`
+	Before     layout        `json:"before"`
+	Verified   layout        `json:"verified"`
+	Plan       []string      `json:"planned"`
+	Skipped    []string      `json:"skipped"`
+	Changed    []string      `json:"changed"`
+	PlanHash   string        `json:"planHash"`
+	Evidence   string        `json:"evidenceSha256,omitempty"`
+	Stage      string        `json:"stage"`
+	Applied    bool          `json:"applied"`
+	Ready      bool          `json:"ready"`
+	PeakCPU    float64       `json:"peakHostCPU"`
+	PeakDisk   float64       `json:"peakDisk"`
+	Scan       *scanEstimate `json:"scanEstimate,omitempty"`
 }
 
 func main() {
@@ -187,7 +208,20 @@ func execute(ctx context.Context, conn *pgx.Conn, r *report, apply, evidence str
 			return err
 		}
 	}
-	r.PlanHash = digest([]any{r.Site, r.Database, r.Expected, r.Registry, r.Revision, r.Executable, r.Evidence, r.operation, r.Before.identity(), conn.Config().Host, conn.Config().Port, boot, port, version, systemID, data, mounts})
+	var scanSeconds int64
+	if len(r.Plan) > 0 && (r.Action == "prepare" || r.Action == "prepare-rollback" || r.Action == "retire") {
+		// Retiring the full fallback also means budgeting its potential rebuild.
+		var heapBytes int64
+		if err = conn.QueryRow(ctx, `SELECT pg_relation_size('public.agency_hub_ops_events'::regclass)`).Scan(&heapBytes); err != nil {
+			return err
+		}
+		scan := estimateScan(heapBytes)
+		r.Scan = &scan
+		// Ordinary deliveries can grow the heap between preview and apply.
+		// Re-approve a change in the rounded time budget, not each new page.
+		scanSeconds = scan.ColdReadSeconds
+	}
+	r.PlanHash = digest([]any{r.Site, r.Database, r.Expected, r.Registry, r.Revision, r.Executable, r.Evidence, r.operation, r.Before.identity(), conn.Config().Host, conn.Config().Port, boot, port, version, systemID, data, mounts, scanSeconds})
 	if apply != "" {
 		if apply != r.PlanHash || evidence == "" || r.Action == "check" {
 			return errors.New("evidence or plan drift")
@@ -234,7 +268,7 @@ func change(ctx context.Context, conn *pgx.Conn, r *report) error {
 	if err != nil || busy {
 		return errors.New("busy database")
 	}
-	if _, err = conn.Exec(ctx, `SET maintenance_work_mem='16MB'; SET statement_timeout='120s'; SET max_parallel_workers_per_gather=0`); err != nil {
+	if _, err = conn.Exec(ctx, fmt.Sprintf(`SET maintenance_work_mem='16MB'; SET statement_timeout='%dms'; SET max_parallel_workers_per_gather=0`, buildTimeout.Milliseconds())); err != nil {
 		return err
 	}
 	if _, err = conn.Exec(ctx, `SELECT set_config('max_parallel_maintenance_workers','0',false)

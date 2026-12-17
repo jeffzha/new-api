@@ -167,25 +167,35 @@ func (w *Worker) recentRefund(ctx context.Context, at time.Time) (*model.Log, *m
 	var refunds []model.Log
 	logs := w.LogDB.WithContext(ctx)
 	db := w.DB.WithContext(ctx)
-	if err := logs.Select("user_id,model_name,other").Where("type = ? AND created_at >= ? AND created_at < ?", model.LogTypeRefund, max(w.Config.Since, at.Add(-time.Hour).Unix()), at.Add(-30*time.Second).Unix()).Order("created_at DESC,id DESC").Limit(32).Find(&refunds).Error; err != nil {
+	if err := logs.Select("request_id,user_id,model_name,other,quota").Where("type = ? AND created_at >= ? AND created_at < ?", model.LogTypeRefund, max(w.Config.Since, at.Add(-time.Hour).Unix()), at.Add(-30*time.Second).Unix()).Order("created_at DESC,id DESC").Limit(32).Find(&refunds).Error; err != nil {
 		return nil, nil, err
 	}
 	type metadata struct {
-		Scope string `json:"billing_scope"`
-		Task  string `json:"task_id"`
-		Stage string `json:"settlement_stage"`
+		Scope     string `json:"billing_scope"`
+		Task      string `json:"task_id"`
+		Stage     string `json:"settlement_stage"`
+		Reason    string `json:"reason"`
+		Request   string `json:"request_id"`
+		Direction string `json:"quota_direction"`
 	}
+	var credits []model.Log
 	ids := []string{}
 	byTask := map[string]model.Log{}
 	for _, r := range refunds {
 		var m metadata
-		if common.UnmarshalJsonStr(r.Other, &m) == nil && m.Scope == w.Config.Scope && m.Task != "" && m.Stage == "settle" {
+		if common.UnmarshalJsonStr(r.Other, &m) != nil || m.Scope != w.Config.Scope {
+			continue
+		}
+		if m.Reason == "text_cache_price_correction" && m.Direction == model.LogQuotaCredit && r.Quota > 0 && r.RequestId != "" && r.RequestId == m.Request && r.UserId > 0 {
+			credits = append(credits, r)
+		}
+		if m.Task != "" && m.Stage == "settle" {
 			ids = append(ids, m.Task)
 			byTask[m.Task] = r
 		}
 	}
 	if len(ids) == 0 {
-		return nil, nil, nil
+		return w.recentCredit(db, logs, credits)
 	}
 	var tasks []model.Task
 	if err := db.Select("task_id,user_id,private_data").Where("task_id IN ? AND status = ? AND quota = 0", ids, model.TaskStatusFailure).Find(&tasks).Error; err != nil {
@@ -200,7 +210,7 @@ func (w *Worker) recentRefund(ctx context.Context, at time.Time) (*model.Log, *m
 		}
 	}
 	if len(requests) == 0 {
-		return nil, nil, nil
+		return w.recentCredit(db, logs, credits)
 	}
 	var fees []model.OpsFee
 	if err := db.Where("connection = ? AND request_id IN ?", w.Config.Connection, requests).Find(&fees).Error; err != nil {
@@ -224,6 +234,42 @@ func (w *Worker) recentRefund(ctx context.Context, at time.Time) (*model.Log, *m
 		var m metadata
 		if originalRequest(t, &log) && log.ModelName == f.Model && common.UnmarshalJsonStr(log.Other, &m) == nil && m.Scope == w.Config.Scope && m.Task == t.TaskID && m.Stage == "preconsume" {
 			return &log, &f, nil
+		}
+		break
+	}
+	return w.recentCredit(db, logs, credits)
+}
+
+// Cache credits carry the original request ID. Use the existing shared
+// recovery budget; the local log only selects which OPS receipt to re-read.
+func (w *Worker) recentCredit(db, logs *gorm.DB, credits []model.Log) (*model.Log, *model.OpsFee, error) {
+	if len(credits) == 0 {
+		return nil, nil, nil
+	}
+	ids := make([]string, 0, len(credits))
+	byID := make(map[string]model.Log, len(credits))
+	for _, r := range credits {
+		ids = append(ids, r.RequestId)
+		byID[r.RequestId] = r
+	}
+	var fees []model.OpsFee
+	if err := db.Where("connection=? AND request_id IN ? AND status=? AND refund_amount IS NULL", w.Config.Connection, ids, "available").Order("fetched_at,request_id").Find(&fees).Error; err != nil {
+		return nil, nil, err
+	}
+	for _, f := range fees {
+		r := byID[f.RequestID]
+		if f.Amount == nil || f.StationAmount == nil || f.Currency != "CNY" || f.Model != r.ModelName || f.UserID != strconv.Itoa(r.UserId) {
+			continue
+		}
+		var original []model.Log
+		if err := logs.Select("user_id,model_name,request_id,other").Where("request_id=? AND type=? AND created_at>=?", f.RequestID, model.LogTypeConsume, w.Config.Since).Limit(2).Find(&original).Error; err != nil {
+			return nil, nil, err
+		}
+		var m struct {
+			Scope string `json:"billing_scope"`
+		}
+		if len(original) == 1 && original[0].UserId == r.UserId && original[0].ModelName == r.ModelName && common.UnmarshalJsonStr(original[0].Other, &m) == nil && m.Scope == w.Config.Scope {
+			return &original[0], &f, nil
 		}
 		break
 	}
@@ -258,11 +304,34 @@ func (w *Worker) recoverOne(ctx context.Context, log *model.Log, old model.OpsFe
 	return nil
 }
 
+// A late partial refund may change net consumption but never the quote.
+// Require a matching increase in refunded money down to the last micro-yuan.
+func advancesPartialRefund(old, row model.OpsFee) bool {
+	if row.Status != "available" || row.Currency != "CNY" || row.Currency != old.Currency || old.Connection != row.Connection || old.RequestID != row.RequestID || old.Model != row.Model || old.UserID != row.UserID || row.RefundAmount == nil {
+		return false
+	}
+	var v [6]decimal.Decimal
+	for i, p := range []*string{old.Amount, row.Amount, old.StationAmount, row.StationAmount, old.RefundAmount, row.RefundAmount} {
+		if p == nil {
+			if i == 4 {
+				continue
+			}
+			return false
+		}
+		n, err := decimal.NewFromString(*p)
+		if err != nil || n.IsNegative() {
+			return false
+		}
+		v[i] = n
+	}
+	return v[0].Equal(v[1]) && v[3].IsPositive() && v[2].GreaterThan(v[3]) && v[2].Sub(v[3]).Equal(v[5].Sub(v[4]))
+}
+
 // The original charged_at often stays unchanged when OPS finishes pricing.
 // Compare the entire previous receipt, including nullable refund fields: a
 // concurrent incremental page must win even in the same fetched_at second.
 func refreshRecoveredReceipt(db *gorm.DB, old model.OpsFee, row *model.OpsFee) *gorm.DB {
-	if old.FullyRefunded() || old.Status == "available" && !row.FullyRefunded() {
+	if old.FullyRefunded() || old.Status == "available" && !row.FullyRefunded() && !advancesPartialRefund(old, *row) {
 		return db.Session(&gorm.Session{})
 	}
 	if row.Amount == nil && row.FullyRefunded() && old.Status == "available" {

@@ -168,6 +168,9 @@ func TestMissingReceiptRecoveryAcrossDialects(t *testing.T) {
 				id := strings.TrimPrefix(r.URL.Path, "/api/v1/catalog/v1/charges/")
 				calls = append(calls, id)
 				switch id {
+				case "partial-cache":
+					w.Write([]byte(`{"data":{"requestId":"partial-cache","userId":"15","status":"charged","logFee":{"requestId":"partial-cache","userId":"15","model":"sample","opsAmount":"1.00","stationAmount":"1","refundAmount":"0.25","difference":"0","chargedAt":"2026-12-07T23:00:00Z"}}}`))
+					return
 				case "pending-video":
 					w.Write([]byte(`{"data":{"status":"pending"}}`))
 					return
@@ -301,6 +304,32 @@ func TestMissingReceiptRecoveryAcrossDialects(t *testing.T) {
 			require.NoError(t, db.First(&fee, "connection = ? AND request_id = ?", "missing", original).Error)
 			require.True(t, fee.FullyRefunded())
 			require.Nil(t, fee.Amount)
+			// A refund for an older original can be behind both cursors.
+			const id = "partial-cache"
+			price := "1"
+			old := model.OpsFee{Connection: "missing", RequestID: id, UserID: "15", Model: "sample", Currency: "CNY", Status: "available", Amount: &price, StationAmount: &net, ChargedAt: "2026-12-07T23:00:00Z", FetchedAt: now.Unix() - 400}
+			require.NoError(t, db.Create(&old).Error)
+			require.NoError(t, db.Create(&model.Log{Type: model.LogTypeConsume, UserId: 15, ModelName: "sample", RequestId: id, CreatedAt: now.Add(-10 * 24 * time.Hour).Unix(), Other: `{}`}).Error)
+			require.NoError(t, db.Create(&model.Log{Type: model.LogTypeRefund, UserId: 15, ModelName: "sample", RequestId: id, Quota: 17123, CreatedAt: now.Unix(), Other: `{"reason":"text_cache_price_correction","quota_direction":"credit","request_id":"partial-cache"}`}).Error)
+			now = now.Add(90 * time.Second)
+			n = len(calls)
+			require.NoError(t, blue.RecoverMissing(context.Background()))
+			require.NoError(t, green.RecoverMissing(context.Background()))
+			require.Equal(t, []string{id}, calls[n:])
+			fee = model.OpsFee{}
+			require.NoError(t, db.First(&fee, "connection=? AND request_id=?", "missing", id).Error)
+			require.NotNil(t, fee.RefundAmount)
+			require.Equal(t, "0.25", *fee.RefundAmount)
+			require.Equal(t, "1", *fee.StationAmount)
+			require.False(t, fee.FullyRefunded())
+			wrong := "1.1"
+			bad := fee
+			bad.Amount = &wrong
+			require.False(t, advancesPartialRefund(old, bad))
+			bad = fee
+			bad.StationAmount = &wrong
+			require.False(t, advancesPartialRefund(old, bad))
+			require.Zero(t, refreshRecoveredReceipt(db, old, &fee).RowsAffected, "stale receipt cannot win a race")
 			var state model.OpsFeeSync
 			require.NoError(t, db.First(&state, "connection = ?", "missing").Error)
 			assert.Equal(t, "normal-feed-unchanged", state.Cursor)

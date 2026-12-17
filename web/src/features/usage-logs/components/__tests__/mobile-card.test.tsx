@@ -59,12 +59,13 @@ const log = usageLogSchema.parse({
 })
 
 function Fixture(props: {
+  root?: boolean
   admin?: boolean
   visibility?: VisibilityState
   logs?: UsageLog[]
   loading?: boolean
 }) {
-  const columns = useCommonLogsColumns(props.admin ?? true, false)
+  const columns = useCommonLogsColumns(props.admin ?? true, props.root ?? false)
   const context = useUsageLogsContext()
   // TanStack Table owns mutable row models; this fixture is deliberately not compiled.
   // oxlint-disable-next-line react/incompatible-library
@@ -105,9 +106,26 @@ function renderLogs(
   )
 }
 
+it('keeps local usage for non-root mobile views with cached fee data', () => {
+  renderLogs(
+    {
+      logs: [
+        {
+          ...log,
+          ops_fee: { status: 'available', amount: '0.012345', currency: 'CNY' },
+        },
+      ],
+    },
+    true
+  )
+  expect(screen.queryByLabelText('¥0.012345')).not.toBeInTheDocument()
+  expect(screen.getByLabelText(formatLogQuota(log.quota))).toBeVisible()
+})
+
 it('shows a single OPS cost badge on mobile without exposing the local charge', () => {
   renderLogs(
     {
+      root: true,
       logs: [
         {
           ...log,

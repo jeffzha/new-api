@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 )
@@ -14,8 +15,13 @@ func GetUserLogOpsFees(c *gin.Context) { getLogOpsFees(c, true) }
 func GetAllLogOpsFees(c *gin.Context)  { getLogOpsFees(c, false) }
 
 // A fee refresh never searches the log list, counts rows or waits for OPS.
-// Self logs use display IDs, so authorization is resolved by request ID in LOG_DB.
+// Fee receipts are internal reconciliation data, including in a personal view.
 func getLogOpsFees(c *gin.Context, self bool) {
+	c.Header("Cache-Control", "no-store")
+	if self || c.GetInt("role") != common.RoleRootUser {
+		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Forbidden"})
+		return
+	}
 	var body struct {
 		RequestIDs []string `json:"request_ids"`
 	}
@@ -36,17 +42,9 @@ func getLogOpsFees(c *gin.Context, self bool) {
 			seen[id] = true
 		}
 	}
-	if self && c.GetInt("id") <= 0 {
-		c.Status(401)
-		return
-	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
 	defer cancel()
-	userID := 0
-	if self {
-		userID = c.GetInt("id")
-	}
-	logs, err := model.LogFeeLogs(ctx, ids, userID)
+	logs, err := model.LogFeeLogs(ctx, ids, 0)
 	if err != nil || model.AttachOpsFees(ctx, logs) != nil {
 		c.JSON(503, gin.H{"success": false, "message": "Fees temporarily unavailable"})
 		return
@@ -55,6 +53,5 @@ func getLogOpsFees(c *gin.Context, self bool) {
 	for _, log := range logs {
 		items = append(items, gin.H{"request_id": log.RequestId, "ops_fee": log.OpsFee})
 	}
-	c.Header("Cache-Control", "no-store")
 	c.JSON(200, gin.H{"success": true, "data": items})
 }

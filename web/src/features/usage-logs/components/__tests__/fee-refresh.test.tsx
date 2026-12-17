@@ -90,7 +90,7 @@ it("refreshes only fees of retrieved rows while preserving search time and list"
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
   vi.setSystemTime(new Date("2026-11-17T01:30:25Z"));
   vi.spyOn(window, "scrollTo").mockImplementation(() => {});
-  useAuthStore.getState().auth.setUser({ id: 1, username: "preview", role: 1 });
+  useAuthStore.getState().auth.setUser({ id: 1, username: "preview", role: 100 });
   const row = usageLogSchema.parse({
     id: 1,
     user_id: 1,
@@ -103,7 +103,8 @@ it("refreshes only fees of retrieved rows while preserving search time and list"
   });
   const lists: URLSearchParams[] = [];
   vi.spyOn(api, "get").mockImplementation(async (url) => {
-    if (url.startsWith("/api/log/self?")) {
+    if (url === "/api/group/") return { data: { success: true, data: [] } };
+    if (url.startsWith("/api/log/?")) {
       lists.push(new URLSearchParams(url.split("?")[1]));
       return { data: { success: true, data: { items: [row], total: 1 } } };
     }
@@ -172,7 +173,7 @@ it("refreshes only fees of retrieved rows while preserving search time and list"
   await waitFor(() => expect(screen.getByLabelText("¥0.42")).toBeVisible());
   expect(lists).toHaveLength(1);
   expect(post).toHaveBeenCalledWith(
-    "/api/log/self/ops-fees",
+    "/api/log/ops-fees",
     { request_ids: ["request-1"] },
     expect.objectContaining({ skipErrorHandler: true }),
   );

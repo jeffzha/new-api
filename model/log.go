@@ -803,6 +803,7 @@ func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelNa
 }
 
 type LogStatScope struct {
+	SkipOpsFees       bool
 	UserID            int
 	RequestID         string
 	UpstreamRequestID string
@@ -877,7 +878,7 @@ func SumFilteredQuota(logType int, startTimestamp, endTimestamp int64, modelName
 	stat.Rpm = rateStat.Rpm
 	stat.Tpm = rateStat.Tpm
 
-	if OpsFeesEnabled() {
+	if !scope.SkipOpsFees && OpsFeesEnabled() {
 		result, feeErr := aggregateOpsFeeLogs(tx, false)
 		if feeErr != nil {
 			return stat, feeErr

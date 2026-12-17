@@ -40,6 +40,22 @@ func TestOpsFeeStatisticsAcrossDatabases(t *testing.T) {
 			require.NoError(t, db.Where("1=1").Delete(&OpsFee{}).Error)
 			ConfigureOpsFees(&OpsFeeRuntime{Connection: "statistics-local"})
 			at := time.Now().Unix() - 5
+			zeroFee := "0.000000"
+			for i, other := range []string{
+				`{"task_id":"task_a","settlement_stage":"settle","actual_quota":56507,"pre_consumed_quota":56507}`,
+				`{"task_id":"task_b","settlement_stage":"settle","actual_quota":20,"pre_consumed_quota":30}`,
+				`{"task_id":"task_c","settlement_stage":"pre","actual_quota":14,"pre_consumed_quota":14}`,
+				`not-json`,
+			} {
+				id := fmt.Sprintf("settle-%d", i)
+				require.NoError(t, db.Create(&Log{UserId: 2, Type: LogTypeConsume, CreatedAt: at - 500, RequestId: id, ModelName: "video", Other: other}).Error)
+				require.NoError(t, db.Create(&OpsFee{Connection: "statistics-local", RequestID: id, UserID: "2", Model: "video", Amount: &zeroFee, Currency: "CNY", Status: "available"}).Error)
+			}
+			settled, err := SumUsedQuota(2, at-501, at-499, "video", "", "", 0, "")
+			require.NoError(t, err)
+			require.Equal(t, 3, settled.OpsFee.NetPending)
+			require.Zero(t, settled.OpsFee.NetConfirmed)
+			require.Equal(t, "0.000000", settled.OpsFee.NetAmount)
 			logs := []Log{
 				{UserId: 2, Username: "acceptance", TokenName: "test-key", ModelName: "qwen", Group: "test", ChannelId: 2, Type: 2, CreatedAt: at, Quota: 3, PromptTokens: 49, CompletionTokens: 1, RequestId: "stat-a"},
 				{UserId: 2, Username: "acceptance", TokenName: "test-key", ModelName: "qwen", Group: "test", ChannelId: 2, Type: 2, CreatedAt: at, Quota: 3, PromptTokens: 49, CompletionTokens: 1, RequestId: "stat-b"},

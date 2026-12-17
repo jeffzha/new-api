@@ -882,7 +882,7 @@ export function useCommonLogsColumns(
     }
   )
 
-  if (status?.ops_fees_enabled) {
+  if (isRoot && status?.ops_fees_enabled) {
     const costIndex = columns.findIndex(
       (column) => 'accessorKey' in column && column.accessorKey === 'quota'
     )

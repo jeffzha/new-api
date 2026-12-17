@@ -437,16 +437,16 @@ function BillingBreakdown(props: {
       />
       {log.ops_fee?.station_amount != null &&
         !(log.ops_fee.display_state && log.ops_fee.amount == null) && (
-        <DetailRow
-          label={t('OPS calculated fee')}
-          value={
-            log.ops_fee.amount == null
-              ? t('Operations fee unconfirmed')
-              : `¥${log.ops_fee.amount}`
-          }
-          mono
-        />
-      )}
+          <DetailRow
+            label={t('OPS calculated fee')}
+            value={
+              log.ops_fee.amount == null
+                ? t('Operations fee unconfirmed')
+                : `¥${log.ops_fee.amount}`
+            }
+            mono
+          />
+        )}
       {!log.ops_fee && !isTieredExpr && calculation.components.length > 0 && (
         <p className='text-muted-foreground pt-0.5 text-[11px] leading-relaxed'>
           {t(
@@ -1270,7 +1270,9 @@ export function DetailsDialog(props: DetailsDialogProps) {
         {/* Billing breakdown (consume type) */}
         {isConsume && other && !isViolation && (
           <BillingBreakdown
-            log={props.log}
+            log={
+              props.isRoot ? props.log : { ...props.log, ops_fee: undefined }
+            }
             other={other}
             isAdmin={props.isAdmin}
           />

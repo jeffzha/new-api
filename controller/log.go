@@ -237,15 +237,15 @@ func GetAllLogs(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if c.GetInt("role") < common.RoleRootUser {
+	if c.GetInt("role") != common.RoleRootUser {
 		model.FormatAdminLogs(logs)
 	} else {
 		model.FormatRootLogs(logs)
+		if err := model.AttachOpsFees(c.Request.Context(), logs); err != nil {
+			common.SysError("OPS fee page enrichment unavailable")
+		}
 	}
 	pageInfo.SetTotal(int(total))
-	if err := model.AttachOpsFees(c.Request.Context(), logs); err != nil {
-		common.SysError("OPS fee page enrichment unavailable")
-	}
 	pageInfo.SetItems(logs)
 	common.ApiSuccess(c, pageInfo)
 	return
@@ -268,9 +268,6 @@ func GetUserLogs(c *gin.Context) {
 		return
 	}
 	pageInfo.SetTotal(int(total))
-	if err := model.AttachOpsFees(c.Request.Context(), logs); err != nil {
-		common.SysError("OPS fee page enrichment unavailable")
-	}
 	pageInfo.SetItems(logs)
 	common.ApiSuccess(c, pageInfo)
 	return
@@ -325,23 +322,12 @@ func GetLogsStat(c *gin.Context) {
 	modelName := c.Query("model_name")
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
-	stat, err := model.SumFilteredQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, model.LogStatScope{RequestID: c.Query("request_id"), UpstreamRequestID: c.Query("upstream_request_id")})
+	stat, err := model.SumFilteredQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, model.LogStatScope{SkipOpsFees: c.GetInt("role") != common.RoleRootUser, RequestID: c.Query("request_id"), UpstreamRequestID: c.Query("upstream_request_id")})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, "")
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data": gin.H{
-			"quota":   stat.Quota,
-			"ops_fee": stat.OpsFee,
-			"rpm":     stat.Rpm,
-			"tpm":     stat.Tpm,
-		},
-	})
-	return
+	common.ApiSuccess(c, stat)
 }
 
 func GetLogsSelfStat(c *gin.Context) {
@@ -353,22 +339,10 @@ func GetLogsSelfStat(c *gin.Context) {
 	modelName := c.Query("model_name")
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
-	quotaNum, err := model.SumFilteredQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, model.LogStatScope{UserID: c.GetInt("id"), RequestID: c.Query("request_id"), UpstreamRequestID: c.Query("upstream_request_id")})
+	quotaNum, err := model.SumFilteredQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, model.LogStatScope{SkipOpsFees: true, UserID: c.GetInt("id"), RequestID: c.Query("request_id"), UpstreamRequestID: c.Query("upstream_request_id")})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, tokenName)
-	c.JSON(200, gin.H{
-		"success": true,
-		"message": "",
-		"data": gin.H{
-			"quota":   quotaNum.Quota,
-			"ops_fee": quotaNum.OpsFee,
-			"rpm":     quotaNum.Rpm,
-			"tpm":     quotaNum.Tpm,
-			//"token": tokenNum,
-		},
-	})
-	return
+	common.ApiSuccess(c, quotaNum)
 }

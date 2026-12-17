@@ -68,6 +68,26 @@ func (s *OpsFeeSummary) add(fee *OpsFee) {
 	s.Confirmed++
 }
 
+// A successful zero-delta task settlement only closes the original debit.
+// Never infer this from a missing station receipt or zero quota alone.
+func isZeroDeltaSettlement(log *Log) bool {
+	f := log.OpsFee
+	if log.Quota != 0 || log.Type != LogTypeConsume || f == nil || f.Status != "available" || f.Currency != "CNY" || f.StationAmount != nil || f.Amount == nil {
+		return false
+	}
+	amount, err := decimal.NewFromString(*f.Amount)
+	if err != nil || !amount.IsZero() {
+		return false
+	}
+	var other struct {
+		Task     string `json:"task_id"`
+		Stage    string `json:"settlement_stage"`
+		Actual   int64  `json:"actual_quota"`
+		Reserved int64  `json:"pre_consumed_quota"`
+	}
+	return common.UnmarshalJsonStr(log.Other, &other) == nil && other.Stage == "settle" && other.Task != "" && other.Actual > 0 && other.Actual == other.Reserved
+}
+
 func scanOpsFeeLogs(ctx context.Context, query *gorm.DB, visit func(*Log) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -75,6 +95,8 @@ func scanOpsFeeLogs(ctx context.Context, query *gorm.DB, visit func(*Log) error)
 	columns := "id,user_id,username,created_at,type,model_name,quota,prompt_tokens,completion_tokens,request_id"
 	if config != nil && config.SharedLogConnection != "" {
 		columns += ",other"
+	} else {
+		columns += ",CASE WHEN quota=0 THEN other ELSE '' END AS other"
 	}
 	stream := query.WithContext(ctx).Select(columns)
 	joined := DB == LOG_DB && config != nil
@@ -181,7 +203,10 @@ func aggregateOpsFeeLogs(query *gorm.DB, includeRows bool) (*opsFeeAggregation, 
 		}
 		buckets := map[bucket]*QuotaData{}
 		err := scanOpsFeeLogs(ctx, query, func(log *Log) error {
-			result.summary.add(log.OpsFee)
+			zeroDelta := isZeroDeltaSettlement(log)
+			if !zeroDelta {
+				result.summary.add(log.OpsFee)
+			}
 			if !includeRows {
 				return nil
 			}
@@ -198,7 +223,9 @@ func aggregateOpsFeeLogs(query *gorm.DB, includeRows bool) (*opsFeeAggregation, 
 			row.Count++
 			row.TokenUsed += log.PromptTokens + log.CompletionTokens
 			row.Quota += log.Quota
-			row.OpsFee.add(log.OpsFee)
+			if !zeroDelta {
+				row.OpsFee.add(log.OpsFee)
+			}
 			return nil
 		})
 		if err != nil {

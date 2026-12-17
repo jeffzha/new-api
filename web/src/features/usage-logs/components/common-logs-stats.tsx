@@ -27,6 +27,7 @@ import { useStatus } from '@/hooks/use-status'
 import { formatLogQuota } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { getLogStats, getUserLogStats } from '../api'
 import { buildApiParams } from '../lib/utils'
@@ -56,7 +57,8 @@ function StatBadge(props: {
 
 export function CommonLogsStats() {
   const { t } = useTranslation()
-  const { isAdminView: isAdmin } = useLogsViewScope()
+  const { isAdminView: isAdmin, isRootView, viewAccess } = useLogsViewScope()
+  const userId = useAuthStore((state) => state.auth.user?.id)
   const searchParams = useLogsSearchParams(route.useSearch())
   const { sensitiveVisible } = useUsageLogsContext()
   const { status } = useStatus()
@@ -68,7 +70,7 @@ export function CommonLogsStats() {
     isFetching,
     refetch,
   } = useQuery({
-    queryKey: ['usage-logs-stats', isAdmin, searchParams],
+    queryKey: ['usage-logs-stats', userId, viewAccess, searchParams],
     queryFn: async () => {
       const params = buildApiParams({
         page: 1,
@@ -100,7 +102,11 @@ export function CommonLogsStats() {
     )
   }
 
-  if (isError || !stats || (status?.ops_fees_enabled && !stats.ops_fee)) {
+  if (
+    isError ||
+    !stats ||
+    (isRootView && status?.ops_fees_enabled && !stats.ops_fee)
+  ) {
     return (
       <div className='flex flex-wrap items-center gap-2' role='status'>
         <StatBadge
@@ -132,7 +138,7 @@ export function CommonLogsStats() {
     )
   }
 
-  const fee = stats.ops_fee
+  const fee = isRootView ? stats.ops_fee : undefined
   const showNet = fee?.net_amount != null
   let cost = formatLogQuota(stats.quota || 0)
   if (showNet) {
@@ -161,10 +167,10 @@ export function CommonLogsStats() {
           accent='bg-slate-400/70'
         />
       )}
-      {!!stats?.ops_fee?.pending && (
+      {!!fee?.pending && (
         <StatBadge
           label={t('Calculating fee')}
-          value={stats.ops_fee.pending}
+          value={fee.pending}
           accent='bg-amber-500/70'
         />
       )}

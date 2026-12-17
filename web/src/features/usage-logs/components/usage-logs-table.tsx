@@ -179,7 +179,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
   const logs = useLogFees<object>(
     data?.items || [],
     isAdmin,
-    logCategory === 'common' && !isPlaceholderData,
+    isRoot && logCategory === 'common' && !isPlaceholderData,
     dataUpdatedAt
   )
   const columns = useColumnsByCategory(logCategory, isAdmin, isRoot)

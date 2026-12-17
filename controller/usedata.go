@@ -28,6 +28,19 @@ func parseFlowQuotaTimeRange(c *gin.Context) (int64, int64, bool) {
 	return startTimestamp, endTimestamp, true
 }
 
+// The aggregate may be shared with a root request in the statistics cache.
+func publicQuotaDates(rows []*model.QuotaData) []*model.QuotaData {
+	out := make([]*model.QuotaData, len(rows))
+	for i, row := range rows {
+		if row != nil {
+			v := *row
+			v.OpsFee = nil
+			out[i] = &v
+		}
+	}
+	return out
+}
+
 func GetAllQuotaDates(c *gin.Context) {
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
@@ -36,6 +49,9 @@ func GetAllQuotaDates(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if c.GetInt("role") != common.RoleRootUser {
+		dates = publicQuotaDates(dates)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -77,6 +93,7 @@ func GetUserQuotaDates(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	dates = publicQuotaDates(dates)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

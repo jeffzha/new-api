@@ -67,7 +67,8 @@ function makeLog(other: LogOtherData): UsageLog {
 function renderDetails(
   other: LogOtherData,
   promptTokens = 0,
-  opsFee?: UsageLog['ops_fee']
+  opsFee?: UsageLog['ops_fee'],
+  root = !!opsFee
 ): QueryClient {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -88,8 +89,8 @@ function renderDetails(
           prompt_tokens: promptTokens,
           ops_fee: opsFee,
         }}
-        isAdmin={false}
-        isRoot={false}
+        isAdmin={root}
+        isRoot={root}
         open
         onOpenChange={() => undefined}
       />
@@ -103,6 +104,24 @@ function rowValue(label: string): string | null {
 }
 
 describe('usage facts billing details', () => {
+  test('does not expose privileged fees in a personal detail dialog', () => {
+    queryClients.push(
+      renderDetails(
+        {},
+        0,
+        {
+          status: 'available',
+          amount: '24.548832',
+          station_amount: '0',
+          currency: 'CNY',
+        },
+        false
+      )
+    )
+    expect(screen.queryByText('OPS calculated fee')).toBeNull()
+    expect(screen.queryByText('Net charged')).toBeNull()
+    expect(screen.getByText('Total Cost')).toBeVisible()
+  })
   test('total cost uses the confirmed OPS amount instead of local quota conversion', () => {
     queryClients.push(
       renderDetails({}, 0, {

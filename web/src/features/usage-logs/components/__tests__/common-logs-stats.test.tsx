@@ -27,9 +27,9 @@ import { CommonLogsStats } from '../common-logs-stats'
 import { UsageLogsProvider } from '../usage-logs-provider'
 
 let client: QueryClient
-async function renderStats() {
+async function renderStats(role = 100) {
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
-  useAuthStore.getState().auth.setUser({ id: 1, username: 'preview', role: 1 })
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'preview', role })
   client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
@@ -65,12 +65,46 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
 })
 
-it('shows unavailable statistics on failure and retries without presenting zero or legacy fees', async () => {
-  const get = vi
-    .spyOn(api, 'get')
-    .mockResolvedValue({
-      data: { success: false, message: 'statistics timeout' },
+it.each([1, 10])(
+  'only shows plain usage for role %i, even with cached fees',
+  async (role) => {
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          quota: 999,
+          rpm: 1,
+          tpm: 2,
+          ops_fee: {
+            net_amount: '8.12',
+            amount: '9.13',
+            confirmed: 3,
+            pending: 5,
+            net_pending: 3,
+            refunded: 1,
+          },
+        },
+      },
     })
+    await renderStats(role)
+    await screen.findByText('Usage')
+    for (const label of [
+      'Net charged',
+      'OPS calculated fee',
+      'Pending deductions',
+      'Calculating fee',
+      'Fully refunded',
+      'Unavailable',
+    ]) {
+      expect(screen.queryByText(label)).not.toBeInTheDocument()
+    }
+  }
+)
+
+it('shows unavailable statistics on failure and retries without presenting zero or legacy fees', async () => {
+  const get = vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: false, message: 'statistics timeout' },
+  })
   await renderStats()
   await screen.findByRole('button', { name: 'Retry' })
   expect(screen.getAllByText('Unavailable')).toHaveLength(3)

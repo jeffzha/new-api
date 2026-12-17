@@ -242,9 +242,19 @@ class FinancialEntryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_selected_target_dies_without_fallback_or_harming_other_slot_stream(self):
         old_r, old_w, _ = await self.begin()
-        await asyncio.to_thread(switch_route, self.policy_path, self.route_path, 'green', 1, True)
         self.servers['green'].close()
         await self.servers['green'].wait_closed()
+        # switch_route probes TCP only. Observe that probe through EOF before
+        # killing the target, without racing asyncio's TLS transport creation.
+        loop = asyncio.get_running_loop()
+        with socket.socket() as probe:
+            probe.setblocking(False)
+            probe.bind(('127.0.0.1', self.green))
+            probe.listen(1)
+            await asyncio.to_thread(switch_route, self.policy_path, self.route_path, 'green', 1, True)
+            client, _ = await asyncio.wait_for(loop.sock_accept(probe), 2)
+            with client:
+                self.assertEqual(await asyncio.wait_for(loop.sock_recv(client, 1), 2), b'')
         with self.assertRaises((ConnectionError, ssl.SSLError, TimeoutError)):
             await self.connect()
         await self.complete(old_r, old_w)

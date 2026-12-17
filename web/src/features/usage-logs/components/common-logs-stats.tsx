@@ -96,7 +96,6 @@ export function CommonLogsStats() {
     // Only refresh fresh receipts, never repeatedly scan a historical gap.
     refetchInterval: ({ state }) => {
       if (
-        !isRootView ||
         state.status !== 'success' ||
         !state.data?.ops_fee?.pending
       ) {
@@ -124,7 +123,7 @@ export function CommonLogsStats() {
   if (
     isError ||
     !stats ||
-    (isRootView && status?.ops_fees_enabled && !stats.ops_fee)
+    (status?.ops_fees_enabled && !stats.ops_fee)
   ) {
     return (
       <div className='flex flex-wrap items-center gap-2' role='status'>
@@ -135,12 +134,12 @@ export function CommonLogsStats() {
         />
         <StatBadge
           label={t('RPM')}
-          value={t('Unavailable')}
+          value={!isError && stats ? stats.rpm : t('Unavailable')}
           accent='bg-amber-500/70'
         />
         <StatBadge
           label={t('TPM')}
-          value={t('Unavailable')}
+          value={!isError && stats ? stats.tpm : t('Unavailable')}
           accent='bg-amber-500/70'
         />
         <Button
@@ -157,73 +156,22 @@ export function CommonLogsStats() {
     )
   }
 
-  const fee = isRootView ? stats.ops_fee : undefined
-  const showNet = fee?.net_amount != null
+  const fee = stats.ops_fee
   let cost = formatLogQuota(stats.quota || 0)
-  if (showNet) {
-    cost =
-      !fee.net_confirmed && (fee.net_pending || fee.net_historical)
-        ? '—'
-        : `¥${fee.net_amount}`
+  if (fee) {
+    cost = `¥${fee.amount}`
+    if (!fee.confirmed && !fee.refunded) {
+      if (fee.pending) cost = t('Calculating fee')
+      else if (fee.historical || fee.missing_basis) cost = '—'
+    }
   }
   return (
     <div className='flex flex-wrap items-center gap-2'>
-      {(!fee || showNet) && (
-        <StatBadge
-          label={showNet ? t('Net charged') : t('Usage')}
-          value={sensitiveVisible ? cost : '••••'}
-          accent='bg-sky-500/70'
-        />
-      )}
-      {!!fee?.net_pending && (
-        <StatBadge
-          label={t('Pending deductions')}
-          value={fee.net_pending}
-          accent='bg-amber-500/70'
-        />
-      )}
-      {!!fee?.net_historical && (
-        <StatBadge
-          label={t('Historical deductions without receipts')}
-          value={fee.net_historical}
-          accent='bg-slate-400/70'
-        />
-      )}
-      {fee && fee.confirmed > 0 && (
-        <StatBadge
-          label={t('OPS calculated fee')}
-          value={sensitiveVisible ? `¥${fee.amount}` : '••••'}
-          accent='bg-slate-400/70'
-        />
-      )}
-      {!!fee?.pending && (
-        <StatBadge
-          label={t('Calculating fee')}
-          value={fee.pending}
-          accent='bg-amber-500/70'
-        />
-      )}
-      {!!fee?.historical && (
-        <StatBadge
-          label={t('Historical fee not synced')}
-          value={fee.historical}
-          accent='bg-slate-400/70'
-        />
-      )}
-      {!!fee?.missing_basis && (
-        <StatBadge
-          label={t('Missing billing basis')}
-          value={fee.missing_basis}
-          accent='bg-amber-500/70'
-        />
-      )}
-      {!!fee?.refunded && (
-        <StatBadge
-          label={t('Fully refunded')}
-          value={fee.refunded}
-          accent='bg-slate-400/70'
-        />
-      )}
+      <StatBadge
+        label={t('Usage')}
+        value={sensitiveVisible ? cost : '••••'}
+        accent='bg-sky-500/70'
+      />
       <StatBadge
         label={t('RPM')}
         value={stats?.rpm || 0}

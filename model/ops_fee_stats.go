@@ -18,17 +18,32 @@ import (
 // Reads stream narrow rows with a deadline and the existing fee primary key.
 // Separate log databases retain the indexed batch lookup instead of a join.
 type OpsFeeSummary struct {
-	Amount        string `json:"amount"`
-	NetAmount     string `json:"net_amount"`
-	NetConfirmed  int    `json:"net_confirmed"`
-	NetPending    int    `json:"net_pending"`
-	NetHistorical int    `json:"net_historical"`
-	Currency      string `json:"currency"`
-	Confirmed     int    `json:"confirmed"`
-	Pending       int    `json:"pending"`
-	Historical    int    `json:"historical"`
-	MissingBasis  int    `json:"missing_basis"`
-	Refunded      int    `json:"refunded"`
+	refundedQuotes decimal.Decimal
+	Amount         string `json:"amount"`
+	NetAmount      string `json:"net_amount,omitempty"`
+	NetConfirmed   int    `json:"net_confirmed,omitempty"`
+	NetPending     int    `json:"net_pending,omitempty"`
+	NetHistorical  int    `json:"net_historical,omitempty"`
+	Currency       string `json:"currency"`
+	Confirmed      int    `json:"confirmed"`
+	Pending        int    `json:"pending"`
+	Historical     int    `json:"historical"`
+	MissingBasis   int    `json:"missing_basis"`
+	Refunded       int    `json:"refunded"`
+}
+
+// Usage returns a detached view. A fully reversed quote is not usage;
+// a subsequent correction has its own independent OPS receipt.
+func (s *OpsFeeSummary) Usage() *OpsFeeSummary {
+	if s == nil {
+		return nil
+	}
+	usage := *s
+	total, _ := decimal.NewFromString(s.Amount)
+	usage.Amount = total.Sub(s.refundedQuotes).StringFixed(6)
+	usage.NetAmount, usage.NetConfirmed, usage.NetPending, usage.NetHistorical = "", 0, 0, 0
+	usage.refundedQuotes = decimal.Zero
+	return &usage
 }
 
 func (s *OpsFeeSummary) add(fee *OpsFee) { s.addAt(fee, false) }
@@ -67,6 +82,9 @@ func (s *OpsFeeSummary) addAt(fee *OpsFee, historical bool) {
 	if err != nil {
 		s.MissingBasis++
 		return
+	}
+	if fee.DisplayState == "refunded" {
+		s.refundedQuotes = s.refundedQuotes.Add(amount)
 	}
 	total, _ := decimal.NewFromString(s.Amount)
 	s.Amount = total.Add(amount).StringFixed(6)

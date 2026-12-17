@@ -27,7 +27,7 @@ import { usageLogSchema } from '../../data/schema'
 import { OpsFeeCell } from '../ops-fee-cell'
 
 describe('operations fee display', () => {
-  test('shows the net debit exactly without a comparison popup on hover or keyboard navigation', async () => {
+  test('shows the OPS quote exactly without a comparison popup on hover or keyboard navigation', async () => {
     const user = userEvent.setup()
     render(
       <>
@@ -43,7 +43,7 @@ describe('operations fee display', () => {
         <button type='button'>Next action</button>
       </>
     )
-    const amount = screen.getByLabelText('¥0.004059')
+    const amount = screen.getByLabelText('¥0.004054')
     expect(amount).toBeVisible()
     await user.hover(amount)
     await user.tab()
@@ -55,7 +55,14 @@ describe('operations fee display', () => {
     expect(
       screen.queryByText(/Deduction minus calculated fee/)
     ).not.toBeInTheDocument()
-    expect(screen.queryByText(/0[.]004054|0[.]000005/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/0[.]004059|0[.]000005/)).not.toBeInTheDocument()
+  })
+  test('distinguishes a zero settlement marker from a free call', () => {
+    const fee = { status: 'available' as const, amount: '0.000000', currency: 'CNY' }
+    const view = render(<OpsFeeCell fee={fee} other='{"task_id":"t","settlement_stage":"settle"}' />)
+    expect(screen.queryByText(/¥/)).toBeNull()
+    view.rerender(<OpsFeeCell fee={fee} />)
+    expect(screen.getByLabelText('¥0.000000')).toBeVisible()
   })
   test('keeps refunded and unpriced station charges distinct', () => {
     const view = render(
@@ -66,6 +73,7 @@ describe('operations fee display', () => {
           currency: 'CNY',
           station_amount: '0',
           refund_amount: '24.548834',
+          display_state: 'refunded',
         }}
       />
     )
@@ -80,7 +88,7 @@ describe('operations fee display', () => {
         }}
       />
     )
-    expect(screen.getByLabelText('¥0.119997')).toBeVisible()
+    expect(screen.queryByLabelText('¥0.119997')).toBeNull()
   })
 
   test('keeps historical gaps, missing evidence and confirmed refunds separate', () => {
@@ -100,7 +108,7 @@ describe('operations fee display', () => {
     view.rerender(renderState('calculating'))
     expect(screen.getByText('Calculating fee')).toBeVisible()
     view.rerender(renderState('missing_basis', '0.119997'))
-    expect(screen.getByLabelText('¥0.119997')).toBeVisible()
+    expect(screen.queryByLabelText('¥0.119997')).toBeNull()
     expect(screen.getByText('Missing billing basis')).toBeVisible()
     view.rerender(renderState('refunded', '0'))
     expect(screen.getByLabelText('¥0')).toBeVisible()

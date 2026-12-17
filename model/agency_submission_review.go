@@ -42,14 +42,15 @@ func CheckPendingAgencySubmissions(tx *gorm.DB, after, beforeMS int64) ([]Agency
 // A reviewer must bind both supplier findings to one exact attempt. A second
 // command signs off the preview hash, including its revision and funding mix.
 type AgencySubmissionDecision struct {
-	AttemptID      int64  `json:"attempt_id"`
-	UserID         int64  `json:"user_id"`
-	ChargeID       string `json:"charge_id"`
-	ReserveQuota   int64  `json:"reserve_quota"`
-	EvidenceSHA256 string `json:"evidence_sha256"`
-	Reviewer       string `json:"reviewer"`
-	NotGenerated   bool   `json:"not_generated"`
-	NotCharged     bool   `json:"not_charged"`
+	AttemptID           int64  `json:"attempt_id"`
+	UserID              int64  `json:"user_id"`
+	ChargeID            string `json:"charge_id"`
+	ReserveQuota        int64  `json:"reserve_quota"`
+	EvidenceSHA256      string `json:"evidence_sha256"`
+	Reviewer            string `json:"reviewer"`
+	AssumeRiskJournalID int64  `json:"assume_risk_journal_id,omitempty"`
+	NotGenerated        bool   `json:"not_generated"`
+	NotCharged          bool   `json:"not_charged"`
 }
 
 var submissionReviewer = regexp.MustCompile(`^[a-zA-Z0-9_.@-]{1,80}$`)
@@ -57,8 +58,12 @@ var submissionReviewer = regexp.MustCompile(`^[a-zA-Z0-9_.@-]{1,80}$`)
 // ReviewAgencySubmissionTx runs inside an operator transaction. Empty approval
 // is read-only. A stale preview or second cancellation fails closed.
 func ReviewAgencySubmissionTx(tx *gorm.DB, d AgencySubmissionDecision, approval string) (string, string, error) {
+	// A platform write-off is not a supplier confirmation. Never turn
+	// uncertain evidence into a claim that the provider did not generate.
+	absorb := d.AssumeRiskJournalID > 0 && !d.NotGenerated && !d.NotCharged
+	confirmed := d.AssumeRiskJournalID == 0 && d.NotGenerated && d.NotCharged
 	evidence, err := hex.DecodeString(d.EvidenceSHA256)
-	if err != nil || len(evidence) != sha256.Size || !d.NotGenerated || !d.NotCharged || !submissionReviewer.MatchString(d.Reviewer) || d.AttemptID <= 0 || d.UserID <= 0 || d.ChargeID == "" || d.ReserveQuota <= 0 {
+	if err != nil || len(evidence) != sha256.Size || (!absorb && !confirmed) || !submissionReviewer.MatchString(d.Reviewer) || d.AttemptID <= 0 || d.UserID <= 0 || d.ChargeID == "" || d.ReserveQuota <= 0 {
 		return "", "", ErrAgencyChargeConflict
 	}
 	lock := func() *gorm.DB {
@@ -109,6 +114,38 @@ func ReviewAgencySubmissionTx(tx *gorm.DB, d AgencySubmissionDecision, approval 
 	if err != nil || parts[0]+parts[1]+parts[2] != d.ReserveQuota {
 		return "", "", ErrAgencyChargeConflict
 	}
+	reason := "submission_not_generated_or_charged"
+	if absorb {
+		if d.AssumeRiskJournalID != j.ID || parts != [3]int64{0, 0, d.ReserveQuota} || a.EvidenceTrace != "upstream_status_unknown" || account.DebtQuota < d.ReserveQuota {
+			return "", "", ErrAgencyChargeConflict
+		}
+		var events []OpsRequestEvent
+		if err := lock().Where("request_id=?", d.ChargeID).Limit(2).Find(&events).Error; err != nil {
+			return "", "", err
+		}
+		if len(events) != 1 {
+			return "", "", ErrAgencyChargeConflict
+		}
+		e := events[0]
+		if int64(e.UserID) != j.UserID || int64(e.TokenID) != *j.TokenID || e.ModelName != price.OriginModelName || e.TaskID != a.PublicTaskID || e.ChannelID <= 0 || e.Success || e.StatusCode != 500 || e.ErrorCode != "fail_to_fetch_task" || e.RetryCount != 0 || e.SwitchCount != 0 {
+			return "", "", ErrAgencyChargeConflict
+		}
+		var allocations []AgencyFundingAllocation
+		if err := lock().Where("charge_id=?", j.ChargeID).Limit(2).Find(&allocations).Error; err != nil {
+			return "", "", err
+		}
+		if len(allocations) != 1 || allocations[0].UserID != j.UserID || allocations[0].DebtConsumed != d.ReserveQuota || allocations[0].Released != 0 || allocations[0].Reversed != 0 {
+			return "", "", ErrAgencyChargeConflict
+		}
+		var debts []AgencyFundingDebt
+		if err := lock().Where("allocation_id=?", allocations[0].ID).Limit(2).Find(&debts).Error; err != nil {
+			return "", "", err
+		}
+		if len(debts) != 1 || debts[0].UserID != j.UserID || debts[0].DebtKind != "model_charge" || debts[0].OriginalQuota != d.ReserveQuota || debts[0].OutstandingQuota != d.ReserveQuota || debts[0].ReversedQuota != 0 {
+			return "", "", ErrAgencyChargeConflict
+		}
+		reason = "platform_absorbed_submission"
+	}
 	raw, err := common.Marshal([]any{d, j, a, parts})
 	if err != nil {
 		return "", "", err
@@ -125,7 +162,7 @@ func ReviewAgencySubmissionTx(tx *gorm.DB, d AgencySubmissionDecision, approval 
 	if err != nil {
 		return "", "", err
 	}
-	result, err := AgencyCommitWalletChargeTx(tx, agencycontract.BillingEvent{FinancialChargeID: d.ChargeID, UserID: d.UserID, BusinessStatus: "cancelled", BillingBasis: string(audit), CommissionSkipReason: "submission_not_generated_or_charged"}, token.Key)
+	result, err := AgencyCommitWalletChargeTx(tx, agencycontract.BillingEvent{FinancialChargeID: d.ChargeID, UserID: d.UserID, BusinessStatus: "cancelled", BillingBasis: string(audit), CommissionSkipReason: reason}, token.Key)
 	if err != nil {
 		return "", "", err
 	}

@@ -106,7 +106,7 @@ function renderLogs(
   )
 }
 
-it('keeps local usage for non-root mobile views with cached fee data', () => {
+it('uses OPS fees for non-root mobile views as well', () => {
   renderLogs(
     {
       logs: [
@@ -118,8 +118,8 @@ it('keeps local usage for non-root mobile views with cached fee data', () => {
     },
     true
   )
-  expect(screen.queryByLabelText('¥0.012345')).not.toBeInTheDocument()
-  expect(screen.getByLabelText(formatLogQuota(log.quota))).toBeVisible()
+  expect(screen.getByLabelText('¥0.012345')).toBeVisible()
+  expect(screen.queryByLabelText(formatLogQuota(log.quota))).toBeNull()
 })
 
 it('shows a single OPS cost badge on mobile without exposing the local charge', () => {

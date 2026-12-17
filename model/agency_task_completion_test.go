@@ -520,7 +520,7 @@ func TestUnconfirmedSubmissionCannotCollectDebt(t *testing.T) {
 			pool, err := db.DB()
 			require.NoError(t, err)
 			defer pool.Close()
-			require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &Task{}, &UpstreamLogReference{}, &UpstreamEventOutbox{}))
+			require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &Task{}, &UpstreamLogReference{}, &UpstreamEventOutbox{}, &OpsRequestEvent{}))
 			require.NoError(t, MigrateAgency(db))
 			tx := db.Begin()
 			require.NoError(t, tx.Error)
@@ -570,6 +570,33 @@ func TestUnconfirmedSubmissionCannotCollectDebt(t *testing.T) {
 			d := AgencySubmissionDecision{AttemptID: checks[0].AttemptID, UserID: uid, ChargeID: "unknown", ReserveQuota: 40, EvidenceSHA256: "8b54f645ea0564ba280478d8e61cb9db06585d465c86cb5293af9479873c5ce0", Reviewer: "operator", NotCharged: true}
 			_, _, err = ReviewAgencySubmissionTx(tx, d, "")
 			require.ErrorIs(t, err, ErrAgencyChargeConflict)
+			require.NoError(t, tx.SavePoint("before_absorb").Error)
+			writeoff := d
+			writeoff.AssumeRiskJournalID = checks[0].JournalID
+			writeoff.NotCharged = false
+			_, _, err = ReviewAgencySubmissionTx(tx, writeoff, "")
+			require.ErrorIs(t, err, ErrAgencyChargeConflict)
+			require.NoError(t, tx.Create(&OpsRequestEvent{RequestID: d.ChargeID, UserID: u.Id, TokenID: tk.Id, TaskID: "held-public", ChannelID: 40, ModelName: "video", StatusCode: 500, ErrorCode: "fail_to_fetch_task"}).Error)
+			hash, _, err := ReviewAgencySubmissionTx(tx, writeoff, "")
+			require.NoError(t, err)
+			changed := writeoff
+			changed.Reviewer = "other"
+			_, _, err = ReviewAgencySubmissionTx(tx, changed, hash)
+			require.ErrorIs(t, err, ErrAgencyChargeConflict)
+			require.NoError(t, tx.SavePoint("before_repay").Error)
+			require.NoError(t, tx.Model(&debts[0]).Update("outstanding_quota", 39).Error)
+			_, _, err = ReviewAgencySubmissionTx(tx, writeoff, hash)
+			require.ErrorIs(t, err, ErrAgencyChargeConflict)
+			require.NoError(t, tx.RollbackTo("before_repay").Error)
+			_, _, err = ReviewAgencySubmissionTx(tx, writeoff, hash)
+			require.NoError(t, err)
+			_, _, err = ReviewAgencySubmissionTx(tx, writeoff, hash)
+			require.ErrorIs(t, err, ErrAgencyChargeConflict)
+			var after AgencyFundingAccount
+			require.NoError(t, tx.Where("user_id=?", uid).Take(&after).Error)
+			require.Zero(t, after.DebtQuota)
+			require.Equal(t, a.PaidAvailable, after.PaidAvailable)
+			require.NoError(t, tx.RollbackTo("before_absorb").Error)
 			d.NotGenerated = true
 			preview, _, err := ReviewAgencySubmissionTx(tx, d, "")
 			require.NoError(t, err)

@@ -806,18 +806,17 @@ func TestLogFeeBatchOnlyReturnsAuthorizedFees(t *testing.T) {
 	for _, l := range []*model.Log{{Id: 101, UserId: 1, Type: model.LogTypeConsume, RequestId: "mine", ModelName: "m"}, {Id: 102, UserId: 2, Type: model.LogTypeConsume, RequestId: "other", ModelName: "m"}} {
 		require.NoError(t, logDB.Create(l).Error)
 	}
-	amount := "0.42"
-	require.NoError(t, db.Create(&model.OpsFee{Connection: "test", RequestID: "mine", UserID: "1", Model: "m", Amount: &amount, Status: "available", Currency: "CNY"}).Error)
+	amount, station := "0.42", "7.89"
+	require.NoError(t, db.Create(&model.OpsFee{Connection: "test", RequestID: "mine", UserID: "1", Model: "m", Amount: &amount, StationAmount: &station, Status: "available", Currency: "CNY"}).Error)
 	r := gin.New()
 	for _, tc := range []struct {
-		role     int
-		handler  gin.HandlerFunc
-		detailed bool
+		role    int
+		handler gin.HandlerFunc
 	}{
-		{common.RoleRootUser, GetLogsStat, true},
-		{common.RoleAdminUser, GetLogsStat, false},
-		{common.RoleCommonUser, GetLogsSelfStat, false},
-		{common.RoleRootUser, GetLogsSelfStat, false},
+		{common.RoleRootUser, GetLogsStat},
+		{common.RoleAdminUser, GetLogsStat},
+		{common.RoleCommonUser, GetLogsSelfStat},
+		{common.RoleRootUser, GetLogsSelfStat},
 	} {
 		rec := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(rec)
@@ -826,22 +825,31 @@ func TestLogFeeBatchOnlyReturnsAuthorizedFees(t *testing.T) {
 		ctx.Set("id", 1)
 		tc.handler(ctx)
 		require.Contains(t, rec.Body.String(), `"quota":`)
-		require.Equal(t, tc.detailed, strings.Contains(rec.Body.String(), `"ops_fee":`))
-		require.Equal(t, tc.detailed, strings.Contains(rec.Body.String(), `"net_pending":`))
+		require.Contains(t, rec.Body.String(), `"amount":"0.420000"`)
+		require.NotContains(t, rec.Body.String(), `"net_`)
 	}
 	cached := []*model.QuotaData{{Quota: 33, OpsFee: &model.OpsFeeSummary{NetPending: 1}}}
 	personal := publicQuotaDates(cached)
-	require.Nil(t, personal[0].OpsFee)
+	require.Zero(t, personal[0].OpsFee.NetPending)
 	require.Equal(t, 33, personal[0].Quota)
 	require.Equal(t, 1, cached[0].OpsFee.NetPending)
 	r.POST("/self", func(c *gin.Context) { c.Set("id", 1) }, GetUserLogOpsFees)
 	r.POST("/admin", func(c *gin.Context) { c.Set("role", common.RoleAdminUser) }, GetAllLogOpsFees)
 	r.POST("/root", func(c *gin.Context) { c.Set("role", common.RoleRootUser) }, GetAllLogOpsFees)
-	for _, path := range []string{"/self", "/admin"} {
-		denied := httptest.NewRecorder()
-		r.ServeHTTP(denied, httptest.NewRequest("POST", path, strings.NewReader(`{"request_ids":["mine"]}`)))
-		require.Equal(t, 403, denied.Code)
-		require.NotContains(t, denied.Body.String(), "0.42")
+	r.POST("/unscoped", GetUserLogOpsFees)
+	r.POST("/denied", func(c *gin.Context) { c.Set("role", common.RoleCommonUser) }, GetAllLogOpsFees)
+	for _, path := range []string{"/unscoped", "/denied", "/admin", "/self", "/root", "/self"} {
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, httptest.NewRequest("POST", path, strings.NewReader(`{"request_ids":["mine","other"]}`)))
+		if path == "/unscoped" || path == "/denied" {
+			require.Equal(t, 403, response.Code)
+			continue
+		}
+		require.Equal(t, 200, response.Code)
+		require.Contains(t, response.Body.String(), `"amount":"0.42"`)
+		require.NotContains(t, response.Body.String(), "station_amount")
+		require.NotContains(t, response.Body.String(), "7.89")
+		require.Equal(t, path != "/self", strings.Contains(response.Body.String(), `"request_id":"other"`))
 	}
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, httptest.NewRequest("POST", "/root", strings.NewReader(`{"request_ids":["mine","missing","mine"]}`)))

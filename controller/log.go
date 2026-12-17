@@ -241,10 +241,8 @@ func GetAllLogs(c *gin.Context) {
 		model.FormatAdminLogs(logs)
 	} else {
 		model.FormatRootLogs(logs)
-		if err := model.AttachOpsFees(c.Request.Context(), logs); err != nil {
-			common.SysError("OPS fee page enrichment unavailable")
-		}
 	}
+	attachUsageFees(c, logs)
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(logs)
 	common.ApiSuccess(c, pageInfo)
@@ -267,6 +265,7 @@ func GetUserLogs(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	attachUsageFees(c, logs)
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(logs)
 	common.ApiSuccess(c, pageInfo)
@@ -322,15 +321,20 @@ func GetLogsStat(c *gin.Context) {
 	modelName := c.Query("model_name")
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
-	stat, err := model.SumFilteredQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, model.LogStatScope{SkipOpsFees: c.GetInt("role") != common.RoleRootUser, RequestID: c.Query("request_id"), UpstreamRequestID: c.Query("upstream_request_id")})
+	stat, err := model.SumFilteredQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, model.LogStatScope{RequestID: c.Query("request_id"), UpstreamRequestID: c.Query("upstream_request_id")})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	stat.OpsFee = stat.OpsFee.Usage()
 	common.ApiSuccess(c, stat)
 }
 
 func GetLogsSelfStat(c *gin.Context) {
+	if c.GetInt("id") <= 0 {
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
 	username := c.GetString("username")
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
@@ -339,10 +343,11 @@ func GetLogsSelfStat(c *gin.Context) {
 	modelName := c.Query("model_name")
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
-	quotaNum, err := model.SumFilteredQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, model.LogStatScope{SkipOpsFees: true, UserID: c.GetInt("id"), RequestID: c.Query("request_id"), UpstreamRequestID: c.Query("upstream_request_id")})
+	quotaNum, err := model.SumFilteredQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, model.LogStatScope{UserID: c.GetInt("id"), RequestID: c.Query("request_id"), UpstreamRequestID: c.Query("upstream_request_id")})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	quotaNum.OpsFee = quotaNum.OpsFee.Usage()
 	common.ApiSuccess(c, quotaNum)
 }

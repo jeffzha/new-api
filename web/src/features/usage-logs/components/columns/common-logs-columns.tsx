@@ -882,16 +882,16 @@ export function useCommonLogsColumns(
     }
   )
 
-  if (isRoot && status?.ops_fees_enabled) {
+  if (status?.ops_fees_enabled) {
     const costIndex = columns.findIndex(
       (column) => 'accessorKey' in column && column.accessorKey === 'quota'
     )
     columns.splice(costIndex, 1, {
       id: 'ops_fee',
-      header: t('Net charged'),
+      header: t('Cost'),
       cell: ({ row }) =>
         row.original.type === 2 ? (
-          <OpsFeeCell fee={row.original.ops_fee} labelQuote />
+          <OpsFeeCell fee={row.original.ops_fee} other={row.original.other} />
         ) : null,
       size: 180,
     })

@@ -120,7 +120,7 @@ describe('usage facts billing details', () => {
     )
     expect(screen.queryByText('OPS calculated fee')).toBeNull()
     expect(screen.queryByText('Net charged')).toBeNull()
-    expect(screen.getByText('Total Cost')).toBeVisible()
+    expect(rowValue('Cost')).toBe('¥24.548832')
   })
   test('total cost uses the confirmed OPS amount instead of local quota conversion', () => {
     queryClients.push(
@@ -130,9 +130,9 @@ describe('usage facts billing details', () => {
         currency: 'CNY',
       })
     )
-    expect(rowValue('OPS calculated fee')).toBe('¥0.000040')
+    expect(rowValue('Cost')).toBe('¥0.000040')
   })
-  test('separates the confirmed net debit from the OPS quote', () => {
+  test('only shows the OPS quote even when a station receipt is present', () => {
     queryClients.push(
       renderDetails({}, 0, {
         status: 'available',
@@ -141,14 +141,14 @@ describe('usage facts billing details', () => {
         currency: 'CNY',
       })
     )
-    expect(rowValue('Net charged')).toBe('¥0')
-    expect(rowValue('OPS calculated fee')).toBe('¥24.548832')
+    expect(screen.queryByText('Net charged')).toBeNull()
+    expect(rowValue('Cost')).toBe('¥24.548832')
   })
   test('pending OPS total cost never falls back to a local charge', () => {
     queryClients.push(
       renderDetails({}, 0, { status: 'waiting', amount: null, currency: 'CNY' })
     )
-    expect(rowValue('Total Cost')).toBe('Awaiting operations fee')
+    expect(rowValue('Cost')).toBe('Awaiting operations fee')
   })
   test('shows the settled image count and a per-image price', () => {
     const queryClient = renderDetails({

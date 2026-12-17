@@ -38,6 +38,7 @@ import {
 } from '../constants'
 import { useColumnsByCategory } from '../lib/columns'
 import { parseLogOther } from '../lib/format'
+import { useAuthStore } from '@/stores/auth-store'
 import { useLogFees } from '../lib/use-log-fees'
 import { fetchLogsByCategory } from '../lib/utils'
 import type { LogCategory } from '../types'
@@ -89,6 +90,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     isRootView: isRoot,
     viewAccess,
   } = useLogsViewScope()
+  const userId = useAuthStore((state) => state.auth.user?.id)
   const isMobile = useMediaQuery('(max-width: 640px)')
   const searchParams = useLogsSearchParams(route.useSearch())
 
@@ -139,6 +141,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       pagination.pageSize,
       columnFilters,
       searchParams,
+      userId,
       t,
     ],
     queryFn: async () => {
@@ -164,6 +167,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       if (
         previousQuery?.queryKey[1] === logCategory &&
         previousQuery.queryKey[2] === viewAccess &&
+        previousQuery.queryKey[7] === userId &&
         hashKey([previousSearch?.type]) === hashKey([searchParams.type])
       ) {
         return previousData
@@ -179,7 +183,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
   const logs = useLogFees<object>(
     data?.items || [],
     isAdmin,
-    isRoot && logCategory === 'common' && !isPlaceholderData,
+    logCategory === 'common' && !isPlaceholderData,
     dataUpdatedAt
   )
   const columns = useColumnsByCategory(logCategory, isAdmin, isRoot)

@@ -302,3 +302,15 @@ func TestReceiptStateRequiresEvidenceAndSurvivesCache(t *testing.T) {
 	row.StationAmount = &positive
 	assert.False(t, row.FullyRefunded())
 }
+
+func TestOpsFeeUsageExcludesReversedQuoteButIncludesCorrection(t *testing.T) {
+	var summary OpsFeeSummary
+	for _, item := range [][2]string{{"840.797496", "refunded"}, {"341.420940", ""}, {"0.825", "refunded"}, {"1.425", ""}} {
+		summary.add(&OpsFee{Status: "available", Currency: "CNY", Amount: &item[0], DisplayState: item[1]})
+	}
+	for range 2 {
+		require.Equal(t, "342.845940", summary.Usage().Amount)
+		require.Equal(t, "1184.468436", summary.Amount)
+		require.Equal(t, 2, summary.Refunded)
+	}
+}

@@ -77,14 +77,9 @@ export function CommonLogMobileCard<TData>(props: {
       ? other.user_group_ratio
       : other?.group_ratio
   let costValue = formatLogQuota(log.quota)
-  let costLabel = t('Cost')
+  const costLabel = t('Cost')
   if (props.cells.has('ops_fee')) {
-    const amount = log.ops_fee?.station_amount ?? log.ops_fee?.amount
-    if (log.ops_fee?.station_amount != null) {
-      costLabel = t('Net charged')
-    } else if (amount != null) {
-      costLabel = t('OPS calculated fee')
-    }
+    const amount = log.ops_fee?.amount
     costValue = amount == null ? '—' : `¥${amount}`
   }
   const fields: Record<FieldName, LogField> = {

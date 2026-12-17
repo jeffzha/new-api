@@ -27,11 +27,12 @@ import {
 } from '@/components/ui/tooltip'
 
 import type { UsageLog } from '../data/schema'
+import { parseLogOther } from '../lib/format'
 import { LogCostBadge } from './log-cost-display'
 
 export function OpsFeeCell(props: {
   fee: UsageLog['ops_fee']
-  labelQuote?: boolean
+  other?: string
 }) {
   const { t } = useTranslation()
   const fee = props.fee
@@ -66,9 +67,7 @@ export function OpsFeeCell(props: {
   if (fee.display_state) {
     return (
       <span className='inline-flex flex-col items-start gap-0.5'>
-        {fee.station_amount != null && fee.status !== 'waiting' && (
-          <LogCostBadge value={`¥${fee.station_amount}`} />
-        )}
+        {fee.display_state === 'refunded' && <LogCostBadge value='¥0' />}
         <StatusBadge
           label={states[fee.display_state]}
           variant='neutral'
@@ -77,9 +76,6 @@ export function OpsFeeCell(props: {
       </span>
     )
   }
-  if (fee.station_amount != null && fee.status !== 'waiting') {
-    return <LogCostBadge value={`¥${fee.station_amount}`} />
-  }
   if (fee.status !== 'available' || fee.amount === null) {
     const label =
       fee.status === 'waiting'
@@ -87,13 +83,11 @@ export function OpsFeeCell(props: {
         : t('Operations fee unconfirmed')
     return <StatusBadge label={label} variant='neutral' copyable={false} />
   }
-  if (!props.labelQuote) return <LogCostBadge value={`¥${fee.amount}`} />
-  return (
-    <span className='inline-flex flex-col items-start gap-0.5'>
-      <LogCostBadge value={`¥${fee.amount}`} />
-      <span className='text-muted-foreground text-xs'>
-        {t('OPS calculated fee')}
-      </span>
-    </span>
-  )
+  if (props.other && /^0(?:\.0+)?$/.test(fee.amount)) {
+    const meta = parseLogOther(props.other)
+    if (meta?.task_id && meta.settlement_stage === 'settle') {
+      return <span className='text-muted-foreground'>—</span>
+    }
+  }
+  return <LogCostBadge value={`¥${fee.amount}`} />
 }

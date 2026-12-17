@@ -19,12 +19,12 @@ type OpsFee struct {
 	UserID        string  `gorm:"type:varchar(160);not null" json:"-"`
 	Model         string  `gorm:"type:varchar(200);not null" json:"-"`
 	Amount        *string `gorm:"type:varchar(100)" json:"amount"`
-	StationAmount *string `gorm:"type:varchar(100)" json:"station_amount"`
-	RefundAmount  *string `gorm:"type:varchar(100)" json:"refund_amount"`
-	Difference    *string `gorm:"type:varchar(100)" json:"difference"`
+	StationAmount *string `gorm:"type:varchar(100)" json:"station_amount,omitempty"`
+	RefundAmount  *string `gorm:"type:varchar(100)" json:"refund_amount,omitempty"`
+	Difference    *string `gorm:"type:varchar(100)" json:"difference,omitempty"`
 	Currency      string  `gorm:"type:varchar(8);not null" json:"currency"`
-	ChargedAt     string  `gorm:"type:varchar(40)" json:"charged_at"`
-	FetchedAt     int64   `json:"fetched_at"`
+	ChargedAt     string  `gorm:"type:varchar(40)" json:"charged_at,omitempty"`
+	FetchedAt     int64   `json:"fetched_at,omitempty"`
 	Status        string  `gorm:"type:varchar(32)" json:"status"`
 	Version       int64   `gorm:"-" json:"-"`
 	DisplayState  string  `gorm:"-" json:"display_state,omitempty"`

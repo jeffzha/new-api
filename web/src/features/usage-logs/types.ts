@@ -257,6 +257,7 @@ export interface LogOtherData {
   // Task-related fields (for refund logs, type=6)
   is_task?: boolean
   task_id?: string
+  settlement_stage?: string
   reason?: string
   // Subscription billing fields
   subscription_plan_id?: string

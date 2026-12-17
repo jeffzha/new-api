@@ -34,7 +34,7 @@ func publicQuotaDates(rows []*model.QuotaData) []*model.QuotaData {
 	for i, row := range rows {
 		if row != nil {
 			v := *row
-			v.OpsFee = nil
+			v.OpsFee = row.OpsFee.Usage()
 			out[i] = &v
 		}
 	}
@@ -50,9 +50,7 @@ func GetAllQuotaDates(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if c.GetInt("role") != common.RoleRootUser {
-		dates = publicQuotaDates(dates)
-	}
+	dates = publicQuotaDates(dates)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

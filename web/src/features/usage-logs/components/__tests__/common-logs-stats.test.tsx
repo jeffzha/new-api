@@ -66,7 +66,7 @@ afterEach(() => {
 })
 
 it.each([1, 10])(
-  'only shows plain usage for role %i, even with cached fees',
+  'only shows OPS usage for role %i, even with cached fees',
   async (role) => {
     vi.spyOn(api, 'get').mockResolvedValue({
       data: {
@@ -88,6 +88,8 @@ it.each([1, 10])(
     })
     await renderStats(role)
     await screen.findByText('Usage')
+    expect(screen.getByText('¥9.13')).toBeVisible()
+    expect(screen.queryByText('¥8.12')).toBeNull()
     for (const label of [
       'Net charged',
       'OPS calculated fee',
@@ -133,14 +135,8 @@ it('shows unavailable statistics on failure and retries without presenting zero 
   })
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
   await screen.findByText('¥0.123456')
-  expect(screen.getByText('Net charged')).toBeVisible()
-  expect(screen.getByText('¥0.000000')).toBeVisible()
-  expect(screen.getByText('OPS calculated fee')).toBeVisible()
-  expect(screen.getByText('Pending deductions')).toBeVisible()
-  expect(screen.getByText('Calculating fee')).toBeVisible()
-  expect(screen.getByText('Historical fee not synced')).toBeVisible()
-  expect(screen.getByText('Missing billing basis')).toBeVisible()
-  expect(screen.getByText('Fully refunded')).toBeVisible()
+  expect(screen.getByText('Usage')).toBeVisible()
+  expect(screen.queryByText('¥0.000000')).toBeNull()
   expect(screen.getByText('200')).toBeVisible()
   expect(screen.queryByText('Unavailable')).not.toBeInTheDocument()
 
@@ -161,10 +157,11 @@ it('does not fall back to a quota estimate when OPS statistics are missing', asy
   })
   await renderStats()
   await screen.findByRole('button', { name: 'Retry' })
-  expect(screen.getAllByText('Unavailable')).toHaveLength(3)
+  expect(screen.getAllByText('Unavailable')).toHaveLength(1)
+  expect(screen.getByText('2')).toBeVisible()
 })
 
-it('renders personal usage without an OPS envelope and retries a transient failure', async () => {
+it('preserves personal throughput without an OPS envelope and retries a transient failure', async () => {
   const get = vi
     .spyOn(api, 'get')
     .mockRejectedValueOnce(new Error('network'))
@@ -174,7 +171,7 @@ it('renders personal usage without an OPS envelope and retries a transient failu
   await renderStats(1)
   await screen.findByText('211', {}, { timeout: 2400 })
   expect(screen.getByText('4')).toBeVisible()
-  expect(screen.queryByText('Unavailable')).not.toBeInTheDocument()
+  expect(screen.getByText('Unavailable')).toBeVisible()
   expect(
     get.mock.calls.every(([url]) => url.startsWith('/api/log/self/stat?'))
   ).toBe(true)
@@ -189,7 +186,7 @@ it('refreshes recent pending fees once resolved and separates historical receipt
         rpm: 2,
         tpm: 3,
         ops_fee: {
-          amount: '0.22',
+          amount: pending ? '0.22' : '0.24',
           net_amount: '0.21',
           net_confirmed: 1,
           confirmed: 1,
@@ -205,12 +202,9 @@ it('refreshes recent pending fees once resolved and separates historical receipt
     .mockResolvedValueOnce(data(2))
     .mockResolvedValue(data(0))
   await renderStats()
-  await screen.findByText('Calculating fee')
-  expect(
-    screen.getByText('Historical deductions without receipts')
-  ).toBeVisible()
+  await screen.findByText('¥0.22')
   await waitFor(
-    () => expect(screen.queryByText('Calculating fee')).not.toBeInTheDocument(),
+    () => expect(screen.getByText('¥0.24')).toBeVisible(),
     { timeout: 4500 }
   )
   expect(screen.queryByText('Pending deductions')).not.toBeInTheDocument()

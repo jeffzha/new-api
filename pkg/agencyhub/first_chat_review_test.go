@@ -124,6 +124,62 @@ func TestDomesticFirstChatSingleUse(t *testing.T) {
 			timeline, err := model.DomesticCommissionBatch(t.Context(), tx, claim, 7, tid)
 			require.NoError(t, err)
 			require.Len(t, timeline, 3)
+
+			// A second, independently enrolled settlement must not strand a
+			// delayed refund for the first. Neither is a second first-chat offer.
+			second := common.NewRequestId()
+			reserve(second)
+			require.Error(t, check(r, second))
+			p := plan
+			p.ChargeID, p.EvidenceHash = second, model.AgencyComponentKey("approved second")
+			p.CutoverVersion++
+			require.NoError(t, model.EnrollDomesticCommissionPlan(t.Context(), tx, p, true))
+			event.FinancialChargeID = second
+			secondResult, err := model.AgencyCommitWalletCharge(event, key)
+			require.NoError(t, err)
+			var other model.DomesticCommissionClaim
+			require.NoError(t, tx.Where("charge_id=?", second).Take(&other).Error)
+			require.Equal(t, secondResult.EventID, other.EventID)
+			read := func(claims ...model.DomesticCommissionClaim) ([]model.AgencyBillingOutbox, error) {
+				return model.DomesticCommissionSeries(t.Context(), tx, claims, 7, tid)
+			}
+			prefix, err := read(claim, other)
+			require.NoError(t, err)
+			require.Len(t, prefix, 5)
+			require.Equal(t, timeline, prefix[:3])
+			for i, id := range []string{charge, second, charge} {
+				_, err = model.AgencyRefundWalletCharge(model.AgencyComponentRefundInput{UserID: uid, ChargeID: id, ComponentID: "default", RefundID: fmt.Sprintf("%s-%d", id, i), CumulativeQuota: int64(25 * (i + 1)), Reason: "fixture"}, key)
+				require.NoError(t, err)
+				rows, err := read(other, claim)
+				require.NoError(t, err)
+				require.Len(t, rows, 6+i)
+				require.Equal(t, prefix, rows[:len(prefix)])
+				var refund agencycontract.BillingEvent
+				require.NoError(t, common.UnmarshalJsonStr(rows[5+i].Payload, &refund))
+				require.Equal(t, id, refund.FinancialChargeID)
+				require.Equal(t, []string{got.EventID, other.EventID, got.EventID}[i], refund.OriginalEventID)
+				prefix = rows
+			}
+			_, err = model.DomesticCommissionBatch(t.Context(), tx, claim, 7, tid)
+			require.Error(t, err)
+			wrong := other
+			wrong.EvidenceHash = claim.EvidenceHash
+			cross := other
+			cross.UserID++
+			for _, reviews := range [][]model.DomesticCommissionClaim{{claim}, {claim, claim}, {claim, wrong}, {claim, cross}} {
+				rows, err := read(reviews...)
+				require.Error(t, err)
+				require.Nil(t, rows)
+			}
+			require.ErrorIs(t, tx.Transaction(func(y *gorm.DB) error {
+				require.NoError(t, y.Create(&model.AgencyCommissionJob{EventID: prefix[6].EventID, Status: "pending"}).Error)
+				_, err := model.DomesticCommissionSeries(t.Context(), y, []model.DomesticCommissionClaim{claim, other}, 7, tid)
+				require.ErrorContains(t, err, "legacy projection")
+				return model.ErrAgencyChargeConflict
+			}), model.ErrAgencyChargeConflict)
+			reserve(common.NewRequestId())
+			_, err = read(claim, other)
+			require.ErrorContains(t, err, "mixed or missing")
 		})
 	}
 }

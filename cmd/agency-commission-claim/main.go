@@ -44,10 +44,22 @@ func main() {
 	flag.Int64Var(&claim.EffectiveAtMS, "effective-at-ms", 0, "earliest eligible event UTC epoch milliseconds")
 	flag.Int64Var(&expiresAtMS, "expires-at-ms", 0, "exclusive end of the enrollment window in UTC epoch milliseconds")
 	apply := flag.Bool("apply", false, "commit the reviewed pre-settlement plan; default validates only")
-	delivery := flag.Bool("delivery", false, "compare one owned charge with the domestic OPS receipt; no enrollment")
+	delivery := flag.Bool("delivery", false, "compare explicitly reviewed charges with the domestic OPS receipt; no enrollment")
+	var extra []string
+	flag.Func("also-reviewed", "delivery only: charge,event,source-hash,evidence-hash,review-version,effective-at-ms (repeat per additional approved settlement)", func(value string) error {
+		if len(extra) >= 30 || len(value) > 512 {
+			return fmt.Errorf("too many or oversized domestic settlement reviews")
+		}
+		extra = append(extra, value)
+		return nil
+	})
 	token := flag.Int64("token-id", 0, "reviewed source token ID for first chat or delivery")
 	review := flag.String("batch-hash", "", "exact preview hash required for delivery with -apply")
 	flag.Parse()
+	if len(extra) > 0 && !*delivery {
+		fmt.Fprintln(os.Stderr, "additional reviews are only valid for delivery")
+		os.Exit(2)
+	}
 	if !*firstChat && (first != (model.FirstChatReview{}) || *preview != "") {
 		fmt.Fprintln(os.Stderr, "first chat review arguments cannot be combined with other modes")
 		os.Exit(2)
@@ -72,15 +84,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "exact domestic OPS tenant, reviewed distributor and existing PostgreSQL source are required")
 		os.Exit(2)
 	}
-	digest, err := hex.DecodeString(evidence)
-	if err != nil || len(digest) != 32 || strings.ToLower(evidence) != evidence {
+	var err error
+	claim.EvidenceHash, err = boundReview(tenant, distributor, evidence)
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "approved review SHA-256 is required")
 		os.Exit(2)
 	}
-	// Freeze the reviewed recipient across systems even if the directory
-	// mapping changes between assignment and OPS registration.
-	bound := sha256.Sum256(fmt.Appendf(nil, "agency-domestic-commission-review/v2\n%d:%s\n%d:%s\n%s", len(tenant), tenant, len(distributor), distributor, evidence))
-	claim.EvidenceHash = hex.EncodeToString(bound[:])
 	if *firstChat {
 		first.TokenID = *token
 		first.Plan = model.DomesticCommissionPlan{UserID: claim.UserID, AgencyID: agencyID, EvidenceHash: claim.EvidenceHash, CutoverVersion: claim.CutoverVersion, EffectiveAtMS: claim.EffectiveAtMS, ExpiresAtMS: expiresAtMS}
@@ -91,7 +100,12 @@ func main() {
 		return
 	}
 	if *delivery {
-		if err := deliver(claim, tenant, distributor, agencyID, *token, *review); err != nil {
+		claims, err := deliveryReviews(claim, tenant, distributor, extra)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "invalid additional settlement review")
+			os.Exit(2)
+		}
+		if err := deliver(claims, tenant, distributor, agencyID, *token, *review); err != nil {
 			fmt.Fprintln(os.Stderr, "delivery not confirmed; check the original OPS receipt, scope and attempt record before any further action")
 			os.Exit(1)
 		}
@@ -105,7 +119,38 @@ func main() {
 	}
 }
 
-func deliver(claim model.DomesticCommissionClaim, tenant, distributor string, agency, token int64, review string) error {
+// Bind each independent approval to the same OPS tenant and recipient. Never
+// take a caller-provided bound hash or infer ownership from the latest mapping.
+func boundReview(tenant, distributor, evidence string) (string, error) {
+	digest, err := hex.DecodeString(evidence)
+	if err != nil || len(digest) != 32 || strings.ToLower(evidence) != evidence {
+		return "", fmt.Errorf("invalid review digest")
+	}
+	bound := sha256.Sum256(fmt.Appendf(nil, "agency-domestic-commission-review/v2\n%d:%s\n%d:%s\n%s", len(tenant), tenant, len(distributor), distributor, evidence))
+	return hex.EncodeToString(bound[:]), nil
+}
+
+func deliveryReviews(first model.DomesticCommissionClaim, tenant, distributor string, extra []string) ([]model.DomesticCommissionClaim, error) {
+	claims := []model.DomesticCommissionClaim{first}
+	for _, line := range extra {
+		f := strings.Split(line, ",")
+		if len(f) != 6 || f[0] == "" || f[1] == "" || len(f[0]) > 128 || len(f[1]) > 128 || strings.TrimSpace(f[0]) != f[0] || strings.TrimSpace(f[1]) != f[1] {
+			return nil, fmt.Errorf("invalid review fields")
+		}
+		v, e1 := strconv.ParseInt(f[4], 10, 64)
+		at, e2 := strconv.ParseInt(f[5], 10, 64)
+		h, e3 := boundReview(tenant, distributor, f[3])
+		source, e4 := hex.DecodeString(f[2])
+		if e1 != nil || e2 != nil || e3 != nil || e4 != nil || len(source) != 32 || strings.ToLower(f[2]) != f[2] || v <= 0 || at <= 0 {
+			return nil, fmt.Errorf("invalid settlement approval")
+		}
+		claims = append(claims, model.DomesticCommissionClaim{ChargeID: f[0], EventID: f[1], SourceHash: f[2], UserID: first.UserID, EvidenceHash: h, CutoverVersion: v, EffectiveAtMS: at})
+	}
+	return claims, nil
+}
+
+func deliver(claims []model.DomesticCommissionClaim, tenant, distributor string, agency, token int64, review string) error {
+	claim := claims[0]
 	dir := os.Getenv("AGENCY_COMMISSION_DELIVERY_DIR")
 	info, err := os.Lstat(dir)
 	if err != nil || !filepath.IsAbs(dir) || !info.IsDir() || info.Mode().Perm() != 0700 || os.Getenv("OPS_BRIDGE_ENABLED") == "true" {
@@ -132,20 +177,25 @@ func deliver(claim model.DomesticCommissionClaim, tenant, distributor string, ag
 	if err := model.ValidateDomesticCommissionClaims(db.WithContext(readCtx)); err != nil {
 		return err
 	}
-	rows, err := model.DomesticCommissionBatch(readCtx, db, claim, agency, token)
+	var rows []model.AgencyBillingOutbox
+	if len(claims) == 1 {
+		rows, err = model.DomesticCommissionBatch(readCtx, db, claim, agency, token)
+	} else {
+		rows, err = model.DomesticCommissionSeries(readCtx, db, claims, agency, token)
+	}
 	if err != nil {
 		return err
 	}
 	cancel()
 	scope := opsbridge.DomesticReceiptScope{Tenant: tenant, Gateway: "gateway-production", Distributor: distributor, Agency: strconv.FormatInt(agency, 10), User: strconv.FormatInt(claim.UserID, 10)}
 	raw := make([]string, len(rows))
-	digest := sha256.New()
-	fmt.Fprintf(digest, "commission-batch/v1:%s:%s:%d:%d:%d:%s:", bridge.Scope(), claim.EvidenceHash, agency, claim.UserID, token, claim.SourceHash)
 	for i, row := range rows {
 		raw[i] = row.Payload
-		digest.Write([]byte(row.PayloadHash))
 	}
-	batch := hex.EncodeToString(digest.Sum(nil))
+	batch, err := deliveryDigest(bridge.Scope(), agency, token, claims, rows)
+	if err != nil {
+		return err
+	}
 	if review != "" && review != batch {
 		return fmt.Errorf("reviewed source changed")
 	}
@@ -159,6 +209,24 @@ func deliver(claim model.DomesticCommissionClaim, tenant, distributor string, ag
 	}
 	_, err = fmt.Fprintln(os.Stdout, string(result))
 	return err
+}
+
+func deliveryDigest(scope string, agency, token int64, claims []model.DomesticCommissionClaim, rows []model.AgencyBillingOutbox) (string, error) {
+	digest := sha256.New()
+	if len(claims) == 1 {
+		claim := claims[0]
+		fmt.Fprintf(digest, "commission-batch/v1:%s:%s:%d:%d:%d:%s:", scope, claim.EvidenceHash, agency, claim.UserID, token, claim.SourceHash)
+	} else {
+		approval, err := common.Marshal(claims)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(digest, "commission-series/v1:%s:%d:%d:%x:", scope, agency, token, sha256.Sum256(approval))
+	}
+	for _, row := range rows {
+		digest.Write([]byte(row.PayloadHash))
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
 func run(ctx context.Context, claim model.DomesticCommissionClaim, agencyID, expiresAtMS int64, apply bool) error {

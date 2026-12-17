@@ -94,3 +94,25 @@ func TestListenerFailureDoesNotReplay(t *testing.T) {
 	require.Error(t, Offer(id, digest))
 	require.Equal(t, 1, count)
 }
+
+func TestNextReviewBelongsToOneSequence(t *testing.T) {
+	peer := localPeer(t)
+	digest := strings.Repeat("a", 64)
+	id := strings.Repeat("1", 39)
+	for _, seq := range []int64{1, 3, 64} {
+		_, err := socket(seq)
+		require.Error(t, err)
+	}
+	for _, seq := range []int64{4, 9, 63} {
+		result := make(chan error, 1)
+		err := WaitAt(seq, time.Now().Add(2*time.Second), digest, []string{peer}, func() error {
+			require.Error(t, Offer(id, digest))
+			require.Error(t, OfferAt(seq+1, id, digest))
+			go func() { result <- OfferAt(seq, id, digest) }()
+			return nil
+		}, func(charge string) error { require.Equal(t, id, charge); return nil })
+		require.NoError(t, err)
+		require.NoError(t, <-result)
+		require.Error(t, OfferAt(seq, id, digest))
+	}
+}

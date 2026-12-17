@@ -91,4 +91,28 @@ func TestFirstChatOfferIsScopedAndDoesNotConsumeBody(t *testing.T) {
 	require.NoError(t, l.SetDeadline(time.Now().Add(30*time.Millisecond)))
 	_, err = l.AcceptUnix()
 	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+
+	// A later reservation may use only the exact sequence-specific listener.
+	next, err := net.ListenUnix("unix", &net.UnixAddr{Name: filepath.Join(dir, "next-4.sock"), Net: "unix"})
+	require.NoError(t, err)
+	defer next.Close()
+	require.NoError(t, os.Chmod(filepath.Join(dir, "next-4.sock"), 0600))
+	require.NoError(t, next.SetDeadline(time.Now().Add(2*time.Second)))
+	info.AgencyMoneySeq = 4
+	done = make(chan struct{})
+	go func() { defer close(done); offerFirstChat(c, &info) }()
+	nextConn, err := next.AcceptUnix()
+	require.NoError(t, err)
+	defer nextConn.Close()
+	require.NoError(t, nextConn.SetDeadline(time.Now().Add(2*time.Second)))
+	packet := make([]byte, len(wire))
+	_, err = io.ReadFull(nextConn, packet)
+	require.NoError(t, err)
+	require.Equal(t, wire, packet)
+	_, err = nextConn.Write([]byte{1})
+	require.NoError(t, err)
+	<-done
+	require.NoError(t, l.SetDeadline(time.Now().Add(30*time.Millisecond)))
+	_, err = l.AcceptUnix()
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 }

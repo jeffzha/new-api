@@ -40,13 +40,6 @@ func domesticReviewedBatch(ctx context.Context, db *gorm.DB, claims []DomesticCo
 	if db == nil || agency <= 0 || token <= 0 || user <= 0 || DomesticCommissionChatScope() != fmt.Sprintf("%d:%d:%d", agency, user, token) {
 		return nil, errors.New("domestic commission batch requires the exact approved scope")
 	}
-	seen := make(map[string]bool)
-	for _, claim := range claims {
-		if claim.UserID != user || claim.EventID == "" || claim.ChargeID == "" || seen[claim.ChargeID] || claim.CutoverVersion <= 0 || claim.EffectiveAtMS <= 0 || !validCommissionDigest(claim.EvidenceHash) || !validCommissionDigest(claim.SourceHash) {
-			return nil, errors.New("invalid or duplicate domestic commission review")
-		}
-		seen[claim.ChargeID] = true
-	}
 	var out []AgencyBillingOutbox
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var account AgencyFundingAccount
@@ -59,29 +52,9 @@ func domesticReviewedBatch(ctx context.Context, db *gorm.DB, claims []DomesticCo
 		if int64(len(out)) != account.MoneySeq {
 			return errors.New("commission batch incomplete")
 		}
-		charges := make([]reviewedCharge, 0, len(claims))
-		for _, claim := range claims {
-			var owner DomesticCommissionClaim
-			if err := tx.Where("event_id = ?", claim.EventID).Take(&owner).Error; err != nil || owner != claim {
-				return errors.New("commission batch does not match committed ownership")
-			}
-			var plan DomesticCommissionPlan
-			if err := tx.Where("charge_id = ?", claim.ChargeID).Take(&plan).Error; err != nil || plan.ChargeID != claim.ChargeID ||
-				plan.UserID != claim.UserID || plan.AgencyID != agency || plan.EvidenceHash != claim.EvidenceHash ||
-				plan.CutoverVersion != claim.CutoverVersion || plan.EffectiveAtMS != claim.EffectiveAtMS {
-				return errors.New("commission batch review mismatch")
-			}
-			var journal AgencyBillingJournal
-			var snapshot agencycontract.PricingSnapshot
-			if err := tx.Where("charge_id = ? AND segment_no = 0", claim.ChargeID).Take(&journal).Error; err != nil ||
-				journal.UserID != claim.UserID || journal.TokenID == nil || *journal.TokenID != token || journal.CurrencyCode != "CNY" ||
-				(journal.Status != "finalized" && journal.Status != "partially_reversed" && journal.Status != "reversed") ||
-				common.UnmarshalJsonStr(journal.PricingSnapshot, &snapshot) != nil || snapshot.FinancialChargeID != claim.ChargeID ||
-				snapshot.UserID != claim.UserID || snapshot.TokenID != token || snapshot.AgencyID != agency || snapshot.BindingID <= 0 ||
-				!snapshot.CommissionEligible || snapshot.CurrencyCode != "CNY" || len(snapshot.Hierarchy) > 1 {
-				return errors.New("commission batch frozen source mismatch")
-			}
-			charges = append(charges, reviewedCharge{claim: claim, plan: plan, journal: journal, snapshot: snapshot})
+		charges, err := reviewedCharges(tx, claims, user, agency, token)
+		if err != nil {
+			return err
 		}
 		return checkReviewedTimeline(tx, charges, out, false)
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -91,8 +64,39 @@ func domesticReviewedBatch(ctx context.Context, db *gorm.DB, claims []DomesticCo
 	return out, nil
 }
 
-func checkDomesticTimeline(tx *gorm.DB, claim DomesticCommissionClaim, plan DomesticCommissionPlan, journal AgencyBillingJournal, snapshot agencycontract.PricingSnapshot, rows []AgencyBillingOutbox, beforeSettlement bool) error {
-	return checkReviewedTimeline(tx, []reviewedCharge{{claim: claim, plan: plan, journal: journal, snapshot: snapshot}}, rows, beforeSettlement)
+func reviewedCharges(tx *gorm.DB, claims []DomesticCommissionClaim, user, agency, token int64) ([]reviewedCharge, error) {
+	seen := make(map[string]bool)
+	for _, claim := range claims {
+		if claim.UserID != user || claim.EventID == "" || claim.ChargeID == "" || seen[claim.ChargeID] || claim.CutoverVersion <= 0 || claim.EffectiveAtMS <= 0 || !validCommissionDigest(claim.EvidenceHash) || !validCommissionDigest(claim.SourceHash) {
+			return nil, errors.New("invalid or duplicate domestic commission review")
+		}
+		seen[claim.ChargeID] = true
+	}
+	charges := make([]reviewedCharge, 0, len(claims))
+	for _, claim := range claims {
+		var owner DomesticCommissionClaim
+		if err := tx.Where("event_id = ?", claim.EventID).Take(&owner).Error; err != nil || owner != claim {
+			return nil, errors.New("commission batch does not match committed ownership")
+		}
+		var plan DomesticCommissionPlan
+		if err := tx.Where("charge_id = ?", claim.ChargeID).Take(&plan).Error; err != nil || plan.ChargeID != claim.ChargeID ||
+			plan.UserID != claim.UserID || plan.AgencyID != agency || plan.EvidenceHash != claim.EvidenceHash ||
+			plan.CutoverVersion != claim.CutoverVersion || plan.EffectiveAtMS != claim.EffectiveAtMS {
+			return nil, errors.New("commission batch review mismatch")
+		}
+		var journal AgencyBillingJournal
+		var snapshot agencycontract.PricingSnapshot
+		if err := tx.Where("charge_id = ? AND segment_no = 0", claim.ChargeID).Take(&journal).Error; err != nil ||
+			journal.UserID != claim.UserID || journal.TokenID == nil || *journal.TokenID != token || journal.CurrencyCode != "CNY" ||
+			(journal.Status != "finalized" && journal.Status != "partially_reversed" && journal.Status != "reversed") ||
+			common.UnmarshalJsonStr(journal.PricingSnapshot, &snapshot) != nil || snapshot.FinancialChargeID != claim.ChargeID ||
+			snapshot.UserID != claim.UserID || snapshot.TokenID != token || snapshot.AgencyID != agency || snapshot.BindingID <= 0 ||
+			!snapshot.CommissionEligible || snapshot.CurrencyCode != "CNY" || len(snapshot.Hierarchy) > 1 {
+			return nil, errors.New("commission batch frozen source mismatch")
+		}
+		charges = append(charges, reviewedCharge{claim: claim, plan: plan, journal: journal, snapshot: snapshot})
+	}
+	return charges, nil
 }
 
 // money_seq is account-wide. Journal revisions and reversal limits belong
@@ -181,8 +185,8 @@ func checkReviewedTimeline(tx *gorm.DB, charges []reviewedCharge, rows []AgencyB
 			return errors.New("commission batch operation not confirmed")
 		}
 	}
-	for _, c := range charges {
-		if beforeSettlement {
+	for i, c := range charges {
+		if beforeSettlement && i == len(charges)-1 {
 			if c.earned != 0 || c.revision != c.journal.Revision {
 				return errors.New("commission preview must end before settlement")
 			}
@@ -190,7 +194,7 @@ func checkReviewedTimeline(tx *gorm.DB, charges []reviewedCharge, rows []AgencyB
 			return errors.New("commission batch missing settlement or refund")
 		}
 	}
-	if beforeSettlement {
+	if len(selected) == 0 {
 		return nil
 	}
 	for _, table := range []any{&AgencyCommissionLedger{}, &AgencyCommissionJob{}} {

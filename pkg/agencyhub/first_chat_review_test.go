@@ -2,6 +2,7 @@ package agencyhub
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +17,11 @@ func TestDomesticFirstChatSingleUse(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			db := reconciliationConcurrentDB(t, dialect)
+			if dialect == "sqlite" {
+				var version string
+				require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
+				t.Log("SQLite", version)
+			}
 			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}))
 			tx := db.Begin()
 			require.NoError(t, tx.Error)
@@ -127,13 +133,35 @@ func TestDomesticFirstChatSingleUse(t *testing.T) {
 
 			// A second, independently enrolled settlement must not strand a
 			// delayed refund for the first. Neither is a second first-chat offer.
+			digest := func(rows []model.AgencyBillingOutbox) string {
+				var hashes strings.Builder
+				for _, row := range rows {
+					hashes.WriteString(row.PayloadHash)
+				}
+				return model.AgencyComponentKey(hashes.String())
+			}
+			next := r
+			next.Plan.EvidenceHash = model.AgencyComponentKey("approved second")
+			next.Plan.CutoverVersion++
+			prior := []model.DomesticCommissionClaim{claim}
+			advance := func(id string) error { return next.CheckNextChat(t.Context(), tx, id, prior, 3, digest(timeline)) }
+			require.NoError(t, advance(""))
+			require.ErrorIs(t, tx.Transaction(func(y *gorm.DB) error {
+				require.NoError(t, y.Model(&model.AgencyBillingOutbox{}).Where("user_id = ? AND money_seq = 2", uid).Update("payload", strings.Repeat("x", (64<<10)-len(initial.Payload)+1)).Error)
+				require.ErrorContains(t, next.CheckNextChat(t.Context(), y, "", prior, 3, digest(timeline)), "reversal byte budget")
+				return model.ErrAgencyChargeConflict
+			}), model.ErrAgencyChargeConflict)
+			require.Error(t, r.CheckNextChat(t.Context(), tx, "", prior, 3, digest(timeline)))
+			require.Error(t, next.CheckNextChat(t.Context(), tx, "", prior, 3, initial.PayloadHash))
+			require.Error(t, next.CheckNextChat(t.Context(), tx, "", nil, 3, digest(timeline)))
 			second := common.NewRequestId()
 			reserve(second)
 			require.Error(t, check(r, second))
-			p := plan
-			p.ChargeID, p.EvidenceHash = second, model.AgencyComponentKey("approved second")
-			p.CutoverVersion++
-			require.NoError(t, model.EnrollDomesticCommissionPlan(t.Context(), tx, p, true))
+			require.Error(t, advance(""))
+			require.Error(t, advance(charge))
+			require.Error(t, advance(common.NewRequestId()))
+			require.NoError(t, advance(second))
+			require.NoError(t, advance(second))
 			event.FinancialChargeID = second
 			secondResult, err := model.AgencyCommitWalletCharge(event, key)
 			require.NoError(t, err)
@@ -147,6 +175,12 @@ func TestDomesticFirstChatSingleUse(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, prefix, 5)
 			require.Equal(t, timeline, prefix[:3])
+			third := next
+			third.Plan.EvidenceHash = model.AgencyComponentKey("approved third")
+			third.Plan.CutoverVersion++
+			both := []model.DomesticCommissionClaim{claim, other}
+			stale := digest(prefix)
+			require.NoError(t, third.CheckNextChat(t.Context(), tx, "", both, 5, stale))
 			for i, id := range []string{charge, second, charge} {
 				_, err = model.AgencyRefundWalletCharge(model.AgencyComponentRefundInput{UserID: uid, ChargeID: id, ComponentID: "default", RefundID: fmt.Sprintf("%s-%d", id, i), CumulativeQuota: int64(25 * (i + 1)), Reason: "fixture"}, key)
 				require.NoError(t, err)
@@ -159,6 +193,8 @@ func TestDomesticFirstChatSingleUse(t *testing.T) {
 				require.Equal(t, id, refund.FinancialChargeID)
 				require.Equal(t, []string{got.EventID, other.EventID, got.EventID}[i], refund.OriginalEventID)
 				prefix = rows
+				require.Error(t, third.CheckNextChat(t.Context(), tx, "", both, 5, stale))
+				require.NoError(t, third.CheckNextChat(t.Context(), tx, "", both, int64(len(rows)), digest(rows)))
 			}
 			_, err = model.DomesticCommissionBatch(t.Context(), tx, claim, 7, tid)
 			require.Error(t, err)
@@ -175,9 +211,14 @@ func TestDomesticFirstChatSingleUse(t *testing.T) {
 				require.NoError(t, y.Create(&model.AgencyCommissionJob{EventID: prefix[6].EventID, Status: "pending"}).Error)
 				_, err := model.DomesticCommissionSeries(t.Context(), y, []model.DomesticCommissionClaim{claim, other}, 7, tid)
 				require.ErrorContains(t, err, "legacy projection")
+				require.ErrorContains(t, third.CheckNextChat(t.Context(), y, "", both, 8, digest(prefix)), "legacy projection")
 				return model.ErrAgencyChargeConflict
 			}), model.ErrAgencyChargeConflict)
-			reserve(common.NewRequestId())
+			thirdID := common.NewRequestId()
+			reserve(thirdID)
+			require.Error(t, third.CheckNextChat(t.Context(), tx, thirdID, both, 5, stale))
+			require.Error(t, third.CheckNextChat(t.Context(), tx, thirdID, prior, 8, digest(prefix)))
+			require.NoError(t, third.CheckNextChat(t.Context(), tx, thirdID, both, 8, digest(prefix)))
 			_, err = read(claim, other)
 			require.ErrorContains(t, err, "mixed or missing")
 		})

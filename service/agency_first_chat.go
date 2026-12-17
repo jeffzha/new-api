@@ -30,7 +30,7 @@ func offerFirstChat(c *gin.Context, info *relaycommon.RelayInfo) {
 	if c == nil || c.Request == nil || c.Request.URL == nil || c.Request.Method != "POST" || c.Request.URL.RequestURI() != path ||
 		info == nil || info.RequestURLPath != path || info.IsPlayground || info.IsChannelTest || info.TokenUnlimited || info.RetryIndex != 0 ||
 		info.RelayFormat != types.RelayFormatOpenAI || info.RequestId == "" || c.GetString(common.RequestIdKey) != info.RequestId ||
-		info.AgencyMoneySeq != 2 || info.FinalPreConsumedQuota <= 0 || info.AgencyPaidAllocatedQuota != int64(info.FinalPreConsumedQuota) {
+		(info.AgencyMoneySeq != 2 && (info.AgencyMoneySeq < 4 || info.AgencyMoneySeq > 63)) || info.FinalPreConsumedQuota <= 0 || info.AgencyPaidAllocatedQuota != int64(info.FinalPreConsumedQuota) {
 		return
 	}
 	q := info.AgencyPricing
@@ -53,7 +53,7 @@ func offerFirstChat(c *gin.Context, info *relaycommon.RelayInfo) {
 		return
 	}
 	sum := sha256.Sum256(b)
-	if err = agencyfirstchat.Offer(info.RequestId, hex.EncodeToString(sum[:])); err != nil {
+	if err = agencyfirstchat.OfferAt(info.AgencyMoneySeq, info.RequestId, hex.EncodeToString(sum[:])); err != nil {
 		common.SysError("domestic first chat review not confirmed; check original plan and settlement; do not replay")
 	}
 }

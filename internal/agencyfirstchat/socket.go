@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"time"
 )
 
@@ -18,7 +19,11 @@ const budget = 750 * time.Millisecond
 var chargeID = regexp.MustCompile(`^[0-9]{23}[a-zA-Z0-9]{16}$`)
 var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-func socket() (string, error) {
+func socket(seq int64) (string, error) {
+	if seq != 2 && (seq < 4 || seq > 63) {
+		return "", errors.New("invalid reviewed reservation sequence")
+	}
+
 	dir := os.Getenv(DirectoryEnv)
 	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" {
 		return "", errors.New("dedicated absolute directory required")
@@ -31,16 +36,23 @@ func socket() (string, error) {
 	if err != nil || !st.IsDir() || st.Mode().Perm() != 0700 || !privateOwner(st) {
 		return "", errors.New("private review directory required")
 	}
-	return filepath.Join(dir, "first.sock"), nil
+	if seq == 2 {
+		return filepath.Join(dir, "first.sock"), nil
+	}
+	return filepath.Join(dir, "next-"+strconv.FormatInt(seq, 10)+".sock"), nil
 }
 
 // Offer is called once after the reservation has committed, without a DB
 // transaction. Missing/late acknowledgement must never retry or cancel a call.
-func Offer(charge, digest string) error {
+func Offer(charge, digest string) error { return OfferAt(2, charge, digest) }
+
+// Different sequences never compete for a first-chat listener. Old gateways
+// do not offer later reservations and cannot consume a later approval.
+func OfferAt(seq int64, charge, digest string) error {
 	if !chargeID.MatchString(charge) || !sha256Hex.MatchString(digest) {
 		return errors.New("invalid reservation")
 	}
-	path, err := socket()
+	path, err := socket(seq)
 	if err != nil {
 		return err
 	}
@@ -69,10 +81,14 @@ func Offer(charge, digest string) error {
 
 // Wait accepts at most one offer. Leave stale sockets for manual inspection.
 func Wait(until time.Time, digest string, peers []string, ready func() error, enroll func(string) error) error {
+	return WaitAt(2, until, digest, peers, ready, enroll)
+}
+
+func WaitAt(seq int64, until time.Time, digest string, peers []string, ready func() error, enroll func(string) error) error {
 	if !sha256Hex.MatchString(digest) || len(peers) == 0 || !time.Now().Before(until) {
 		return errors.New("missing or expired first chat approval")
 	}
-	path, err := socket()
+	path, err := socket(seq)
 	if err != nil {
 		return err
 	}

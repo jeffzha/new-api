@@ -45,7 +45,14 @@ func main() {
 	flag.Int64Var(&expiresAtMS, "expires-at-ms", 0, "exclusive end of the enrollment window in UTC epoch milliseconds")
 	apply := flag.Bool("apply", false, "commit the reviewed pre-settlement plan; default validates only")
 	delivery := flag.Bool("delivery", false, "compare explicitly reviewed charges with the domestic OPS receipt; no enrollment")
-	var extra []string
+	var previous, extra []string
+	flag.Func("prior-reviewed", "next chat only: charge,event,source-hash,evidence-hash,review-version,effective-at-ms for every previous settlement", func(value string) error {
+		if len(previous) >= 30 || len(value) > 512 {
+			return fmt.Errorf("too many or oversized previous approvals")
+		}
+		previous = append(previous, value)
+		return nil
+	})
 	flag.Func("also-reviewed", "delivery only: charge,event,source-hash,evidence-hash,review-version,effective-at-ms (repeat per additional approved settlement)", func(value string) error {
 		if len(extra) >= 30 || len(value) > 512 {
 			return fmt.Errorf("too many or oversized domestic settlement reviews")
@@ -56,6 +63,10 @@ func main() {
 	token := flag.Int64("token-id", 0, "reviewed source token ID for first chat or delivery")
 	review := flag.String("batch-hash", "", "exact preview hash required for delivery with -apply")
 	flag.Parse()
+	if len(previous) > 0 && !*firstChat {
+		fmt.Fprintln(os.Stderr, "previous approvals require the single chat review mode")
+		os.Exit(2)
+	}
 	if len(extra) > 0 && !*delivery {
 		fmt.Fprintln(os.Stderr, "additional reviews are only valid for delivery")
 		os.Exit(2)
@@ -93,7 +104,12 @@ func main() {
 	if *firstChat {
 		first.TokenID = *token
 		first.Plan = model.DomesticCommissionPlan{UserID: claim.UserID, AgencyID: agencyID, EvidenceHash: claim.EvidenceHash, CutoverVersion: claim.CutoverVersion, EffectiveAtMS: claim.EffectiveAtMS, ExpiresAtMS: expiresAtMS}
-		if err := reviewFirstChat(first, *preview); err != nil {
+		prior, err := deliveryReviews(claim, tenant, distributor, previous)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "invalid prior chat approvals")
+			os.Exit(2)
+		}
+		if err := reviewFirstChat(first, *preview, prior[1:], tenant, distributor); err != nil {
 			fmt.Fprintln(os.Stderr, "first chat not confirmed; inspect original reservation, plan and ownership before any further action")
 			os.Exit(1)
 		}
@@ -149,16 +165,20 @@ func deliveryReviews(first model.DomesticCommissionClaim, tenant, distributor st
 	return claims, nil
 }
 
-func deliver(claims []model.DomesticCommissionClaim, tenant, distributor string, agency, token int64, review string) error {
-	claim := claims[0]
+func openCommissionBridge() (*opsbridge.Bridge, error) {
 	dir := os.Getenv("AGENCY_COMMISSION_DELIVERY_DIR")
 	info, err := os.Lstat(dir)
 	if err != nil || !filepath.IsAbs(dir) || !info.IsDir() || info.Mode().Perm() != 0700 || os.Getenv("OPS_BRIDGE_ENABLED") == "true" {
-		return fmt.Errorf("dedicated private commission state required")
+		return nil, fmt.Errorf("dedicated private commission state required")
 	}
+	return opsbridge.Open(opsbridge.Config{URL: os.Getenv("OPS_BRIDGE_URL"), Key: os.Getenv("OPS_GATEWAY_KEY"), GatewayID: "gateway-production", StateDir: filepath.Join(dir, "selected-commission-v1")})
+}
+
+func deliver(claims []model.DomesticCommissionClaim, tenant, distributor string, agency, token int64, review string) error {
+	claim := claims[0]
 	ctx, stop := context.WithTimeout(context.Background(), 15*time.Second)
 	defer stop()
-	bridge, err := opsbridge.Open(opsbridge.Config{URL: os.Getenv("OPS_BRIDGE_URL"), Key: os.Getenv("OPS_GATEWAY_KEY"), GatewayID: "gateway-production", StateDir: filepath.Join(dir, "selected-commission-v1")})
+	bridge, err := openCommissionBridge()
 	if err != nil {
 		return err
 	}

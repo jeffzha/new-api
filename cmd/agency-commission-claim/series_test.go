@@ -1,10 +1,15 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/opsbridge"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,5 +39,59 @@ func TestDeliveryApprovalCannotBeReusedForAnotherSeries(t *testing.T) {
 	for _, invalid := range []string{"", line + ",ignored", strings.Replace(line, ",2,", ",0,", 1), strings.Replace(line, "444", "xxx", 1)} {
 		_, err := deliveryReviews(first, "cn", "owner", []string{invalid})
 		require.Error(t, err)
+	}
+}
+
+func TestNextChatOnlyReadsCompleteOriginalReceipt(t *testing.T) {
+	scope := opsbridge.DomesticReceiptScope{Tenant: "cn", Gateway: "gateway-production", User: "8", Agency: "7", Distributor: "owner"}
+	var rows []model.AgencyBillingOutbox
+	var hashes string
+	for _, id := range []string{"funding", "reserve", "settle"} {
+		payload := `{"event_id":"` + id + `"}`
+		rows = append(rows, model.AgencyBillingOutbox{Payload: payload, PayloadHash: model.AgencyComponentKey(payload)})
+		hashes += model.AgencyComponentKey(payload)
+	}
+	for _, mode := range []string{"ok", "missing", "changed", "other-tenant", "timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !assert.Equal(t, "/api/v1/gateway/agency-center/domestic-commission/receipt", r.URL.Path) {
+					w.WriteHeader(400)
+					return
+				}
+				var request opsbridge.DomesticReceiptScope
+				if !assert.NoError(t, common.DecodeJson(r.Body, &request)) {
+					return
+				}
+				assert.Equal(t, rows[0].PayloadHash, request.FirstHash)
+				receipt := opsbridge.DomesticReceipt{DomesticReceiptScope: request, Confirmed: 3, PrefixHash: model.AgencyComponentKey(hashes)}
+				switch mode {
+				case "missing":
+					receipt.Confirmed = 2
+					receipt.PrefixHash = model.AgencyComponentKey(hashes[:128])
+				case "changed":
+					receipt.PrefixHash = model.AgencyComponentKey("wrong")
+				case "other-tenant":
+					receipt.Tenant = "other"
+				case "timeout":
+					w.WriteHeader(http.StatusGatewayTimeout)
+					return
+				}
+				data, err := common.Marshal(map[string]any{"data": receipt})
+				assert.NoError(t, err)
+				_, _ = w.Write(data)
+			}))
+			defer server.Close()
+			bridge, err := opsbridge.Open(opsbridge.Config{URL: server.URL, GatewayID: scope.Gateway, Key: "fixture", StateDir: t.TempDir()})
+			require.NoError(t, err)
+			defer bridge.Close()
+			proof, err := confirmedChatPrefix(t.Context(), bridge, scope, rows)
+			if mode == "ok" {
+				require.NoError(t, err)
+				require.Equal(t, model.AgencyComponentKey(hashes), proof)
+			} else {
+				require.Error(t, err)
+				require.Empty(t, proof)
+			}
+		})
 	}
 }

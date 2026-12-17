@@ -18,6 +18,10 @@ import (
 // RecoverReceipt reads one original request, independently of the incremental
 // cursor. It never submits usage, changes that cursor, or adjusts a wallet.
 func RecoverReceipt(ctx context.Context, client *opsclient.Client, connection, request, user, modelName string, at time.Time) (*model.OpsFee, error) {
+	return readReceipt(ctx, client, connection, request, user, modelName, at, false)
+}
+
+func readReceipt(ctx context.Context, client *opsclient.Client, connection, request, user, modelName string, at time.Time, allowRefund bool) (*model.OpsFee, error) {
 	raw, err := client.Get(ctx, "/api/v1/catalog/v1/charges/"+url.PathEscape(request), at)
 	if err != nil {
 		return nil, err
@@ -34,7 +38,7 @@ func RecoverReceipt(ctx context.Context, client *opsclient.Client, connection, r
 		return nil, errors.New("invalid OPS receipt")
 	}
 	d := response.Data
-	if d.Status != "charged" && d.Status != "station_billed" || d.Fee == nil || d.Fee.Amount == nil {
+	if d.Status != "charged" && d.Status != "station_billed" || d.Fee == nil || !allowRefund && d.Fee.Amount == nil {
 		return nil, nil
 	}
 	if d.Request != request || d.User != user || d.Fee.RequestID != request || d.Fee.UserID != user || d.Fee.Model != modelName {
@@ -47,6 +51,9 @@ func RecoverReceipt(ctx context.Context, client *opsclient.Client, connection, r
 	rows, _, _, err := decodePage(encoded, connection, at.Unix())
 	if err != nil {
 		return nil, err
+	}
+	if rows[0].Amount == nil && !rows[0].FullyRefunded() {
+		return nil, nil
 	}
 	return &rows[0], nil
 }

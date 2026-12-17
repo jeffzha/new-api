@@ -46,11 +46,29 @@ func (w *Worker) RecoverMissing(ctx context.Context) (err error) {
 		_ = model.FinishOpsFeeSync(finish, w.DB, connection, w.Owner, at.Add(wait).Unix(), code, 0)
 	}()
 	var cursor struct {
-		At int64
-		ID int
+		At         int64
+		ID         int
+		RefundScan int64 `json:",omitempty"`
 	}
 	if state.Cursor != "" {
 		_ = common.UnmarshalJsonStr(state.Cursor, &cursor)
+	}
+	// Spend at most one existing recovery slot per 90s on recent refunds.
+	// The seven-day pass still covers older or bursty failures. Keep its cursor
+	// unchanged on a priority read, including when the provider defers it.
+	if at.Unix()-cursor.RefundScan >= 90 {
+		cursor.RefundScan = at.Unix()
+		refund, fee, e := w.recentRefund(ctx, at)
+		if e != nil {
+			return e
+		}
+		if refund != nil {
+			encoded, _ := common.Marshal(cursor)
+			if err = model.SaveOpsFeePage(ctx, w.DB, connection, w.Owner, string(encoded), nil, at.Unix()); err != nil {
+				return err
+			}
+			return w.recoverOne(ctx, refund, *fee, true, at)
+		}
 	}
 	var logs []*model.Log
 	query := w.LogDB.WithContext(ctx).Model(&model.Log{}).Select("logs.id,logs.created_at,logs.user_id,logs.model_name,logs.request_id,logs.quota,logs.other").
@@ -73,6 +91,38 @@ func (w *Worker) RecoverMissing(ctx context.Context) (err error) {
 	for _, fee := range existing {
 		found[fee.RequestID] = fee
 	}
+	// A precharge can be priced before a video fails. The later refund can
+	// retain the original charged_at, behind the incremental feed cursor.
+	// Resolve failed tasks in one bounded indexed lookup per page, not one
+	// supplier or database call per successfully priced request.
+	var taskIDs []string
+	byRequest := make(map[string]string)
+	for _, log := range logs {
+		old, exists := found[log.RequestId]
+		if !exists || old.Status != "available" || old.FullyRefunded() || !strings.Contains(log.Other, "preconsume") {
+			continue
+		}
+		var meta struct {
+			TaskID string `json:"task_id"`
+			Stage  string `json:"settlement_stage"`
+			Scope  string `json:"billing_scope"`
+		}
+		if common.UnmarshalJsonStr(log.Other, &meta) == nil && meta.Stage == "preconsume" && meta.TaskID != "" && meta.Scope == w.Config.Scope {
+			byRequest[log.RequestId] = meta.TaskID
+			taskIDs = append(taskIDs, meta.TaskID)
+		}
+	}
+	failed := make(map[string]model.Task)
+	if len(taskIDs) > 0 {
+		var tasks []model.Task
+		err = w.DB.WithContext(ctx).Select("task_id,user_id,private_data").Where("task_id IN ? AND status = ? AND quota = 0", taskIDs, model.TaskStatusFailure).Find(&tasks).Error
+		if err != nil {
+			return err
+		}
+		for _, t := range tasks {
+			failed[t.TaskID] = t
+		}
+	}
 	for _, log := range logs {
 		cursor.At, cursor.ID = log.CreatedAt, log.Id
 		var meta struct {
@@ -80,7 +130,10 @@ func (w *Worker) RecoverMissing(ctx context.Context) (err error) {
 			Stage string `json:"settlement_stage"`
 		}
 		old, exists := found[log.RequestId]
-		if exists && (old.Status != "unconfirmed" || old.Amount != nil || old.Currency != "CNY" || old.FullyRefunded() || old.FetchedAt > at.Add(-5*time.Minute).Unix() || old.Model != log.ModelName || old.UserID != strconv.Itoa(log.UserId)) {
+		task := failed[byRequest[log.RequestId]]
+		refundCheck := old.Status == "available" && old.Amount != nil && originalRequest(task, log)
+		awaitingQuote := old.Status == "unconfirmed" && old.Amount == nil
+		if exists && (!(refundCheck || awaitingQuote) || old.Currency != "CNY" || old.FullyRefunded() || old.FetchedAt > at.Add(-5*time.Minute).Unix() || old.Model != log.ModelName || old.UserID != strconv.Itoa(log.UserId)) {
 			continue
 		}
 		if log.Other != "" && common.UnmarshalJsonStr(log.Other, &meta) != nil || meta.Scope != w.Config.Scope {
@@ -91,30 +144,8 @@ func (w *Worker) RecoverMissing(ctx context.Context) (err error) {
 				return err
 			}
 		}
-		var row *model.OpsFee
-		row, err = RecoverReceipt(ctx, w.recoveryClient, w.Config.Connection, log.RequestId, strconv.Itoa(log.UserId), log.ModelName, at)
-		var response *opsclient.ReadError
-		if errors.As(err, &response) && response.Status == http.StatusNotFound {
-			err = nil // Keep the gap unknown and revisit it on the next sweep.
-		}
-		if err != nil {
+		if err = w.recoverOne(ctx, log, old, exists, at); err != nil {
 			return err
-		}
-		if row != nil {
-			// A concurrent feed correction or refund wins over this older read.
-			db := w.DB.WithContext(ctx)
-			var result *gorm.DB
-			if exists {
-				result = refreshUnconfirmed(db, old, row)
-			} else {
-				result = db.Clauses(clause.OnConflict{DoNothing: true}).Create(row)
-			}
-			if err = result.Error; err != nil {
-				return err
-			}
-			if result.RowsAffected > 0 {
-				model.AcceptOpsFeeResults(w.Config.Connection, []model.OpsFee{*row}, true)
-			}
 		}
 		encoded, _ := common.Marshal(cursor)
 		return model.SaveOpsFeePage(ctx, w.DB, connection, w.Owner, string(encoded), nil, at.Unix())
@@ -126,13 +157,124 @@ func (w *Worker) RecoverMissing(ctx context.Context) (err error) {
 	return model.SaveOpsFeePage(ctx, w.DB, connection, w.Owner, string(encoded), nil, at.Unix())
 }
 
+func originalRequest(t model.Task, log *model.Log) bool {
+	return log.UserId > 0 && t.UserId == log.UserId && t.PrivateData.Execution != nil && t.PrivateData.Execution.RequestID != "" && t.PrivateData.Execution.RequestID == log.RequestId
+}
+
+// Refund logs have their own request ID. Resolve the original by task, then
+// verify both log identities before reading OPS. No cross-database join.
+func (w *Worker) recentRefund(ctx context.Context, at time.Time) (*model.Log, *model.OpsFee, error) {
+	var refunds []model.Log
+	logs := w.LogDB.WithContext(ctx)
+	db := w.DB.WithContext(ctx)
+	if err := logs.Select("user_id,model_name,other").Where("type = ? AND created_at >= ? AND created_at < ?", model.LogTypeRefund, max(w.Config.Since, at.Add(-time.Hour).Unix()), at.Add(-30*time.Second).Unix()).Order("created_at DESC,id DESC").Limit(32).Find(&refunds).Error; err != nil {
+		return nil, nil, err
+	}
+	type metadata struct {
+		Scope string `json:"billing_scope"`
+		Task  string `json:"task_id"`
+		Stage string `json:"settlement_stage"`
+	}
+	ids := []string{}
+	byTask := map[string]model.Log{}
+	for _, r := range refunds {
+		var m metadata
+		if common.UnmarshalJsonStr(r.Other, &m) == nil && m.Scope == w.Config.Scope && m.Task != "" && m.Stage == "settle" {
+			ids = append(ids, m.Task)
+			byTask[m.Task] = r
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	var tasks []model.Task
+	if err := db.Select("task_id,user_id,private_data").Where("task_id IN ? AND status = ? AND quota = 0", ids, model.TaskStatusFailure).Find(&tasks).Error; err != nil {
+		return nil, nil, err
+	}
+	requests := []string{}
+	failed := map[string]model.Task{}
+	for _, t := range tasks {
+		if e := t.PrivateData.Execution; e != nil && e.RequestID != "" && t.UserId == byTask[t.TaskID].UserId {
+			requests = append(requests, e.RequestID)
+			failed[e.RequestID] = t
+		}
+	}
+	if len(requests) == 0 {
+		return nil, nil, nil
+	}
+	var fees []model.OpsFee
+	if err := db.Where("connection = ? AND request_id IN ?", w.Config.Connection, requests).Find(&fees).Error; err != nil {
+		return nil, nil, err
+	}
+	for _, f := range fees {
+		t := failed[f.RequestID]
+		priced := f.Status == "available" && f.Amount != nil
+		awaitingQuote := f.Status == "unconfirmed" && f.Amount == nil
+		if !(priced || awaitingQuote) || f.FullyRefunded() || f.Currency != "CNY" || f.UserID != strconv.Itoa(t.UserId) || f.Model != byTask[t.TaskID].ModelName {
+			continue
+		}
+		var log model.Log
+		err := logs.Select("user_id,request_id,model_name,other").Where("request_id = ? AND type = ? AND created_at >= ?", f.RequestID, model.LogTypeConsume, w.Config.Since).Take(&log).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil, nil
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		var m metadata
+		if originalRequest(t, &log) && log.ModelName == f.Model && common.UnmarshalJsonStr(log.Other, &m) == nil && m.Scope == w.Config.Scope && m.Task == t.TaskID && m.Stage == "preconsume" {
+			return &log, &f, nil
+		}
+		break
+	}
+	return nil, nil, nil
+}
+
+func (w *Worker) recoverOne(ctx context.Context, log *model.Log, old model.OpsFee, exists bool, at time.Time) error {
+	row, err := readReceipt(ctx, w.recoveryClient, w.Config.Connection, log.RequestId, strconv.Itoa(log.UserId), log.ModelName, at, true)
+	var response *opsclient.ReadError
+	if errors.As(err, &response) && response.Status == http.StatusNotFound {
+		err = nil // Keep the gap unknown and revisit it on the next sweep.
+	}
+	if err != nil {
+		return err
+	}
+	if row != nil {
+		// A concurrent feed correction or refund wins over this older read.
+		db := w.DB.WithContext(ctx)
+		var result *gorm.DB
+		if exists {
+			result = refreshRecoveredReceipt(db, old, row)
+		} else {
+			result = db.Clauses(clause.OnConflict{DoNothing: true}).Create(row)
+		}
+		if err = result.Error; err != nil {
+			return err
+		}
+		if result.RowsAffected > 0 {
+			model.AcceptOpsFeeResults(w.Config.Connection, []model.OpsFee{*row}, true)
+		}
+	}
+	return nil
+}
+
 // The original charged_at often stays unchanged when OPS finishes pricing.
 // Compare the entire previous receipt, including nullable refund fields: a
 // concurrent incremental page must win even in the same fetched_at second.
-func refreshUnconfirmed(db *gorm.DB, old model.OpsFee, row *model.OpsFee) *gorm.DB {
+func refreshRecoveredReceipt(db *gorm.DB, old model.OpsFee, row *model.OpsFee) *gorm.DB {
+	if old.FullyRefunded() || old.Status == "available" && !row.FullyRefunded() {
+		return db.Session(&gorm.Session{})
+	}
+	if row.Amount == nil && row.FullyRefunded() && old.Status == "available" {
+		// An absent OPS quote is not a zero quote. Preserve the existing price.
+		row.Amount, row.Status = old.Amount, old.Status
+	}
+	if !(row.Status == "available" && row.Amount != nil || row.Status == "unconfirmed" && row.FullyRefunded()) {
+		return db.Session(&gorm.Session{})
+	}
 	previous, err := time.Parse(time.RFC3339Nano, old.ChargedAt)
 	current, parseErr := time.Parse(time.RFC3339Nano, row.ChargedAt)
-	if err != nil || parseErr != nil || current.Before(previous) || row.FetchedAt < old.FetchedAt || row.Amount == nil || row.Status != "available" || old.StationAmount != nil && row.StationAmount == nil {
+	if err != nil || parseErr != nil || current.Before(previous) || row.FetchedAt < old.FetchedAt || old.StationAmount != nil && row.StationAmount == nil {
 		return db.Session(&gorm.Session{})
 	}
 	if old.RefundAmount != nil {
@@ -147,7 +289,7 @@ func refreshUnconfirmed(db *gorm.DB, old model.OpsFee, row *model.OpsFee) *gorm.
 	}
 	return db.Model(&model.OpsFee{}).Where(map[string]any{
 		"connection": old.Connection, "request_id": old.RequestID, "user_id": old.UserID, "model": old.Model,
-		"currency": old.Currency, "status": "unconfirmed", "amount": nil, "station_amount": old.StationAmount,
+		"currency": old.Currency, "status": old.Status, "amount": old.Amount, "station_amount": old.StationAmount,
 		"refund_amount": old.RefundAmount, "difference": old.Difference, "charged_at": old.ChargedAt, "fetched_at": old.FetchedAt,
 	}).Updates(map[string]any{"amount": row.Amount, "status": row.Status, "charged_at": row.ChargedAt, "fetched_at": row.FetchedAt,
 		"station_amount": row.StationAmount, "refund_amount": row.RefundAmount, "difference": row.Difference})

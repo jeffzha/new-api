@@ -180,7 +180,11 @@ func TestMissingReceiptRecoveryAcrossDialects(t *testing.T) {
 					amount := "9.99"
 					require.NoError(t, db.Create(&model.OpsFee{Connection: "missing", RequestID: id, UserID: "15", Model: "sample", Amount: &amount, Status: "available", Currency: "CNY", ChargedAt: now.UTC().Format(time.RFC3339)}).Error)
 				}
-				raw, err := common.Marshal(map[string]any{"data": map[string]any{"requestId": id, "userId": "15", "status": "charged", "logFee": map[string]any{"requestId": id, "userId": "15", "model": "sample", "opsAmount": "1.25", "stationAmount": "0", "refundAmount": "1.25", "difference": "-1.25", "chargedAt": now.Add(-time.Minute).UTC().Format(time.RFC3339)}}})
+				var price any = "1.25"
+				if id == "unpriced-failed" {
+					price = nil
+				}
+				raw, err := common.Marshal(map[string]any{"data": map[string]any{"requestId": id, "userId": "15", "status": "charged", "logFee": map[string]any{"requestId": id, "userId": "15", "model": "sample", "opsAmount": price, "stationAmount": "0", "refundAmount": "1.25", "difference": "-1.25", "chargedAt": now.Add(-time.Minute).UTC().Format(time.RFC3339)}}})
 				require.NoError(t, err)
 				w.Write(raw)
 			}))
@@ -259,6 +263,44 @@ func TestMissingReceiptRecoveryAcrossDialects(t *testing.T) {
 			require.NotNil(t, fee.RefundAmount)
 			assert.Equal(t, "0.50", *fee.RefundAmount, "concurrent partial refund must win even with same timestamp")
 
+			// Same priced receipt and same timestamp, but the final failure
+			// now has a full refund. Other priced videos must not be polled.
+			for i, id := range []string{"priced-ok", "priced-failed"} {
+				require.NoError(t, db.Where("task_id = ?", id).Delete(&model.Task{}).Error)
+				var status model.TaskStatus = model.TaskStatusSuccess
+				if i == 1 {
+					status = model.TaskStatusFailure
+				}
+				require.NoError(t, db.Create(&model.Task{TaskID: id, UserId: 15, Status: status, PrivateData: model.TaskPrivateData{Execution: &model.TaskExecutionSnapshot{RequestID: id}}}).Error)
+				require.NoError(t, db.Create(&model.Log{CreatedAt: now.Unix() - 80 + int64(i), Type: 2, UserId: 15, ModelName: "sample", RequestId: id, Other: `{"task_id":"` + id + `","settlement_stage":"preconsume"}`}).Error)
+				require.NoError(t, db.Create(&model.OpsFee{Connection: "missing", RequestID: id, UserID: "15", Model: "sample", Amount: &net, StationAmount: &net, Currency: "CNY", Status: "available", ChargedAt: now.Add(-30 * time.Second).UTC().Format(time.RFC3339), FetchedAt: now.Unix() - 900}).Error)
+			}
+			now = now.Add(30 * time.Second)
+			require.NoError(t, green.RecoverMissing(context.Background()))
+			assert.Equal(t, "priced-failed", calls[len(calls)-1])
+			assert.NotContains(t, calls, "priced-ok")
+			fee = model.OpsFee{}
+			require.NoError(t, db.First(&fee, "connection = ? AND request_id = ?", "missing", "priced-failed").Error)
+			require.True(t, fee.FullyRefunded())
+			require.NotNil(t, fee.Amount)
+			assert.Equal(t, "1.25", *fee.Amount)
+			// A separate refund request must resolve to the original submission,
+			// even behind the scan cursor. No quote must stay nil, not become 0.
+			const original = "unpriced-failed"
+			require.NoError(t, db.Where("task_id = ?", "late-refund").Delete(&model.Task{}).Error)
+			require.NoError(t, db.Create(&model.Task{TaskID: "late-refund", UserId: 15, Status: model.TaskStatusFailure, PrivateData: model.TaskPrivateData{Execution: &model.TaskExecutionSnapshot{RequestID: original}}}).Error)
+			require.NoError(t, db.Create(&model.OpsFee{Connection: "missing", RequestID: original, UserID: "15", Model: "sample", Currency: "CNY", Status: "unconfirmed", StationAmount: &net, ChargedAt: now.Add(-time.Hour).UTC().Format(time.RFC3339), FetchedAt: now.Unix()}).Error)
+			require.NoError(t, db.Create(&model.Log{Type: model.LogTypeConsume, UserId: 15, ModelName: "sample", RequestId: original, CreatedAt: now.Add(-time.Hour).Unix(), Other: `{"task_id":"late-refund","settlement_stage":"preconsume"}`}).Error)
+			require.NoError(t, db.Create(&model.Log{Type: model.LogTypeRefund, UserId: 15, ModelName: "sample", RequestId: "refund-other-id", CreatedAt: now.Unix(), Other: `{"task_id":"late-refund","settlement_stage":"settle"}`}).Error)
+			now = now.Add(90 * time.Second)
+			n := len(calls)
+			require.NoError(t, blue.RecoverMissing(context.Background()))
+			require.NoError(t, green.RecoverMissing(context.Background()))
+			require.Equal(t, []string{original}, calls[n:])
+			fee = model.OpsFee{}
+			require.NoError(t, db.First(&fee, "connection = ? AND request_id = ?", "missing", original).Error)
+			require.True(t, fee.FullyRefunded())
+			require.Nil(t, fee.Amount)
 			var state model.OpsFeeSync
 			require.NoError(t, db.First(&state, "connection = ?", "missing").Error)
 			assert.Equal(t, "normal-feed-unchanged", state.Cursor)

@@ -24,6 +24,9 @@ type item struct {
 
 func digest(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 func review(tx *gorm.DB, userID int64, connection string, d item, approval string) (string, string, error) {
+	return reviewMode(tx, userID, connection, d, approval, false)
+}
+func reviewMode(tx *gorm.DB, userID int64, connection string, d item, approval string, tier bool) (string, string, error) {
 	conflict := model.ErrAgencyChargeConflict
 	evidence, err := hex.DecodeString(d.Backup)
 	if err != nil || len(evidence) != 32 || userID <= 0 || d.Journal <= 0 || d.Token <= 0 || d.Reserve <= 0 || d.Reserve > common.MaxQuota || d.Expected < 0 || d.Expected > common.MaxQuota || d.Actual < 0 || d.Actual > d.Expected || d.Cost < 0 || d.Cost > d.Actual || d.Standard < d.Actual || d.Standard > common.MaxQuota {
@@ -42,24 +45,39 @@ func review(tx *gorm.DB, userID int64, connection string, d item, approval strin
 	if lock().Select("id,quota,billing_mode").First(&u, userID).Error != nil || lock().Where("user_id=?", userID).Take(&a).Error != nil || lock().First(&j, d.Journal).Error != nil || lock().Where("user_id=?", userID).First(&t, d.Token).Error != nil {
 		return "", "", conflict
 	}
-	if u.BillingMode != model.AgencyDurableBillingMode || int64(u.Quota) <= common.MaxQuota || a.NonpaidAvailable != int64(u.Quota) || a.PaidAvailable != 0 || a.DebtQuota != 0 || a.ReconcileBlocked || !t.UnlimitedQuota || j.Status != "reserved" || j.BusinessStatus != "pending" || j.UserID != userID || j.TokenID == nil || *j.TokenID != d.Token || j.SegmentNo != 0 || j.TaskID != nil || j.CurrencyCode != "CNY" || j.ChargedTotalQuota != 0 || j.CommissionQuota != 0 || j.ReversedQuota != 0 || j.ReserveQuota != d.Reserve || j.LastError != "" || j.Revision != 1 || digest([]byte(j.ChargeID)) != d.ChargeHash {
+	if u.BillingMode != model.AgencyDurableBillingMode || a.DebtQuota != 0 || a.ReconcileBlocked || !t.UnlimitedQuota || j.Status != "reserved" || j.BusinessStatus != "pending" || j.UserID != userID || j.TokenID == nil || *j.TokenID != d.Token || j.SegmentNo != 0 || j.TaskID != nil || j.CurrencyCode != "CNY" || j.ChargedTotalQuota != 0 || j.CommissionQuota != 0 || j.ReversedQuota != 0 || j.ReserveQuota != d.Reserve || j.LastError != "" || j.Revision != 1 || digest([]byte(j.ChargeID)) != d.ChargeHash {
 		return "", "", conflict
 	}
 	var price agencycontract.PricingSnapshot
-	if common.UnmarshalJsonStr(j.PricingSnapshot, &price) != nil || price.UserID != userID || price.TokenID != d.Token || price.FinancialChargeID != j.ChargeID || price.CurrencyCode != "CNY" || price.ExchangeRate != "7.3" || price.QuotaPerUnit != "500000" || len(price.Hierarchy) > 1 || !price.CommissionEligible || price.SalesBPS <= 0 || price.SalesBPS > 10000 || price.SettlementBPS > price.SalesBPS {
+	if common.UnmarshalJsonStr(j.PricingSnapshot, &price) != nil || price.UserID != userID || price.TokenID != d.Token || price.FinancialChargeID != j.ChargeID || price.CurrencyCode != "CNY" || price.ExchangeRate != "7.3" || price.QuotaPerUnit != "500000" || !price.CommissionEligible || price.SalesBPS <= 0 || price.SalesBPS > 10000 || price.SettlementBPS > price.SalesBPS {
 		return "", "", conflict
 	}
-	var rows []model.AgencyFundingAllocation
-	if lock().Where("charge_id=?", j.ChargeID).Limit(2).Find(&rows).Error != nil || len(rows) != 1 {
-		return "", "", conflict
-	}
-	r := rows[0]
-	if r.UserID != userID || r.NonpaidConsumed != d.Reserve || r.LotID <= 0 || r.DebtConsumed != 0 || r.Released != 0 || r.Reversed != 0 || r.RevokedNonpaid != 0 || r.Consumed != 0 || r.Reserved != 0 {
-		return "", "", conflict
-	}
-	var lot model.AgencyFundingLot
-	if lock().Where("user_id=?", userID).First(&lot, r.LotID).Error != nil || lot.SourceKind != "provisioning_opening" || lot.BonusAvailable != a.NonpaidAvailable || lot.BonusConsumed < d.Reserve || lot.BonusRevoked != 0 || lot.ExpiresAt != 0 {
-		return "", "", conflict
+	var funding any
+	version := "wallet-limit-recovery-v1"
+	if tier {
+		version = "tier-reservation-recovery-v1"
+		var err error
+		funding, err = paidReservation(lock, u, a, j, price, d)
+		if err != nil {
+			return "", "", err
+		}
+	} else {
+		if int64(u.Quota) <= common.MaxQuota || a.NonpaidAvailable != int64(u.Quota) || a.PaidAvailable != 0 || len(price.Hierarchy) > 1 {
+			return "", "", conflict
+		}
+		var rows []model.AgencyFundingAllocation
+		if lock().Where("charge_id=?", j.ChargeID).Limit(2).Find(&rows).Error != nil || len(rows) != 1 {
+			return "", "", conflict
+		}
+		r := rows[0]
+		if r.UserID != userID || r.NonpaidConsumed != d.Reserve || r.LotID <= 0 || r.DebtConsumed != 0 || r.Released != 0 || r.Reversed != 0 || r.RevokedNonpaid != 0 || r.Consumed != 0 || r.Reserved != 0 {
+			return "", "", conflict
+		}
+		var lot model.AgencyFundingLot
+		if lock().Where("user_id=?", userID).First(&lot, r.LotID).Error != nil || lot.SourceKind != "provisioning_opening" || lot.BonusAvailable != a.NonpaidAvailable || lot.BonusConsumed < d.Reserve || lot.BonusRevoked != 0 || lot.ExpiresAt != 0 {
+			return "", "", conflict
+		}
+		funding = r
 	}
 	var events []model.OpsRequestEvent
 	if lock().Where("request_id=?", j.ChargeID).Limit(2).Find(&events).Error != nil || len(events) != 1 {
@@ -107,7 +125,7 @@ func review(tx *gorm.DB, userID int64, connection string, d item, approval strin
 				return "", "", conflict
 			}
 		}
-		if !validAmounts(d, price, *success, e) {
+		if tier && !tierAmounts(d, price, *success, e) || !tier && !validAmounts(d, price, *success, e) {
 			return "", "", conflict
 		}
 		ev.BusinessStatus = "success"
@@ -120,10 +138,10 @@ func review(tx *gorm.DB, userID int64, connection string, d item, approval strin
 		ev.InputTokens = int64(success.PromptTokens)
 		ev.OutputTokens = e.OutputTokens
 		ev.CacheReadTokens = e.CacheReadTokens
-	} else if success != nil || len(fees) != 0 || d.Log != 0 || d.Expected != 0 || d.Standard != 0 || e.InputTokens != 0 || e.OutputTokens != 0 || e.CacheReadTokens != 0 || e.UpstreamStatusCode != e.StatusCode || !((e.ErrorCode == "bad_response_status_code" && e.StatusCode == 404) || (e.ErrorCode == "service_unavailable" && (e.StatusCode == 502 || e.StatusCode == 503))) {
+	} else if tier || success != nil || len(fees) != 0 || d.Log != 0 || d.Expected != 0 || d.Standard != 0 || e.InputTokens != 0 || e.OutputTokens != 0 || e.CacheReadTokens != 0 || e.UpstreamStatusCode != e.StatusCode || !((e.ErrorCode == "bad_response_status_code" && e.StatusCode == 404) || (e.ErrorCode == "service_unavailable" && (e.StatusCode == 502 || e.StatusCode == 503))) {
 		return "", "", conflict
 	}
-	raw, err := common.Marshal([]any{d, j, r, e.ID, e.CompletedAtMs, e.StatusCode, logs, ev})
+	raw, err := common.Marshal([]any{d, j, funding, e.ID, e.CompletedAtMs, e.StatusCode, logs, ev})
 	if err != nil {
 		return "", "", err
 	}
@@ -134,7 +152,7 @@ func review(tx *gorm.DB, userID int64, connection string, d item, approval strin
 	if approval != preview {
 		return "", "", conflict
 	}
-	audit, err := common.Marshal(map[string]any{"version": "wallet-limit-recovery-v1", "reviewed_at_ms": time.Now().UnixMilli(), "preview_sha256": preview, "original": d, "request_event": e.ID})
+	audit, err := common.Marshal(map[string]any{"version": version, "reviewed_at_ms": time.Now().UnixMilli(), "preview_sha256": preview, "original": d, "request_event": e.ID})
 	if err != nil {
 		return "", "", err
 	}
@@ -143,7 +161,11 @@ func review(tx *gorm.DB, userID int64, connection string, d item, approval strin
 	if err != nil {
 		return "", "", err
 	}
-	if !result.FinancialFinal || result.PaidAllocatedQuota != 0 || result.NonpaidAllocatedQuota != d.Actual || result.DebtAllocatedQuota != 0 || result.CommissionQuota != 0 {
+	if tier {
+		if err = verifyTier(tx, a, t, d, result); err != nil {
+			return "", "", err
+		}
+	} else if !result.FinancialFinal || result.PaidAllocatedQuota != 0 || result.NonpaidAllocatedQuota != d.Actual || result.DebtAllocatedQuota != 0 || result.CommissionQuota != 0 {
 		return "", "", conflict
 	}
 	return preview, t.Key, nil

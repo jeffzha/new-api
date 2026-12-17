@@ -1,4 +1,4 @@
-// One-shot operator for reviewed, nonpaid, large-wallet text reservations.
+// One-shot operator for reviewed large-wallet or two-tier text reservations.
 package main
 
 import (
@@ -28,10 +28,14 @@ func run(approval string) error {
 		User       int64
 		Connection string
 		Items      []item
+		Mode       string
 	}
 	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 65537))
 	if err != nil || len(raw) > 65536 || common.Unmarshal(raw, &b) != nil || len(b.Items) == 0 || len(b.Items) > 40 || len(b.Connection) != 64 || b.User <= 0 || os.Getenv("OPS_GATEWAY_ID") != "gateway-production" || !model.CNFinanceCaptureEnabled() || os.Getenv("OPS_DISTRIBUTOR_EVENTS_ENABLED") != "true" {
 		return errors.New("scope")
+	}
+	if b.Mode != "" && b.Mode != "paid_tier" {
+		return errors.New("unknown mode")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
@@ -80,7 +84,7 @@ func run(approval string) error {
 				}
 			}
 			var e error
-			preview, key, e = review(tx, b.User, b.Connection, d, hash)
+			preview, key, e = reviewMode(tx, b.User, b.Connection, d, hash, b.Mode == "paid_tier")
 			return e
 		})
 		if err != nil {

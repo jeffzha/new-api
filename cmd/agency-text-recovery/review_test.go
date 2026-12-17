@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/base64"
+	"errors"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/agencycontract"
@@ -90,4 +92,84 @@ func TestReviewedRecovery(t *testing.T) {
 		require.NoError(t, tx.First(&u, u.Id).Error)
 		require.Equal(t, before-78, u.Quota)
 	}
+}
+
+func TestTierRecoveryPreservesPaidFunds(t *testing.T) {
+	prevRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	defer func() { common.RedisEnabled = prevRedis }()
+	dsn := os.Getenv("AGENCY_HUB_TEST_POSTGRES_DSN")
+	if os.Getenv("AGENCY_HUB_RUN_EXTERNAL_DB_TESTS") != "1" || dsn == "" {
+		t.Skip("isolated PG only")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	defer pool.Close()
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}, &model.OpsFee{}, &model.OpsRequestEvent{}))
+	require.NoError(t, model.MigrateAgency(db))
+	tx := db.Begin()
+	defer tx.Rollback()
+	prev := model.DB
+	model.DB = tx
+	defer func() { model.DB = prev }()
+
+	t.Setenv("OPS_CN_FINANCE_V2_ENABLED", "true")
+	t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+	require.NoError(t, model.MigrateCNFinance(tx, "gateway-production"))
+	u := model.User{Username: "tier-recovery", Password: "fixture", Quota: 10000, BillingMode: model.AgencyDurableBillingMode, FundingVersion: 1}
+	require.NoError(t, tx.Create(&u).Error)
+	uid := int64(u.Id)
+	tk := model.Token{UserId: u.Id, Key: "tier-recovery", UnlimitedQuota: true}
+	require.NoError(t, tx.Create(&tk).Error)
+	tid := int64(tk.Id)
+	require.NoError(t, tx.Create(&model.AgencyFundingAccount{UserID: uid, Version: 1}).Error)
+	for _, k := range []string{"a", "b"} {
+		require.NoError(t, model.RecordAgencyTopup(tx, uid, "payment_self", k, "payment_callback", 5000, 0, &model.TopupFundingSnapshot{Payment: &model.TopupPaymentSnapshot{PaymentReference: k, ActualMoney: "0.073", CurrencyCode: "CNY"}}))
+	}
+	parent := int64(7)
+	sale := 5200
+	cid := "tier-test"
+	snap := agencycontract.PricingSnapshot{UserID: uid, TokenID: tid, FinancialChargeID: cid, AgencyID: 8, BindingID: 9, OriginModelName: "deepseek-v4-1-flash-1017", CurrencyCode: "CNY", QuotaPerUnit: "500000", ExchangeRate: "7.3", SettlementBPS: sale, SalesBPS: sale, CommissionEligible: true, Hierarchy: []agencycontract.PricingTierNode{{AgencyID: parent, Depth: 1, CostBPS: 4700}, {AgencyID: 8, Depth: 2, ParentAgencyID: &parent, CostBPS: sale, SalesBPS: &sale}}}
+	_, err = model.TryReserveAgencyWalletAndTokenWithSnapshot(u.Id, tk.Id, 6132, tk.Key, cid, 6132, true, &snap)
+	require.NoError(t, err)
+	var j model.AgencyBillingJournal
+	require.NoError(t, tx.Where("charge_id=?", cid).Take(&j).Error)
+	at := time.Now().Add(-time.Hour).UnixMilli()
+	require.NoError(t, tx.Model(&j).Update("created_at_ms", at).Error)
+	e := model.OpsRequestEvent{RequestID: cid, UserID: u.Id, TokenID: tk.Id, ChannelID: 2, ModelName: snap.OriginModelName, Path: "/v1/chat/completions", Success: true, StatusCode: 200, InputTokens: 51532, OutputTokens: 1191, CompletedAtMs: at + 10}
+	require.NoError(t, tx.Create(&e).Error)
+	expr := base64.StdEncoding.EncodeToString([]byte(`tier("base", p * 0.273972602739726 + cr * 0.00547945205479452 + c * 1.095890410958904)`))
+	l := model.Log{UserId: u.Id, TokenId: tk.Id, ChannelId: 2, ModelName: snap.OriginModelName, RequestId: cid, Type: 2, Quota: 4010, PromptTokens: 51532, CompletionTokens: 1191, Other: `{"group_ratio":0.52,"matched_tier":"base","expr_b64":"` + expr + `"}`}
+	require.NoError(t, tx.Create(&l).Error)
+	station := "0.058546"
+	require.NoError(t, tx.Create(&model.OpsFee{RequestID: cid, UserID: strconv.Itoa(u.Id), Model: e.ModelName, Connection: "fixture", Status: "available", Currency: "CNY", StationAmount: &station}).Error)
+	d := item{Journal: j.ID, Token: tid, Log: int64(l.Id), Reserve: 6132, Expected: 4010, Actual: 4010, Standard: 7712, Cost: 4010, ChargeHash: digest([]byte(cid)), Backup: strings.Repeat("c", 64)}
+	p, _, err := reviewMode(tx, uid, "fixture", d, "", true)
+	require.NoError(t, err)
+	_, _, err = reviewMode(tx, uid, "fixture", d, "changed", true)
+	require.Error(t, err)
+	roll := errors.New("rollback test")
+	err = tx.Transaction(func(q *gorm.DB) error {
+		_, _, err := reviewMode(q, uid, "fixture", d, p, true)
+		if err != nil {
+			return err
+		}
+		return roll
+	})
+	require.ErrorIs(t, err, roll)
+	require.NoError(t, tx.First(&u, u.Id).Error)
+	require.Equal(t, 3868, u.Quota)
+	_, _, err = reviewMode(tx, uid, "fixture", d, p, true)
+	require.NoError(t, err)
+	_, _, err = reviewMode(tx, uid, "fixture", d, p, true)
+	require.Error(t, err)
+	require.NoError(t, tx.First(&u, u.Id).Error)
+	require.Equal(t, 5990, u.Quota)
+	var lots []model.AgencyFundingLot
+	require.NoError(t, tx.Where("user_id=?", uid).Order("id").Find(&lots).Error)
+	require.Len(t, lots, 2)
+	require.EqualValues(t, 990, lots[0].PaidAvailable)
+	require.EqualValues(t, 5000, lots[1].PaidAvailable)
 }

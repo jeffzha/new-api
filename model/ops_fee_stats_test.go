@@ -56,6 +56,34 @@ func TestOpsFeeStatisticsAcrossDatabases(t *testing.T) {
 			require.Equal(t, 3, settled.OpsFee.NetPending)
 			require.Zero(t, settled.OpsFee.NetConfirmed)
 			require.Equal(t, "0.000000", settled.OpsFee.NetAmount)
+			require.NoError(t, db.AutoMigrate(&Task{}))
+			// The original receipt already contains the separately rounded delta.
+			for _, id := range []string{"included", "wrong-user", "stale", "missing"} {
+				require.NoError(t, db.Where("task_id = ?", id).Delete(&Task{}).Error)
+				require.NoError(t, db.Create(&Task{TaskID: id, UserId: 2, ChannelId: 4, Status: TaskStatusSuccess, Quota: 222962, PrivateData: TaskPrivateData{Execution: &TaskExecutionSnapshot{RequestID: id}}}).Error)
+				cost := "3.255245"
+				if id == "stale" {
+					cost = "3.229199"
+				}
+				user := "2"
+				if id == "wrong-user" {
+					user = "3"
+				}
+				charge := Log{UserId: 2, ChannelId: 4, TokenId: 6, Type: LogTypeConsume, ModelName: "video", CreatedAt: at - 400, RequestId: id, Quota: 221178, Other: `{"task_id":"` + id + `","settlement_stage":"preconsume"}`}
+				if id != "missing" {
+					require.NoError(t, db.Create(&charge).Error)
+					require.NoError(t, db.Create(&OpsFee{Connection: "statistics-local", RequestID: id, UserID: user, Model: "video", StationAmount: &cost, Amount: &cost, Currency: "CNY", Status: "available"}).Error)
+				}
+				charge.Id, charge.Quota, charge.CreatedAt, charge.RequestId = 0, 1784, at-350, id+"-settle"
+				charge.Other = `{"task_id":"` + id + `","settlement_stage":"settle","pre_consumed_quota":221178,"actual_quota":222962,"cny_per_usd":7.3,"quota_per_unit":500000}`
+				require.NoError(t, db.Create(&charge).Error)
+				require.NoError(t, db.Create(&OpsFee{Connection: "statistics-local", RequestID: charge.RequestId, UserID: "2", Model: "video", Amount: &zeroFee, Currency: "CNY", Status: "available"}).Error)
+			}
+			settled, err = SumUsedQuota(2, at-351, at-349, "video", "", "", 0, "")
+			require.NoError(t, err)
+			require.Equal(t, 3, settled.OpsFee.NetPending)
+			require.Equal(t, "0.000000", settled.OpsFee.NetAmount, "a settlement-only filter must not import a debit outside the filter")
+			require.Equal(t, 4*1784, settled.Quota)
 			logs := []Log{
 				{UserId: 2, Username: "acceptance", TokenName: "test-key", ModelName: "qwen", Group: "test", ChannelId: 2, Type: 2, CreatedAt: at, Quota: 3, PromptTokens: 49, CompletionTokens: 1, RequestId: "stat-a"},
 				{UserId: 2, Username: "acceptance", TokenName: "test-key", ModelName: "qwen", Group: "test", ChannelId: 2, Type: 2, CreatedAt: at, Quota: 3, PromptTokens: 49, CompletionTokens: 1, RequestId: "stat-b"},

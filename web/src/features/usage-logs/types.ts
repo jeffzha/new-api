@@ -279,6 +279,7 @@ export interface LogStatistics {
     net_amount?: string
     net_confirmed?: number
     net_pending?: number
+    net_historical?: number
     confirmed: number
     pending: number
     historical?: number

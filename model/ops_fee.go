@@ -184,6 +184,12 @@ func AttachOpsFees(ctx context.Context, logs []*Log) error {
 // Statistics can supply the same indexed fee lookup from a streaming SQL join.
 // Keep cache, receipt, ownership and shared-scope precedence identical to log pages.
 func attachOpsFees(ctx context.Context, logs []*Log, fees []OpsFee, preloaded bool) error {
+	return resolveOpsFees(ctx, logs, fees, preloaded, true)
+}
+
+// Aggregates can scan far more rows than the live receipt cache holds. Read
+// corrections but never evict them with a historical database snapshot.
+func resolveOpsFees(ctx context.Context, logs []*Log, fees []OpsFee, preloaded, warm bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	config := opsFeeRuntime.Load()
@@ -221,7 +227,9 @@ func attachOpsFees(ctx context.Context, logs []*Log, fees []OpsFee, preloaded bo
 					log.OpsFee = receipt
 				}
 			}
-			config.memory.rememberLog(log)
+			if warm {
+				config.memory.rememberLog(log)
+			}
 			continue
 		}
 		if log.RequestId != "" {
@@ -249,7 +257,9 @@ func attachOpsFees(ctx context.Context, logs []*Log, fees []OpsFee, preloaded bo
 			continue
 		}
 		byID[fees[i].RequestID] = &fees[i]
-		config.memory.put(fees[i], true, now)
+		if warm {
+			config.memory.put(fees[i], true, now)
+		}
 	}
 	for _, log := range logs {
 		if log.OpsFee == nil || !lookup[log.RequestId] {
@@ -267,12 +277,14 @@ func attachOpsFees(ctx context.Context, logs []*Log, fees []OpsFee, preloaded bo
 				config.memory.put(*cached, false, now)
 			}
 		}
-		if fee == nil && log.OpsFee.Status == "waiting" {
+		if warm && fee == nil && log.OpsFee.Status == "waiting" {
 			pending := *log.OpsFee
 			pending.RequestID, pending.UserID, pending.Model = log.RequestId, strconv.Itoa(log.UserId), log.ModelName
 			config.memory.put(pending, false, now)
 		}
-		config.memory.rememberLog(log)
+		if warm {
+			config.memory.rememberLog(log)
+		}
 	}
 	return nil
 }

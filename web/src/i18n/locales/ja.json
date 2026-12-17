@@ -7118,6 +7118,7 @@
     "Fully refunded": "全額返金済み",
     "Awaiting operations fee": "運営側の料金計算待ち",
     "Net charged": "実際の差引額",
+    "Historical deductions without receipts": "実際の引き落とし記録がない過去の取引",
     "Pending deductions": "引き落とし確認待ち",
     "OPS calculated fee": "OPS 算定額",
     "Operations fee unconfirmed": "運営側の料金は未確定",

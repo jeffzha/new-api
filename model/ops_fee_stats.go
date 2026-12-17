@@ -18,19 +18,22 @@ import (
 // Reads stream narrow rows with a deadline and the existing fee primary key.
 // Separate log databases retain the indexed batch lookup instead of a join.
 type OpsFeeSummary struct {
-	Amount       string `json:"amount"`
-	NetAmount    string `json:"net_amount"`
-	NetConfirmed int    `json:"net_confirmed"`
-	NetPending   int    `json:"net_pending"`
-	Currency     string `json:"currency"`
-	Confirmed    int    `json:"confirmed"`
-	Pending      int    `json:"pending"`
-	Historical   int    `json:"historical"`
-	MissingBasis int    `json:"missing_basis"`
-	Refunded     int    `json:"refunded"`
+	Amount        string `json:"amount"`
+	NetAmount     string `json:"net_amount"`
+	NetConfirmed  int    `json:"net_confirmed"`
+	NetPending    int    `json:"net_pending"`
+	NetHistorical int    `json:"net_historical"`
+	Currency      string `json:"currency"`
+	Confirmed     int    `json:"confirmed"`
+	Pending       int    `json:"pending"`
+	Historical    int    `json:"historical"`
+	MissingBasis  int    `json:"missing_basis"`
+	Refunded      int    `json:"refunded"`
 }
 
-func (s *OpsFeeSummary) add(fee *OpsFee) {
+func (s *OpsFeeSummary) add(fee *OpsFee) { s.addAt(fee, false) }
+
+func (s *OpsFeeSummary) addAt(fee *OpsFee, historical bool) {
 	// station_amount is already net of refunds. A quote can be missing even
 	// when the station has confirmed the debit (including a full refund).
 	if fee != nil && fee.Currency == "CNY" && fee.StationAmount != nil && (fee.Status == "available" || fee.Status == "unconfirmed") {
@@ -41,6 +44,8 @@ func (s *OpsFeeSummary) add(fee *OpsFee) {
 		} else {
 			s.NetPending++
 		}
+	} else if historical {
+		s.NetHistorical++
 	} else {
 		s.NetPending++
 	}
@@ -92,11 +97,11 @@ func scanOpsFeeLogs(ctx context.Context, query *gorm.DB, visit func(*Log) error)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	config := opsFeeRuntime.Load()
-	columns := "id,user_id,username,created_at,type,model_name,quota,prompt_tokens,completion_tokens,request_id"
+	columns := "id,user_id,username,created_at,type,model_name,quota,prompt_tokens,completion_tokens,request_id,channel_id,token_id"
 	if config != nil && config.SharedLogConnection != "" {
 		columns += ",other"
 	} else {
-		columns += ",CASE WHEN quota=0 THEN other ELSE '' END AS other"
+		columns += ",CASE WHEN quota=0 OR (prompt_tokens=0 AND completion_tokens=0) THEN other ELSE '' END AS other"
 	}
 	stream := query.WithContext(ctx).Select(columns)
 	joined := DB == LOG_DB && config != nil
@@ -131,7 +136,7 @@ func scanOpsFeeLogs(ctx context.Context, query *gorm.DB, visit func(*Log) error)
 			fees = append(fees, row.Fee)
 		}
 		if len(logs) == cap(logs) {
-			if err := attachOpsFees(ctx, logs, fees, joined); err != nil {
+			if err := resolveOpsFees(ctx, logs, fees, joined, false); err != nil {
 				return err
 			}
 			for _, log := range logs {
@@ -146,7 +151,7 @@ func scanOpsFeeLogs(ctx context.Context, query *gorm.DB, visit func(*Log) error)
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if err := attachOpsFees(ctx, logs, fees, joined); err != nil {
+	if err := resolveOpsFees(ctx, logs, fees, joined, false); err != nil {
 		return err
 	}
 	for _, log := range logs {
@@ -202,10 +207,12 @@ func aggregateOpsFeeLogs(query *gorm.DB, includeRows bool) (*opsFeeAggregation, 
 			userID int
 		}
 		buckets := map[bucket]*QuotaData{}
-		err := scanOpsFeeLogs(ctx, query, func(log *Log) error {
-			zeroDelta := isZeroDeltaSettlement(log)
-			if !zeroDelta {
-				result.summary.add(log.OpsFee)
+		cutoff := time.Now().Unix() - 15*60
+		var deltas []feeSettlement
+		visit := func(log *Log, included bool) error {
+			historical := log.CreatedAt > 0 && log.CreatedAt <= cutoff
+			if !included {
+				result.summary.addAt(log.OpsFee, historical)
 			}
 			if !includeRows {
 				return nil
@@ -223,13 +230,28 @@ func aggregateOpsFeeLogs(query *gorm.DB, includeRows bool) (*opsFeeAggregation, 
 			row.Count++
 			row.TokenUsed += log.PromptTokens + log.CompletionTokens
 			row.Quota += log.Quota
-			if !zeroDelta {
-				row.OpsFee.add(log.OpsFee)
+			if !included {
+				row.OpsFee.addAt(log.OpsFee, historical)
 			}
 			return nil
+		}
+		err := scanOpsFeeLogs(ctx, query, func(log *Log) error {
+			if delta, ok := positiveSettlement(log); ok && len(deltas) < 4096 {
+				deltas = append(deltas, delta)
+				return nil
+			}
+			return visit(log, isZeroDeltaSettlement(log))
 		})
 		if err != nil {
 			return nil, err
+		}
+		// Resolve sparse adjustment rows only after closing the streaming cursor.
+		for len(deltas) > 0 {
+			n := min(200, len(deltas))
+			if err := visitFeeSettlements(ctx, deltas[:n], visit); err != nil {
+				return nil, err
+			}
+			deltas = deltas[n:]
 		}
 		result.expires = time.Now().Add(2 * time.Second)
 		opsFeeStatsCache.Lock()

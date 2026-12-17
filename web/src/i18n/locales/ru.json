@@ -7118,6 +7118,7 @@
     "Fully refunded": "Полный возврат",
     "Awaiting operations fee": "Ожидание расчёта оператора",
     "Net charged": "Списано с учётом возвратов",
+    "Historical deductions without receipts": "Прошлые списания без подтверждения",
     "Pending deductions": "Ожидают списания",
     "OPS calculated fee": "Расчёт OPS",
     "Operations fee unconfirmed": "Стоимость оператора не подтверждена",

@@ -86,10 +86,29 @@ export function CommonLogsStats() {
 
       return result.data
     },
-    retry: false,
+    retry: (failures, error) => {
+      if (isRootView || failures > 0) return false
+      const status = (error as { response?: { status?: number } })?.response
+        ?.status
+      return !status || status >= 500
+    },
+    retryDelay: 700,
+    // Only refresh fresh receipts, never repeatedly scan a historical gap.
+    refetchInterval: ({ state }) => {
+      if (
+        !isRootView ||
+        state.status !== 'success' ||
+        !state.data?.ops_fee?.pending
+      ) {
+        return false
+      }
+      return [3000, 10000, 30000][state.dataUpdateCount - 1] ?? false
+    },
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-    refetchOnMount: false,
+    refetchOnReconnect: true,
+    refetchOnMount: true,
+    staleTime: 2000,
   })
 
   if (isLoading) {
@@ -142,7 +161,10 @@ export function CommonLogsStats() {
   const showNet = fee?.net_amount != null
   let cost = formatLogQuota(stats.quota || 0)
   if (showNet) {
-    cost = !fee.net_confirmed && fee.net_pending ? '—' : `¥${fee.net_amount}`
+    cost =
+      !fee.net_confirmed && (fee.net_pending || fee.net_historical)
+        ? '—'
+        : `¥${fee.net_amount}`
   }
   return (
     <div className='flex flex-wrap items-center gap-2'>
@@ -158,6 +180,13 @@ export function CommonLogsStats() {
           label={t('Pending deductions')}
           value={fee.net_pending}
           accent='bg-amber-500/70'
+        />
+      )}
+      {!!fee?.net_historical && (
+        <StatBadge
+          label={t('Historical deductions without receipts')}
+          value={fee.net_historical}
+          accent='bg-slate-400/70'
         />
       )}
       {fee && fee.confirmed > 0 && (

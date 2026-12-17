@@ -566,6 +566,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		if cnTaskKey != "" {
 			_ = model.ResolveCNTaskSubmission(cnTaskKey, false)
 		}
+		c.Set("ops_task_ambiguous", true)
+		if agencyAttempt {
+			c.Set("agency_task_reconcile_required", true)
+			_ = model.ResolveAgencyTaskSubmissionFailure(info.RequestId, false, "response_parse_error")
+		}
 		return nil, service.TaskErrorWrapperLocal(errors.New("upstream returned an empty response"), "fail_to_fetch_task", http.StatusBadGateway)
 	}
 	defer resp.Body.Close()
@@ -580,7 +585,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		} else {
 			c.Set("ops_task_ambiguous", true)
 		}
-		if agencyAttempt && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		if agencyAttempt && !c.GetBool("ops_task_ambiguous") && c.GetBool("ops_task_rejected") {
 			_ = model.ResolveAgencyTaskSubmissionFailure(info.RequestId, true, "upstream_rejected")
 			c.Set("agency_task_rejected", true)
 		} else if agencyAttempt {
@@ -618,6 +623,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	if parsed == nil {
 		if cnTaskKey != "" {
 			_ = model.ResolveCNTaskSubmission(cnTaskKey, false)
+		}
+		c.Set("ops_task_ambiguous", true)
+		if agencyAttempt {
+			c.Set("agency_task_reconcile_required", true)
+			_ = model.ResolveAgencyTaskSubmissionFailure(info.RequestId, false, "response_parse_error")
 		}
 		failure := service.TaskErrorWrapperLocal(errors.New("task adaptor returned an empty response"), "plugin_submit_response_invalid", http.StatusBadGateway)
 		failure.NoRetry = true

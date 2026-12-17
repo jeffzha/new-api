@@ -23,7 +23,7 @@ type agencyFundingSource struct {
 // repayAgencyFundingSourcesTx pays outstanding liabilities using only these
 // proven sources. The caller owns the user/account lock and applies the returned
 // bucket deltas in the same financial operation. Partial repayment is allowed;
-// the exact repayment is min(proven source total, outstanding debt).
+// the exact repayment is min(proven source total, collectible debt).
 // Repayments retain their source
 // even if the original charge is later refunded or the payment is charged back.
 func repayAgencyFundingSourcesTx(tx *gorm.DB, userID int64, operationID string, moneySeq, debtQuota int64, sources []agencyFundingSource) (paid, nonpaid int64, err error) {
@@ -86,6 +86,10 @@ func repayAgencyFundingSourcesTx(tx *gorm.DB, userID int64, operationID string, 
 	}
 	if outstanding != debtQuota {
 		return 0, 0, ErrAgencyComponentRefundProvenance
+	}
+	debts, held, err := collectibleAgencyDebts(tx, userID, debts)
+	if err != nil {
+		return 0, 0, err
 	}
 	debtIndex := 0
 	// Match wallet funding priority: paid first, then nonpaid; FIFO within each.
@@ -153,8 +157,49 @@ func repayAgencyFundingSourcesTx(tx *gorm.DB, userID int64, operationID string, 
 			}
 		}
 	}
-	if paid+nonpaid != min(total, debtQuota) {
+	if paid+nonpaid != min(total, debtQuota-held) {
 		return 0, 0, ErrAgencyComponentRefundProvenance
 	}
 	return paid, nonpaid, nil
+}
+
+// Preserve the full outstanding amount for wallet conservation and credit admission.
+// Pending task holds are not delivered usage. Start at open journals, not the
+// customer's entire debt history. Include the interval between freeze and submit.
+func pendingTaskDebtRows(tx *gorm.DB, users []int64) *gorm.DB {
+	return tx.Table((AgencyBillingJournal{}).TableName()+" AS j").
+		Joins("JOIN "+(AgencyFundingAllocation{}).TableName()+" AS f ON f.charge_id = j.charge_id AND f.user_id = j.user_id").
+		Joins("JOIN "+(AgencyFundingDebt{}).TableName()+" AS d ON d.allocation_id = f.id AND d.user_id = f.user_id").
+		Where("j.segment_no = 0 AND j.user_id IN ? AND j.status IN ?", users, []string{"reserved", "submitted", "reconcile_required"}).
+		Where("d.debt_kind = ? AND d.outstanding_quota > 0", AgencyDebtKindModelCharge)
+}
+
+// Caller holds the funding account and every outstanding debt in FIFO order.
+// Filter only after validating the full ledger; never skip a chargeback debt.
+func collectibleAgencyDebts(tx *gorm.DB, userID int64, debts []AgencyFundingDebt) ([]AgencyFundingDebt, int64, error) {
+	if len(debts) == 0 {
+		return debts, 0, nil
+	}
+	var ids []int64
+	q := pendingTaskDebtRows(tx, []int64{userID})
+	if tx.Dialector.Name() == "mysql" {
+		q = AgencyLockForUpdate(q)
+	}
+	if err := q.Pluck("d.id", &ids).Error; err != nil {
+		return nil, 0, err
+	}
+	pending := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		pending[id] = true
+	}
+	var held int64
+	eligible := debts[:0]
+	for _, d := range debts {
+		if pending[d.ID] {
+			held += d.OutstandingQuota
+			continue
+		}
+		eligible = append(eligible, d)
+	}
+	return eligible, held, nil
 }

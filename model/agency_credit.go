@@ -60,6 +60,7 @@ type AgencyCreditOverview struct {
 	Status            string `json:"status"`
 	CreditLimit       int64  `json:"credit_limit"`
 	UsedQuota         int64  `json:"used_quota"`
+	PendingQuota      int64  `json:"pending_quota"`
 	AvailableQuota    int64  `json:"available_quota"`
 	PaymentTermDays   int    `json:"payment_term_days"`
 	RepaymentDay      int    `json:"repayment_day"`
@@ -101,6 +102,7 @@ func NextAgencyStatementAtMS(now time.Time) int64 {
 }
 
 type agencyCreditDebtTotal struct {
+	PendingQuota     int64
 	UserID           int64 `gorm:"column:user_id"`
 	OutstandingQuota int64 `gorm:"column:outstanding_quota"`
 }
@@ -154,16 +156,20 @@ func GetAgencyCreditOverviews(userIDs []int64) (map[int64]AgencyCreditOverview, 
 	}
 	if DB.Migrator().HasTable(&AgencyFundingDebt{}) {
 		var totals []agencyCreditDebtTotal
-		if err := DB.Model(&AgencyFundingDebt{}).
-			Select("user_id, COALESCE(SUM(outstanding_quota), 0) AS outstanding_quota").
-			Where("user_id IN ? AND debt_kind = ? AND outstanding_quota > 0", ids, AgencyDebtKindModelCharge).
-			Group("user_id").
-			Scan(&totals).Error; err != nil {
+		q := DB.Table((AgencyFundingDebt{}).TableName()+" AS debt").Where("debt.user_id IN ? AND debt.debt_kind = ? AND debt.outstanding_quota > 0", ids, AgencyDebtKindModelCharge)
+		columns := "debt.user_id, SUM(debt.outstanding_quota) AS outstanding_quota"
+		if DB.Migrator().HasTable(&AgencyBillingJournal{}) {
+			held := pendingTaskDebtRows(DB, ids).Select("d.id, d.outstanding_quota")
+			q = q.Joins("LEFT JOIN (?) AS held ON held.id = debt.id", held)
+			columns += ", COALESCE(SUM(held.outstanding_quota),0) AS pending_quota"
+		}
+		if err := q.Select(columns).Group("debt.user_id").Scan(&totals).Error; err != nil {
 			return nil, err
 		}
 		for _, total := range totals {
 			overview := result[total.UserID]
-			overview.UsedQuota = total.OutstandingQuota
+			overview.PendingQuota = total.PendingQuota
+			overview.UsedQuota = total.OutstandingQuota - total.PendingQuota
 			result[total.UserID] = overview
 		}
 	}
@@ -171,7 +177,7 @@ func GetAgencyCreditOverviews(userIDs []int64) (map[int64]AgencyCreditOverview, 
 		overview.NextStatementAtMS = nextStatement
 		overview.RepaymentDay = AgencyCreditRepaymentDay
 		if overview.Configured && overview.Status == AgencyCreditStatusActive {
-			overview.AvailableQuota = max(int64(0), overview.CreditLimit-overview.UsedQuota)
+			overview.AvailableQuota = max(int64(0), overview.CreditLimit-overview.UsedQuota-overview.PendingQuota)
 		} else {
 			overview.AvailableQuota = 0
 		}
@@ -212,6 +218,10 @@ func SettleAgencyCreditDebtTx(tx *gorm.DB, userID, amountQuota int64, operationI
 	}
 	var debts []AgencyFundingDebt
 	if err := AgencyLockForUpdate(tx).Where("user_id = ? AND debt_kind = ? AND outstanding_quota > 0", userID, AgencyDebtKindModelCharge).Order("id ASC").Find(&debts).Error; err != nil {
+		return err
+	}
+	debts, _, err := collectibleAgencyDebts(tx, userID, debts)
+	if err != nil {
 		return err
 	}
 	var outstanding int64

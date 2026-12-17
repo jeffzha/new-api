@@ -509,3 +509,87 @@ func TestAgencyTaskPerRequestProviderBillMatchesProductionPricing(t *testing.T) 
 	assert.Equal(t, int64(31507), event.TheoreticalCommissionQuota)
 	assert.True(t, event.FinancialFinal)
 }
+
+func TestUnconfirmedSubmissionCannotCollectDebt(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := agencyDialectDB(t, engine)
+			if db == nil {
+				t.Skip("isolated database not configured")
+			}
+			pool, err := db.DB()
+			require.NoError(t, err)
+			defer pool.Close()
+			require.NoError(t, db.AutoMigrate(&User{}, &Token{}, &Task{}, &UpstreamLogReference{}, &UpstreamEventOutbox{}))
+			require.NoError(t, MigrateAgency(db))
+			tx := db.Begin()
+			require.NoError(t, tx.Error)
+			defer tx.Rollback()
+			prev := DB
+			DB = tx
+			defer func() { DB = prev }()
+			u := User{Username: "held-credit", Password: "fixture", BillingMode: AgencyDurableBillingMode, FundingVersion: 1, Quota: 100}
+			require.NoError(t, tx.Create(&u).Error)
+			uid := int64(u.Id)
+			tk := Token{UserId: u.Id, Key: "held-credit", RemainQuota: 100}
+			require.NoError(t, tx.Create(&tk).Error)
+			require.NoError(t, tx.Create(&AgencyFundingAccount{UserID: uid, Version: 1}).Error)
+			for _, charge := range []string{"unknown", "delivered"} {
+				snap := agencycontract.PricingSnapshot{AgencyID: 7, BindingID: 9, OriginModelName: "video", CurrencyCode: "CNY", QuotaPerUnit: "500000", ExchangeRate: "7.3", SettlementBPS: 5000, SalesBPS: 8000}
+				_, err = TryReserveAgencyWalletAndTokenWithSnapshot(u.Id, tk.Id, 40, tk.Key, charge, 40, false, &snap)
+				require.NoError(t, err)
+				if charge == "delivered" {
+					_, err = AgencyCommitWalletCharge(agencycontract.BillingEvent{UserID: uid, FinancialChargeID: charge, BusinessStatus: "success", ChargedTotalQuota: 40}, tk.Key)
+					require.NoError(t, err)
+					continue
+				}
+				require.NoError(t, FreezeAgencyTaskChargeBasis(u.Id, charge, AgencyTaskChargeBasis{Version: AgencyTaskChargeBasisVersion, Mode: "tokens", QuotaPerUnit: 1, ModelRatio: 1, OtherMultiplier: 1}))
+				require.NoError(t, BeginAgencyTaskSubmission(u.Id, charge, "held-public", "body-hash", "/v1/videos"))
+				require.NoError(t, ResolveAgencyTaskSubmissionFailure(charge, false, "upstream_status_unknown"))
+			}
+			o, err := GetAgencyCreditOverview(uid)
+			require.NoError(t, err)
+			assert.Equal(t, int64(40), o.UsedQuota)
+			assert.Equal(t, int64(40), o.PendingQuota)
+			require.ErrorIs(t, SettleAgencyCreditDebtTx(tx, uid, 41, "too-much"), ErrAgencyCreditSettlementExceedsDebt)
+			require.NoError(t, SettleAgencyCreditDebtTx(tx, uid, 10, "approved"))
+			require.NoError(t, RecordAgencyTopup(tx, uid, "payment", "later-payment", "payment_callback", 50, 0))
+			var a AgencyFundingAccount
+			require.NoError(t, tx.Where("user_id=?", uid).Take(&a).Error)
+			assert.Equal(t, int64(40), a.DebtQuota)
+			assert.Equal(t, int64(20), a.PaidAvailable)
+			var debts []AgencyFundingDebt
+			require.NoError(t, tx.Where("user_id=?", uid).Order("id").Find(&debts).Error)
+			require.Len(t, debts, 2)
+			assert.Equal(t, int64(40), debts[0].OutstandingQuota)
+			assert.Zero(t, debts[1].OutstandingQuota)
+			checks, err := CheckPendingAgencySubmissions(tx, 0, 1<<62)
+			require.NoError(t, err)
+			require.Len(t, checks, 1)
+			assert.False(t, checks[0].HasReceipt)
+			d := AgencySubmissionDecision{AttemptID: checks[0].AttemptID, UserID: uid, ChargeID: "unknown", ReserveQuota: 40, EvidenceSHA256: "8b54f645ea0564ba280478d8e61cb9db06585d465c86cb5293af9479873c5ce0", Reviewer: "operator", NotCharged: true}
+			_, _, err = ReviewAgencySubmissionTx(tx, d, "")
+			require.ErrorIs(t, err, ErrAgencyChargeConflict)
+			d.NotGenerated = true
+			preview, _, err := ReviewAgencySubmissionTx(tx, d, "")
+			require.NoError(t, err)
+			require.Len(t, preview, 64)
+			_, _, err = ReviewAgencySubmissionTx(tx, d, "stale")
+			require.ErrorIs(t, err, ErrAgencyChargeConflict)
+			require.NoError(t, tx.SavePoint("before_review").Error)
+			require.NoError(t, tx.Create(&UpstreamEventOutbox{RequestID: "unknown", UpstreamTaskID: "accepted"}).Error)
+			_, _, err = ReviewAgencySubmissionTx(tx, d, preview)
+			require.ErrorIs(t, err, ErrAgencyChargeConflict)
+			require.NoError(t, tx.RollbackTo("before_review").Error)
+			_, _, err = ReviewAgencySubmissionTx(tx, d, preview)
+			require.NoError(t, err)
+			_, _, err = ReviewAgencySubmissionTx(tx, d, preview)
+			require.ErrorIs(t, err, ErrAgencyChargeConflict)
+			require.NoError(t, tx.Where("user_id=?", uid).Take(&a).Error)
+			assert.Zero(t, a.DebtQuota)
+			assert.Equal(t, int64(20), a.PaidAvailable)
+			require.NoError(t, tx.First(&tk, tk.Id).Error)
+			assert.Equal(t, 60, tk.RemainQuota)
+		})
+	}
+}

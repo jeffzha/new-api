@@ -344,7 +344,18 @@ func calculateTextQuotaSummaryWithGroupRatio(ctx *gin.Context, relayInfo *relayc
 
 		var imageTokensWithRatio decimal.Decimal
 		if !dImageTokens.IsZero() {
-			billableInputTokens -= summary.ImageTokens
+			// OpenAI image and cache counts can describe the same prompt tokens.
+			// When all inputs have the same price, charge their union only.
+			// Keep the upstream counts intact for audit and tiered expressions.
+			images := summary.ImageTokens
+			if summary.UsageSemantic == "openai" && !legacyClaudeDerived && summary.CacheTokens > 0 &&
+				summary.CacheTokens <= summary.PromptTokens && images > 0 && images <= summary.PromptTokens &&
+				summary.CacheCreationTokens == 0 && !hasSplitCacheCreationTokens && summary.AudioTokens == 0 &&
+				summary.ImageRatio == 1 && summary.CacheRatio == 1 {
+				images = min(images, billableInputTokens)
+				dImageTokens = decimal.NewFromInt(int64(images))
+			}
+			billableInputTokens -= images
 			imageTokensWithRatio = dImageTokens.Mul(dImageRatio)
 		}
 

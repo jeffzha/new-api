@@ -697,14 +697,14 @@ func logAttributes(other, facts map[string]json.RawMessage) map[string]any {
 // estimated tokens, length, resolution, video input, the upstream's own charge and which settlement step the log is);
 // used when the whole object is over 4 KB.
 var billingKeys = []string{"model_ratio", "group_ratio", "completion_ratio", "cache_ratio", "model_price", "user_group_ratio",
-	"matched_tier", "billing_source", "request_path", "cache_tokens", "cache_creation_tokens", "image_count", "frt",
+	"matched_tier", "tier_evaluated_at", "billing_mode", "billing_source", "request_path", "cache_tokens", "cache_creation_tokens", "image_count", "frt",
 	"task_id", "usage_facts", "billed_tokens", "estimated_tokens", "seconds", "resolution", "has_video_input", "upstream_amount",
 	"settlement_stage", "pre_consumed_quota", "actual_quota", "upstream_alert"}
 
 // v11BillingKeys are kept as well under v1.1: the frozen task price, refund reasons and the wallet record keys.
 var v11BillingKeys = append(append([]string{}, billingKeys...),
 	"unit_price_cny_per_million", "unit_price_cny_per_request", "cny_per_usd", "billing_unit", "reason", "request_id", "expr_b64",
-	"billing_mode", "quota_per_unit", "quota_source", "quota_direction", "trade_no", "redemption_id", "root_info")
+	"quota_per_unit", "quota_source", "quota_direction", "trade_no", "redemption_id", "root_info")
 
 // extraOf is the log `other` as event `extra` (OPS shows it as the Gateway log detail), cut to the billing keys
 // when the whole object is over the 4 KB limit. The margin covers OPS re-serialising it with different spacing.

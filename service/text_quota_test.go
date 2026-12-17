@@ -622,6 +622,37 @@ func TestCalculateTextQuotaSummaryUsesClaudeBillingUsageBeforeTopLevelUsage(t *t
 	require.Equal(t, 118, summary.Quota)
 }
 
+func TestTextImageCacheOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		semantic string
+		cached   int
+		image    float64
+		want     int
+	}{
+		{"openai", 80, 1, 130}, // 40 of 60 image tokens already counted in the prefix
+		{"openai", 20, 1, 130},
+		{"openai", 80, 2, 230},    // independently priced images
+		{"anthropic", 80, 1, 210}, // cache is additional to the input
+	} {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		info := &relaycommon.RelayInfo{OriginModelName: "qwen3.8-max", StartTime: time.Now(), PriceData: hosttypes.PriceData{
+			ImageRatio: tc.image, CacheRatio: 1, ModelRatio: 1, CompletionRatio: 3, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1},
+		}}
+		u := &dto.Usage{UsageSemantic: tc.semantic, PromptTokens: 100, CompletionTokens: 10, PromptTokensDetails: dto.InputTokenDetails{ImageTokens: 60, CachedTokens: tc.cached}}
+		s := calculateTextQuotaSummary(ctx, info, u)
+		require.Equal(t, tc.want, s.Quota, "%+v", tc)
+		require.Equal(t, 60, s.ImageTokens)
+		require.Equal(t, tc.cached, s.CacheTokens)
+	}
+}
+
+func TestTierLogRetainsTrustedTimeAcrossBandBoundary(t *testing.T) {
+	other := model.NewLogOther()
+	snap := &billingexpr.BillingSnapshot{EvaluationTime: time.Date(2026, 12, 17, 11, 59, 59, 0, time.FixedZone("CST", 8*3600))}
+	InjectTieredBillingInfo(other, &relaycommon.RelayInfo{TieredBillingSnapshot: snap}, &billingexpr.TieredResult{MatchedTier: "peak"})
+	require.Equal(t, "2026-12-17T03:59:59Z", other.Snapshot()["tier_evaluated_at"])
+}
+
 func TestCalculateTextQuotaSummaryUsesGeminiBillingUsageBeforeTopLevelUsage(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()

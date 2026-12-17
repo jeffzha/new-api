@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -344,6 +345,11 @@ func InjectTieredBillingInfo(other *model.LogOther, relayInfo *relaycommon.Relay
 		return
 	}
 	other.SetPublic("billing_mode", "tiered_expr")
+	// OPS needs the frozen server clock for time bands, independently of
+	// the log completion timestamp used for event ordering and attribution.
+	if result != nil && !snap.EvaluationTime.IsZero() && (result.MatchedTier == "peak" || result.MatchedTier == "off_peak") {
+		other.SetPublic("tier_evaluated_at", snap.EvaluationTime.UTC().Format(time.RFC3339))
+	}
 	other.SetPublic("expr_b64", base64.StdEncoding.EncodeToString([]byte(snap.ExprString)))
 	if result != nil {
 		if tokens := result.BillingTokens; tokens != nil && result.BillingUnit == billingexpr.BillingUnitToken {

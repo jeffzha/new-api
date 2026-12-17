@@ -379,6 +379,25 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 			require.NoError(t, tx.Table((model.AgencyEventDelivery{}).TableName()+" AS d").Select("d.*").
 				Joins("JOIN "+(model.AgencyBillingOutbox{}).TableName()+" AS o ON o.event_id=d.event_id").
 				Where("o.user_id=? AND d.status='pending'", user.Id).Order("o.money_seq").Take(&predecessor).Error)
+			// A runnable reservation is still the ordinary worker's job. Polling
+			// the selected lane first must not claim a later settlement or spend
+			// its retry budget before that reservation has a durable receipt.
+			for _, state := range []string{"pending", "retry"} {
+				require.ErrorIs(t, tx.Transaction(func(y *gorm.DB) error {
+					ordinary := y.Model(&model.AgencyBillingOutbox{}).Select("event_id").Where("user_id = ?", user.Id)
+					require.NoError(t, y.Model(&model.AgencyEventDelivery{}).
+						Where("event_id IN (?) AND status = ?", ordinary, "pending").Updates(map[string]any{"status": state, "next_retry_at": time.Now().Unix() - 1}).Error)
+					var before, after []model.AgencyEventDelivery
+					require.NoError(t, y.Order("id").Find(&before).Error)
+					selectedLane := New(y, y, Config{InstanceID: "selected-first", FactProjectionEnabled: true})
+					n, err := selectedLane.RunDomesticCommissionConsumerOnce(t.Context(), 20)
+					require.NoError(t, err)
+					require.Zero(t, n)
+					require.NoError(t, y.Order("id").Find(&after).Error)
+					require.Equal(t, before, after, "ordinary predecessor: %s", state)
+					return rolledBack
+				}), rolledBack)
+			}
 			require.NoError(t, tx.Model(&predecessor).Updates(map[string]any{"status": "claimed", "lease_owner": "unchanged-old-worker",
 				"lease_token": 7, "lease_until": time.Now().Add(-time.Minute).Unix()}).Error)
 			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id=?", original.EventID).
@@ -413,7 +432,10 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 				require.NoError(t, err)
 				require.Equal(t, 1, processed, "only the original is ready")
 				require.NoError(t, worker.RunConsumerOnce(t.Context(), 50))
-				require.NoError(t, y.Model(&model.AgencyEventDelivery{}).Where("event_id=? AND status=?", refund.EventID, model.DomesticCommissionDeliveryRetry).Update("next_retry_at", time.Now().Unix()).Error)
+				var waitingRefund model.AgencyEventDelivery
+				require.NoError(t, y.Where("event_id = ?", refund.EventID).Take(&waitingRefund).Error)
+				require.Equal(t, model.DomesticCommissionDeliveryPending, waitingRefund.Status)
+				require.Zero(t, waitingRefund.Attempts)
 				processed, err = independent.RunDomesticCommissionConsumerOnce(t.Context(), 20)
 				require.NoError(t, err)
 				require.Equal(t, 1, processed, "refund follows the intervening ordinary charges")
@@ -499,11 +521,17 @@ func TestDomesticCommissionClaimPreservesSinglePayerAcrossDialects(t *testing.T)
 			require.NoError(t, err)
 			assert.Zero(t, processed)
 			require.NoError(t, tx.Where("event_id=?", refund.EventID).Take(&repaired).Error)
-			assert.Equal(t, model.DomesticCommissionDeliveryRetry, repaired.Status)
+			require.Equal(t, model.DomesticCommissionDeliveryPending, repaired.Status)
+			require.Zero(t, repaired.Attempts)
+			// Drain the intervening ordinary charges without relying on a failed
+			// selected attempt to delay the refund until the successor starts.
+			ordinaryOnly := New(tx, tx, Config{InstanceID: "ordinary-drain", FactProjectionEnabled: true, CommissionEnabled: true, KeepSelectedConsumer: true})
 			for range 2 {
-				require.NoError(t, app.RunConsumerOnce(t.Context(), 50))
+				require.NoError(t, ordinaryOnly.RunConsumerOnce(t.Context(), 50))
 			}
-			require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("event_id=?", refund.EventID).Update("next_retry_at", time.Now().Unix()).Error)
+			var stillPending model.AgencyEventDelivery
+			require.NoError(t, tx.Where("event_id=?", refund.EventID).Take(&stillPending).Error)
+			require.Equal(t, repaired, stillPending)
 			// A restarted full Hub must finish the refund, even though the
 			// compatibility consumer recovered its expired claim earlier.
 			replacement := New(tx, tx, Config{InstanceID: "next-full-worker", FactProjectionEnabled: true, CommissionEnabled: true})

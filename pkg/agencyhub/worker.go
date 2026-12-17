@@ -383,6 +383,10 @@ func (a *App) runBillingDeliveryBatch(ctx context.Context, limit int, selectedOn
 		// A ready selected row is runnable only by the other consumer. Don't
 		// spend ordinary attempts on later money sequences while it catches up.
 		blocking = append(blocking, model.DomesticCommissionDeliveryPending, model.DomesticCommissionDeliveryRetry)
+	} else if selectedOnly {
+		// The selected lane cannot advance a ready ordinary reservation. Wait
+		// for its receipt before claiming this user's later settlement/refund.
+		blocking = append(blocking, "pending", "retry")
 	}
 	barriers := a.db.WithContext(ctx).Table(deliveryTable+" AS waiting").
 		Select("prior.user_id, MIN(prior.money_seq) AS money_seq").

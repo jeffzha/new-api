@@ -719,6 +719,9 @@ func (a *App) projectBillingComponentMode(tx *gorm.DB, event agencycontract.Bill
 // update per agency in a tiered chain. Legacy events never enter this path,
 // so their single-agency projection remains unchanged.
 func (a *App) projectCommissionSplits(tx *gorm.DB, event agencycontract.BillingEvent, componentID string, now int64) (int64, error) {
+	if err := agencycontract.ValidateCommissionSplits(event); err != nil {
+		return 0, err
+	}
 	if event.EventType == "agency.billing_reversed" && event.OriginalEventID == "" {
 		return 0, errors.New("tiered commission reversal is missing original event")
 	}
@@ -730,10 +733,21 @@ func (a *App) projectCommissionSplits(tx *gorm.DB, event agencycontract.BillingE
 		if event.EventType == "agency.billing_reversed" {
 			entryType = "reversal"
 			amount = -split.ReversedCommissionAmountMicros
-			var original model.AgencyCommissionLedger
-			if err := model.AgencyLockForUpdate(tx).Where("event_id = ? AND component_key = ? AND agency_id = ? AND entry_type = ?", event.OriginalEventID, model.AgencyComponentKey(componentID), split.AgencyID, "earned").First(&original).Error; err != nil {
+			if amount == 0 {
+				continue
+			}
+			// The prior key was shared across the chain. It may exist for a
+			// legacy event with just one nonzero tier. Match exactly one
+			// earned row for this beneficiary; never reverse a sibling.
+			keys := []string{model.AgencyTierComponentKey(componentID, split.AgencyID), model.AgencyComponentKey(componentID)}
+			var originals []model.AgencyCommissionLedger
+			if err := model.AgencyLockForUpdate(tx).Where("event_id=? AND component_key IN ? AND agency_id=? AND entry_type=?", event.OriginalEventID, keys, split.AgencyID, "earned").Limit(2).Find(&originals).Error; err != nil {
 				return 0, err
 			}
+			if len(originals) != 1 || originals[0].ComponentID != componentID || originals[0].HierarchyDepth != split.Depth || originals[0].UserID != event.UserID || originals[0].CurrencyCode != event.CurrencyCode {
+				return 0, errors.New("tiered commission original entry mismatch")
+			}
+			original := originals[0]
 			if split.ReversedCommissionAmountMicros < 0 || split.ReversedCommissionAmountMicros > original.AmountMicros {
 				return 0, errors.New("tiered commission reversal exceeds original entry")
 			}

@@ -655,7 +655,13 @@ func RecordAgencyBillingEvent(relayInfo *relaycommon.RelayInfo, actualQuota int6
 	// historical commission formula; tier splits are only emitted when an
 	// actual parent/child chain exists.
 	if commissionEligible && len(snapshot.Hierarchy) > 1 {
-		splits, splitErr := agencyTierCommissionSplits(snapshot, standard, charged, event.PaidAllocatedQuota)
+		paid := event.PaidAllocatedQuota
+		if snapshot.FinancialChargeID != "" {
+			// The wallet recomputes the final split after returning any
+			// surplus. Never treat the entire reservation as a settled sale.
+			paid = paidForEstimate
+		}
+		splits, splitErr := agencyTierCommissionSplits(snapshot, standard, charged, paid)
 		if splitErr != nil {
 			return splitErr
 		}
@@ -753,7 +759,7 @@ func agencyTierCommissionSplits(snapshot agencycontract.PricingSnapshot, standar
 	for i, node := range snapshot.Hierarchy {
 		nodes[i] = agencycontract.TierNode{AgencyID: node.AgencyID, CostBPS: node.CostBPS, MinSpreadBPS: node.MinSpreadBPS, SalesBPS: node.SalesBPS}
 	}
-	result, err := agencycontract.CalculateTieredCommission(standard, nodes, snapshot.PlatformCostBPS, snapshot.MinSpreadBPS, paidAllocated, true)
+	result, err := agencycontract.SettleTieredCommission(standard, nodes, snapshot.PlatformCostBPS, snapshot.MinSpreadBPS, paidAllocated, charged)
 	if err != nil {
 		return nil, err
 	}

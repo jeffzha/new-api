@@ -47,3 +47,26 @@ func TestValidateCommissionSplitsRequiresEnvelopeTotals(t *testing.T) {
 	event.CommissionSplits[1].CommissionQuota++
 	require.ErrorContains(t, ValidateCommissionSplits(event), "totals mismatch")
 }
+
+func TestTierSettlementRoundedUsageBoundaries(t *testing.T) {
+	sale := 5200
+	nodes := []TierNode{{AgencyID: 1, CostBPS: 4700}, {AgencyID: 2, CostBPS: 5200, SalesBPS: &sale}}
+	for _, tc := range []struct{ standard, charged, root int64 }{{7712, 4010, 3625}, {1, 0, 0}, {3, 1, 1}, {26, 13, 12}, {24, 13, 11}} {
+		result, err := SettleTieredCommission(tc.standard, nodes, 0, 0, tc.charged, tc.charged)
+		require.NoError(t, err)
+		require.Equal(t, tc.root, result.PlatformMarginQuota)
+		require.Equal(t, tc.charged-tc.root, result.Segments[0].CommissionQuota)
+		require.Zero(t, result.Segments[1].CommissionQuota)
+	}
+	for _, q := range []int64{51, 53, 54, -1} {
+		_, err := SettleTieredCommission(100, nodes, 0, 0, 0, q)
+		require.Error(t, err)
+	}
+	_, err := SettleTieredCommission(100, nodes, 0, 0, 53, 52)
+	require.Error(t, err)
+	sale = 7000
+	result, err := SettleTieredCommission(35, nodes, 4000, 0, 0, 25)
+	require.NoError(t, err)
+	require.EqualValues(t, 25, result.PlatformCostQuota+result.PlatformMarginQuota+result.TotalCommissionQuota)
+	require.Zero(t, result.Segments[0].CommissionQuota+result.Segments[1].CommissionQuota)
+}

@@ -399,7 +399,7 @@ func agencyTieredCommissionSplits(event agencycontract.BillingEvent, snapshot ag
 	for i, node := range snapshot.Hierarchy {
 		nodes[i] = agencycontract.TierNode{AgencyID: node.AgencyID, CostBPS: node.CostBPS, MinSpreadBPS: node.MinSpreadBPS, SalesBPS: node.SalesBPS}
 	}
-	result, err := agencycontract.CalculateTieredCommission(event.StandardQuota, nodes, snapshot.PlatformCostBPS, snapshot.MinSpreadBPS, event.PaidAllocatedQuota, true)
+	result, err := agencycontract.SettleTieredCommission(event.StandardQuota, nodes, snapshot.PlatformCostBPS, snapshot.MinSpreadBPS, event.PaidAllocatedQuota, event.ChargedTotalQuota)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}

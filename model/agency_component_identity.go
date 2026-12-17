@@ -20,8 +20,17 @@ func (row *AgencyUsageFact) BeforeCreate(_ *gorm.DB) error {
 	return nil
 }
 
+// AgencyTierComponentKey keeps the original component ID for exports while
+// giving each beneficiary a separate slot in the event's unique ledger key.
+func AgencyTierComponentKey(componentID string, agencyID int64) string {
+	return AgencyComponentKey(fmt.Sprintf("tier/v1:%d:%s", agencyID, componentID))
+}
+
 func (row *AgencyCommissionLedger) BeforeCreate(_ *gorm.DB) error {
 	row.ComponentKey = AgencyComponentKey(row.ComponentID)
+	if row.HierarchyDepth > 0 && row.AgencyID > 0 {
+		row.ComponentKey = AgencyTierComponentKey(row.ComponentID, row.AgencyID)
+	}
 	return nil
 }
 

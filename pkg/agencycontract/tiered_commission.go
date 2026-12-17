@@ -31,6 +31,17 @@ type TierCommissionResult struct {
 // the difference between its child's cost and its own cost; the leaf keeps
 // sales minus its cost. Platform cost is the root-side lower boundary.
 func CalculateTieredCommission(standardQuota int64, nodes []TierNode, platformCostBPS, minSpreadBPS int, paidAllocatedQuota int64, round bool) (TierCommissionResult, error) {
+	return calculateTiered(standardQuota, nodes, platformCostBPS, minSpreadBPS, paidAllocatedQuota, round, nil)
+}
+
+// SettleTieredCommission uses the final charge rounded directly from actual
+// usage. Applying BPS to the already rounded standard quota may differ by one
+// quota unit. Reject wider drift rather than silently altering the sale.
+func SettleTieredCommission(standardQuota int64, nodes []TierNode, platformCostBPS, minSpreadBPS int, paidAllocatedQuota, actual int64) (TierCommissionResult, error) {
+	return calculateTiered(standardQuota, nodes, platformCostBPS, minSpreadBPS, paidAllocatedQuota, true, &actual)
+}
+
+func calculateTiered(standardQuota int64, nodes []TierNode, platformCostBPS, minSpreadBPS int, paidAllocatedQuota int64, round bool, actual *int64) (TierCommissionResult, error) {
 	if standardQuota < 0 || platformCostBPS < 0 || minSpreadBPS < 0 || paidAllocatedQuota < 0 || len(nodes) == 0 || paidAllocatedQuota > standardQuota {
 		return TierCommissionResult{}, errors.New("invalid tiered commission inputs")
 	}
@@ -62,37 +73,55 @@ func CalculateTieredCommission(standardQuota int64, nodes []TierNode, platformCo
 	if err != nil {
 		return TierCommissionResult{}, err
 	}
-	platformCost, err := applyBPS(standardQuota, platformCostBPS, round)
-	if err != nil {
-		return TierCommissionResult{}, err
+	if actual != nil && *actual != charged {
+		// The unrounded standard quota lies in [standard-.5,standard+.5).
+		// Only accept a neighbouring integer when its rounding interval
+		// overlaps that range at the frozen sale rate. Reduce before multiplying.
+		rate := int64(*leaf.SalesBPS)
+		fraction := standardQuota % 10000 * rate % 10000
+		up := *actual > charged && *actual-charged == 1 && fraction < 5000 && 2*fraction+rate > 10000
+		down := *actual >= 0 && charged-*actual == 1 && fraction >= 5000 && 2*fraction-rate < 10000
+		if standardQuota == 0 || (!up && !down) {
+			return TierCommissionResult{}, errors.New("tiered commission charge mismatch")
+		}
+		charged = *actual
 	}
-	if platformCost > charged {
-		return TierCommissionResult{}, errors.New("platform cost exceeds customer charge")
+	if paidAllocatedQuota > charged {
+		return TierCommissionResult{}, errors.New("paid allocation exceeds charged quota")
 	}
-	rootCost, err := applyBPS(standardQuota, nodes[0].CostBPS, round)
-	if err != nil {
-		return TierCommissionResult{}, err
+	// Round each shared boundary once. Rounding each BPS difference
+	// independently can create or lose a unit. A sale at cost has no spread.
+	boundary := func(bps int) (int64, error) {
+		if bps == *leaf.SalesBPS {
+			return charged, nil
+		}
+		q, err := applyBPS(standardQuota, bps, round)
+		return min(q, charged), err
 	}
-	if rootCost < platformCost {
+	if platformCostBPS > nodes[0].CostBPS {
 		return TierCommissionResult{}, errors.New("platform cost exceeds root agency cost")
 	}
-	platformMargin := rootCost - platformCost
+	platformCost, err := boundary(platformCostBPS)
+	if err != nil {
+		return TierCommissionResult{}, err
+	}
+	lower, err := boundary(nodes[0].CostBPS)
+	if err != nil {
+		return TierCommissionResult{}, err
+	}
+	platformMargin := lower - platformCost
 	segments := make([]TierCommissionSegment, 0, len(nodes))
 	allocated := int64(0)
 	for i, node := range nodes {
-		var quota int64
-		if i == len(nodes)-1 {
-			leafCost, leafErr := applyBPS(standardQuota, node.CostBPS, round)
-			if leafErr != nil {
-				return TierCommissionResult{}, leafErr
-			}
-			quota = charged - leafCost
-		} else {
-			quota, err = applyBPS(standardQuota, nodes[i+1].CostBPS-node.CostBPS, round)
+		upper := charged
+		if i+1 < len(nodes) {
+			upper, err = boundary(nodes[i+1].CostBPS)
 			if err != nil {
 				return TierCommissionResult{}, err
 			}
 		}
+		quota := upper - lower
+		lower = upper
 		if quota < 0 {
 			return TierCommissionResult{}, errors.New("negative tier commission")
 		}

@@ -170,3 +170,43 @@ func TestRecordAgencyBillingEventRollsBackJournalWhenOutboxConflicts(t *testing.
 	require.Zero(t, deliveryCount, "delivery must never be written")
 	require.Equal(t, int64(1), outboxCount, "only the pre-existing blocked outbox remains")
 }
+
+func TestRecordAgencyBillingEventTieredOverReservation(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	prev := model.DB
+	model.DB = db
+	defer func() { model.DB = prev }()
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}))
+	require.NoError(t, model.MigrateAgency(db))
+	u := model.User{Username: "tier-wallet", Password: "fixture", BillingMode: model.AgencyDurableBillingMode, FundingVersion: 1, Quota: 9000}
+	require.NoError(t, db.Create(&u).Error)
+	uid := int64(u.Id)
+	tok := model.Token{UserId: u.Id, Key: "tier-fixture", RemainQuota: 9000}
+	require.NoError(t, db.Create(&tok).Error)
+	require.NoError(t, db.Create(&model.AgencyFundingAccount{UserID: uid, Version: 1}).Error)
+	require.NoError(t, model.RecordAgencyTopup(db, uid, "payment", "tier-a", "payment_callback", 3000, 0))
+	require.NoError(t, model.RecordAgencyTopup(db, uid, "payment", "tier-b", "payment_callback", 6000, 0))
+	sale := 5200
+	parent := int64(7)
+	snap := agencycontract.PricingSnapshot{AgencyID: 8, BindingID: 9, OriginModelName: "chat", CurrencyCode: "CNY", QuotaPerUnit: "500000", ExchangeRate: "7.3", CommissionEligible: true, SettlementBPS: sale, SalesBPS: sale, Hierarchy: []agencycontract.PricingTierNode{{AgencyID: parent, Depth: 1, CostBPS: 4700}, {AgencyID: 8, ParentAgencyID: &parent, Depth: 2, CostBPS: sale, SalesBPS: &sale}}}
+	charge := "tier-chat"
+	paid, err := model.TryReserveAgencyWalletAndTokenWithSnapshot(u.Id, tok.Id, 6132, tok.Key, charge, 6132, false, &snap)
+	require.NoError(t, err)
+	require.EqualValues(t, 6132, paid)
+	snap.FinancialChargeID = charge
+	info := &relaycommon.RelayInfo{UserId: u.Id, TokenId: tok.Id, TokenKey: tok.Key, RequestId: charge, AgencyPricing: &snap, AgencyStandardQuota: 7712, AgencyPaidAllocatedQuota: paid}
+	require.Error(t, RecordAgencyBillingEvent(info, 4012, "success"))
+	for i := 0; i < 2; i++ {
+		require.NoError(t, RecordAgencyBillingEvent(info, 4010, "success"))
+	}
+	var j model.AgencyBillingJournal
+	require.NoError(t, db.Where("charge_id=?", charge).Take(&j).Error)
+	require.Equal(t, "finalized", j.Status)
+	require.EqualValues(t, 4010, j.PaidAllocatedQuota)
+	require.EqualValues(t, 385, j.CommissionQuota)
+	require.NoError(t, db.First(&u, u.Id).Error)
+	require.NoError(t, db.First(&tok, tok.Id).Error)
+	require.Equal(t, 4990, u.Quota)
+	require.Equal(t, 4990, tok.RemainQuota)
+}

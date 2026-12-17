@@ -1,25 +1,29 @@
 package service
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/internal/agencyfirstchat"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service/opsbridge"
 	"github.com/gin-gonic/gin"
 )
 
 // The ordinary agency reservation commits first. No bank/OPS call, database
-// lock or enrollment permission is added to the gateway. Only a protected
-// local operator may register the exact order before dispatch.
+// lock is held while waiting for a manual operator. An approved automatic
+// policy uses a short, separate local transaction, never an inline OPS RPC.
 func newAgencySessionWithFirstChatReview(c *gin.Context, info *relaycommon.RelayInfo, quota int) (*AgencyBillingSession, *types.NewAPIError) {
 	s, problem := NewAgencyBillingSession(info, quota)
-	if problem == nil && os.Getenv(agencyfirstchat.DirectoryEnv) != "" {
+	if problem == nil && (os.Getenv(agencyfirstchat.DirectoryEnv) != "" || os.Getenv("AGENCY_DOMESTIC_AUTO_ADMIT") == "1") {
 		offerFirstChat(c, info)
 	}
 	return s, problem
@@ -53,6 +57,24 @@ func offerFirstChat(c *gin.Context, info *relaycommon.RelayInfo) {
 		return
 	}
 	sum := sha256.Sum256(b)
+	if os.Getenv("AGENCY_DOMESTIC_AUTO_ADMIT") == "1" {
+		policy, err := model.DomesticAutoScope()
+		dir := os.Getenv("AGENCY_DOMESTIC_CONFIRMED_DIR")
+		if err != nil || !filepath.IsAbs(dir) || os.Getenv(agencyfirstchat.DirectoryEnv) != "" || policy.Model != q.OriginModelName || policy.Binding != q.BindingID {
+			return
+		}
+		n, prefix, err := opsbridge.ReadAutomaticAdmission(dir, policy.Digest, info.AgencyMoneySeq)
+		if err != nil {
+			common.SysError("domestic automation paused: writer or previous confirmation missing")
+			return
+		}
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 500*time.Millisecond)
+		defer cancel()
+		if model.AutoEnrollDomesticChat(ctx, model.DB, info.RequestId, info.AgencyMoneySeq, hex.EncodeToString(sum[:]), n, prefix) != nil {
+			common.SysError("domestic automatic plan not confirmed; inspect the original assignment")
+		}
+		return
+	}
 	if err = agencyfirstchat.OfferAt(info.AgencyMoneySeq, info.RequestId, hex.EncodeToString(sum[:])); err != nil {
 		common.SysError("domestic first chat review not confirmed; check original plan and settlement; do not replay")
 	}

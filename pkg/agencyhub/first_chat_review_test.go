@@ -1,7 +1,13 @@
 package agencyhub
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +15,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/agencycontract"
+	"github.com/QuantumNous/new-api/service/opsbridge"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -16,39 +24,8 @@ import (
 func TestDomesticFirstChatSingleUse(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
-			db := reconciliationConcurrentDB(t, dialect)
-			if dialect == "sqlite" {
-				var version string
-				require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
-				t.Log("SQLite", version)
-			}
-			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}))
-			tx := db.Begin()
-			require.NoError(t, tx.Error)
-			oldDB, oldRedis := model.DB, common.RedisEnabled
-			oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
-			model.DB, common.RedisEnabled = tx, false
-			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
-			t.Cleanup(func() {
-				model.DB, common.RedisEnabled = oldDB, oldRedis
-				common.SetDatabaseTypes(oldMain, oldLog)
-				require.NoError(t, tx.Rollback().Error)
-			})
-			t.Setenv("OPS_GATEWAY_ID", "gateway-production")
-			t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "true")
-			t.Setenv("AGENCY_COMPONENT_BILLING_ENABLED", "false")
-			key := common.GetUUID()[:12]
-			user := model.User{Username: key, AffCode: key, Status: common.UserStatusEnabled, BillingMode: model.AgencyDurableBillingMode, FundingVersion: 1, Quota: 400}
-			require.NoError(t, tx.Create(&user).Error)
-			token := model.Token{UserId: user.Id, Key: key, RemainQuota: 400, Status: common.TokenStatusEnabled, ModelLimitsEnabled: true, ModelLimits: "fixture", Group: "default"}
-			require.NoError(t, tx.Create(&token).Error)
-			uid, tid := int64(user.Id), int64(token.Id)
-			t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", fmt.Sprintf("7:%d:%d", uid, tid))
-			require.NoError(t, tx.Create(&model.AgencyActiveUserBinding{UserID: uid, BindingID: uid, AgencyID: 7, Revision: 1}).Error)
-			require.NoError(t, tx.Create(&model.AgencyFundingAccount{UserID: uid, Version: 1}).Error)
-			require.NoError(t, model.RecordAgencyTopup(tx, uid, "payment_self", key, "payment_callback", 400, 0, &model.TopupFundingSnapshot{Payment: &model.TopupPaymentSnapshot{PaymentReference: key, ActualMoney: "1", CurrencyCode: "CNY"}}))
-			var initial model.AgencyBillingOutbox
-			require.NoError(t, tx.Where("user_id = ? AND money_seq = 1", uid).Take(&initial).Error)
+			tx, user, token, initial := paidChatFixture(t, dialect)
+			uid, tid, key := int64(user.Id), int64(token.Id), token.Key
 			plan := model.DomesticCommissionPlan{AgencyID: 7, UserID: uid, EvidenceHash: model.AgencyComponentKey("approved"), CutoverVersion: 1, EffectiveAtMS: time.Now().Add(-time.Minute).UnixMilli(), ExpiresAtMS: time.Now().Add(time.Minute).UnixMilli()}
 			r := model.FirstChatReview{Plan: plan, TokenID: tid, BindingID: uid, Model: "fixture", SalesBPS: 10000, SettlementBPS: 6000, FundingHash: initial.PayloadHash, BodyHash: model.AgencyComponentKey("body")}
 			check := func(r model.FirstChatReview, charge string) error { return r.CheckFirstChat(t.Context(), tx, charge) }
@@ -221,6 +198,195 @@ func TestDomesticFirstChatSingleUse(t *testing.T) {
 			require.NoError(t, third.CheckNextChat(t.Context(), tx, thirdID, both, 8, digest(prefix)))
 			_, err = read(claim, other)
 			require.ErrorContains(t, err, "mixed or missing")
+		})
+	}
+}
+
+func paidChatFixture(t *testing.T, dialect string) (*gorm.DB, model.User, model.Token, model.AgencyBillingOutbox) {
+	t.Helper()
+	db := reconciliationConcurrentDB(t, dialect)
+	if dialect == "sqlite" {
+		var version string
+		require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
+		t.Log("SQLite", version)
+	}
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}))
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	oldDB, oldRedis := model.DB, common.RedisEnabled
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	model.DB, common.RedisEnabled = tx, false
+	common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
+	t.Cleanup(func() {
+		model.DB, common.RedisEnabled = oldDB, oldRedis
+		common.SetDatabaseTypes(oldMain, oldLog)
+		require.NoError(t, tx.Rollback().Error)
+	})
+	t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+	t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "true")
+	t.Setenv("AGENCY_COMPONENT_BILLING_ENABLED", "false")
+	key := common.GetUUID()[:12]
+	user := model.User{Username: key, AffCode: key, Status: common.UserStatusEnabled, BillingMode: model.AgencyDurableBillingMode, FundingVersion: 1, Quota: 400}
+	require.NoError(t, tx.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: key, RemainQuota: 400, Status: common.TokenStatusEnabled, ModelLimitsEnabled: true, ModelLimits: "fixture", Group: "default"}
+	require.NoError(t, tx.Create(&token).Error)
+	uid, tid := int64(user.Id), int64(token.Id)
+	t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", fmt.Sprintf("7:%d:%d", uid, tid))
+	require.NoError(t, tx.Create(&model.AgencyActiveUserBinding{UserID: uid, BindingID: uid, AgencyID: 7, Revision: 1}).Error)
+	require.NoError(t, tx.Create(&model.AgencyFundingAccount{UserID: uid, Version: 1}).Error)
+	require.NoError(t, model.RecordAgencyTopup(tx, uid, "payment_self", key, "payment_callback", 400, 0, &model.TopupFundingSnapshot{Payment: &model.TopupPaymentSnapshot{PaymentReference: key, ActualMoney: "1", CurrencyCode: "CNY"}}))
+	var initial model.AgencyBillingOutbox
+	require.NoError(t, tx.Where("user_id = ? AND money_seq = 1", uid).Take(&initial).Error)
+	return tx, user, token, initial
+}
+func TestDomesticAutomaticCommission(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			tx, user, token, first := paidChatFixture(t, dialect)
+			uid, tid := int64(user.Id), int64(token.Id)
+			now := time.Now().UnixMilli()
+			rawPolicy := fmt.Sprintf("v1|gateway-production|t1|d1|7|%d|%d|%d|fixture|10000|6000|%s|%d|%d|%s", uid, tid, uid, first.PayloadHash, now-60000, now+60000, model.AgencyComponentKey("local review"))
+			t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "false")
+			t.Setenv("AGENCY_DOMESTIC_FIRST_CHAT_DIR", "")
+			t.Setenv("AGENCY_COMMISSION_OPS_TENANT", "t1")
+			t.Setenv("AGENCY_DOMESTIC_AUTO_POLICY", rawPolicy)
+			t.Setenv("AGENCY_DOMESTIC_AUTO_ADMIT", "1")
+			p, err := model.DomesticAutoScope()
+			require.NoError(t, err)
+			app := &App{db: tx}
+			var accepted []string
+			posts := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var data any
+				switch r.URL.Path {
+				case "/api/v1/gateway/agency-center/domestic-commission/receipt":
+					var scope struct {
+						opsbridge.DomesticReceiptScope
+						Policy string `json:"autoPolicy"`
+					}
+					assert.NoError(t, common.DecodeJson(r.Body, &scope))
+					assert.Equal(t, strconv.FormatInt(uid, 10), scope.User)
+					var hashes strings.Builder
+					for _, raw := range accepted {
+						hashes.WriteString(model.AgencyComponentKey(raw))
+					}
+					data = struct {
+						opsbridge.DomesticReceipt
+						Policy string `json:"autoPolicy"`
+					}{opsbridge.DomesticReceipt{DomesticReceiptScope: scope.DomesticReceiptScope, Confirmed: len(accepted), PrefixHash: model.AgencyComponentKey(hashes.String())}, scope.Policy}
+				case "/api/v1/gateway/agency-center/billing-events":
+					var batch struct {
+						Raw []string `json:"rawEvents"`
+					}
+					assert.NoError(t, common.DecodeJson(r.Body, &batch))
+					accepted = append(accepted, batch.Raw...)
+					posts++
+					data = map[string]int{"accepted": len(batch.Raw)}
+				default:
+					t.Errorf("unexpected route %s", r.URL.Path)
+				}
+				encoded, err := common.Marshal(map[string]any{"data": data})
+				assert.NoError(t, err)
+				_, _ = w.Write(encoded)
+			}))
+			defer server.Close()
+			dir := t.TempDir()
+			cfg := opsbridge.Config{URL: server.URL, GatewayID: "gateway-production", Key: "fixture", StateDir: dir}
+			// Use the actual background reader for opening and the first
+			// delivery. Wait for a durable receipt, then drain before the
+			// next transaction. No test-only frequency or lease override.
+			poll := func(seq int64) {
+				t.Helper()
+				ctx, stop := context.WithCancel(t.Context())
+				done := make(chan struct{})
+				go func() { defer close(done); app.pollAutomaticDelivery(ctx, p, cfg) }()
+				defer func() {
+					stop()
+					select {
+					case <-done:
+					case <-time.After(4 * time.Second):
+						t.Fatal("sender did not drain")
+					}
+				}()
+				require.Eventually(t, func() bool {
+					n, _, err := opsbridge.ReadAutomaticAdmission(dir, p.Digest, seq)
+					return err == nil && n == seq-1
+				}, 6*time.Second, 20*time.Millisecond)
+			}
+			send := func() {
+				b, err := opsbridge.Open(cfg)
+				require.NoError(t, err)
+				defer b.Close()
+				require.NoError(t, app.deliverAutomaticCommission(t.Context(), p, b))
+			}
+			var ids []string
+			for i, seq := range []int64{2, 4} {
+				_, _, err = opsbridge.ReadAutomaticAdmission(dir, p.Digest, seq)
+				require.Error(t, err)
+				poll(seq)
+				require.Equal(t, i, posts)
+				id := common.NewRequestId()
+				ids = append(ids, id)
+				q := agencycontract.PricingSnapshot{AgencyID: 7, BindingID: uid, BindingRevision: 1, CommissionEligible: true, CurrencyCode: "CNY", QuotaPerUnit: "1000000", ExchangeRate: "1", OriginModelName: "fixture", SalesBPS: 10000, SettlementBPS: 6000, Hierarchy: []agencycontract.PricingTierNode{{AgencyID: 7, Depth: 1, CostBPS: 6000}}}
+				_, err = model.TryReserveAgencyWalletAndTokenWithSnapshot(user.Id, token.Id, 100, token.Key, id, 100, false, &q)
+				require.NoError(t, err)
+				var n int64
+				var prefix string
+				enroll := func() error {
+					return model.AutoEnrollDomesticChat(t.Context(), tx, id, seq, model.AgencyComponentKey("fixture"), n, prefix)
+				}
+				t.Setenv("OPS_GATEWAY_ID", "foreign")
+				require.Error(t, enroll())
+				t.Setenv("OPS_GATEWAY_ID", "gateway-production")
+				require.Error(t, enroll())
+				n, prefix, err = opsbridge.ReadAutomaticAdmission(dir, p.Digest, seq)
+				require.NoError(t, err)
+				require.Equal(t, seq-1, n)
+				require.NoError(t, enroll())
+				require.NoError(t, enroll())
+				charge := int64(100)
+				if i == 1 {
+					charge = 80
+				}
+				event := agencycontract.BillingEvent{FinancialChargeID: id, EventType: "agency.billing_finalized", UserID: uid, TokenID: &tid, BusinessStatus: "success", Endpoint: "/v1/chat/completions", BillingBasis: `{"version":"gateway-basis-v1"}`, StandardQuota: charge, ChargedTotalQuota: charge, CommissionableQuota: charge, SettlementCostQuota: charge * 6 / 10, TheoreticalCommissionQuota: charge * 4 / 10}
+				got, err := model.AgencyCommitWalletCharge(event, token.Key)
+				require.NoError(t, err)
+				assigned, err := model.DomesticCommissionAssigned(tx, got)
+				require.NoError(t, err)
+				require.True(t, assigned)
+				duplicate, err := model.AgencyCommitWalletCharge(event, token.Key)
+				require.NoError(t, err)
+				require.Equal(t, got.EventID, duplicate.EventID)
+				if i > 0 {
+					send()
+					send()
+					require.Equal(t, i+1, posts)
+				}
+			}
+			t.Setenv("AGENCY_DOMESTIC_AUTO_ADMIT", "0")
+			for i, id := range []string{ids[0], ids[1], ids[0]} {
+				_, err := model.AgencyRefundWalletCharge(model.AgencyComponentRefundInput{UserID: uid, ChargeID: id, ComponentID: "default", RefundID: fmt.Sprintf("%s-%d", id, i), CumulativeQuota: int64(25 * (i + 1)), Reason: "fixture"}, token.Key)
+				require.NoError(t, err)
+				send()
+				send()
+			}
+			require.Len(t, accepted, 8)
+			require.Equal(t, 5, posts)
+			// A missing attempt file must not cause an acknowledged suffix
+			// to be sent again after a rollback of the remote cursor.
+			require.NoError(t, os.Remove(filepath.Join(dir, "commission-attempt.json")))
+			accepted = accepted[:7]
+			b, err := opsbridge.Open(cfg)
+			require.NoError(t, err)
+			require.Error(t, app.deliverAutomaticCommission(t.Context(), p, b))
+			require.NoError(t, b.Close())
+			require.Equal(t, 5, posts)
+			var count int64
+			for _, table := range []any{&model.AgencyCommissionLedger{}, &model.AgencyCommissionJob{}} {
+				require.NoError(t, tx.Model(table).Where("event_id IN (?)", tx.Model(&model.AgencyBillingOutbox{}).Select("event_id").Where("user_id=?", uid)).Count(&count).Error)
+				require.Zero(t, count)
+			}
+			t.Log("automatic series: 2 original charges, 3 refunds after admission stopped, 8 confirmed events, 0 gateway commission jobs/entries")
 		})
 	}
 }

@@ -34,7 +34,7 @@ func EnrollDomesticCommissionPlan(ctx context.Context, db *gorm.DB, plan Domesti
 		return errors.New("domestic commission planning is disabled")
 	}
 	if plan.ChargeID == "" || len(plan.ChargeID) > 128 || strings.TrimSpace(plan.ChargeID) != plan.ChargeID ||
-		plan.UserID <= 0 || plan.AgencyID <= 0 || !validCommissionDigest(plan.EvidenceHash) || plan.CutoverVersion <= 0 ||
+		plan.UserID <= 0 || plan.AgencyID <= 0 || !validCommissionDigest(plan.EvidenceHash) || plan.CutoverVersion <= 0 || plan.CutoverVersion >= autoVersionBase ||
 		plan.EffectiveAtMS <= 0 || plan.ExpiresAtMS <= plan.EffectiveAtMS || plan.ExpiresAtMS-plan.EffectiveAtMS > (24*time.Hour).Milliseconds() {
 		return errors.New("invalid domestic commission plan")
 	}
@@ -129,6 +129,15 @@ func domesticCommissionChatComponentsTx(tx *gorm.DB, journal *AgencyBillingJourn
 	}
 	if err != nil {
 		return false, err
+	}
+	if plan.CutoverVersion >= autoVersionBase {
+		p, err := DomesticAutoScope()
+		if err != nil {
+			return false, nil
+		}
+		if ok, err := p.paidSettlement(tx, plan, journal, snapshot, input); err != nil || !ok {
+			return false, err
+		}
 	}
 	now := time.Now().UnixMilli()
 	return plan.ChargeID == journal.ChargeID && plan.UserID == journal.UserID && plan.AgencyID == snapshot.AgencyID &&

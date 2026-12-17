@@ -23,9 +23,13 @@ type FirstChatReview struct {
 }
 
 func (r FirstChatReview) Validate() error {
+	return r.validateScope(DomesticCommissionPlanningEnabled() && r.Plan.CutoverVersion < autoVersionBase)
+}
+
+func (r FirstChatReview) validateScope(allowed bool) error {
 	p := r.Plan
 	now := time.Now().UnixMilli()
-	if !DomesticCommissionPlanningEnabled() || DomesticCommissionChatScope() != fmt.Sprintf("%d:%d:%d", p.AgencyID, p.UserID, r.TokenID) ||
+	if !allowed || DomesticCommissionChatScope() != fmt.Sprintf("%d:%d:%d", p.AgencyID, p.UserID, r.TokenID) ||
 		p.ChargeID != "" || p.AgencyID <= 0 || p.UserID <= 0 || r.TokenID <= 0 || r.BindingID <= 0 || r.Model == "" || len(r.Model) > 256 || strings.TrimSpace(r.Model) != r.Model ||
 		r.SettlementBPS <= 0 || r.SalesBPS <= r.SettlementBPS || r.SalesBPS > agencycontract.MaxCoefficientBPS ||
 		!validCommissionDigest(r.BodyHash) || !validCommissionDigest(r.FundingHash) || !validCommissionDigest(p.EvidenceHash) || p.CutoverVersion <= 0 ||
@@ -54,6 +58,13 @@ func (r FirstChatReview) CheckNextChat(ctx context.Context, db *gorm.DB, charge 
 
 func (r FirstChatReview) checkChat(ctx context.Context, db *gorm.DB, charge string, prior []DomesticCommissionClaim, through int64, prefix string) error {
 	if err := r.Validate(); err != nil {
+		return err
+	}
+	return r.checkScopedChat(ctx, db, charge, prior, through, prefix, nil)
+}
+
+func (r FirstChatReview) checkScopedChat(ctx context.Context, db *gorm.DB, charge string, prior []DomesticCommissionClaim, through int64, prefix string, auto *DomesticAutoPolicy) error {
+	if err := r.validateScope(auto != nil || DomesticCommissionPlanningEnabled()); err != nil {
 		return err
 	}
 	if db == nil || len(charge) > 128 || strings.TrimSpace(charge) != charge {
@@ -96,6 +107,13 @@ func (r FirstChatReview) checkChat(ctx context.Context, db *gorm.DB, charge stri
 		}
 		var charges []reviewedCharge
 		var used int64
+		if auto != nil && through > 1 {
+			var err error
+			prior, err = auto.claims(tx, rows[:through])
+			if err != nil || len(prior) == 0 {
+				return errors.New("previous automatic settlement missing")
+			}
+		}
 		if len(prior) > 0 {
 			var err error
 			charges, err = reviewedCharges(tx, prior, p.UserID, p.AgencyID, r.TokenID)
@@ -151,7 +169,7 @@ func (r FirstChatReview) checkChat(ctx context.Context, db *gorm.DB, charge stri
 		if charge == "" {
 			return nil
 		}
-		if err := r.Validate(); err != nil {
+		if err := r.validateScope(auto != nil || DomesticCommissionPlanningEnabled()); err != nil {
 			return err
 		}
 		return enrollDomesticPlanTx(tx, p, true)

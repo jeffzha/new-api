@@ -67,6 +67,9 @@ func (a *App) startWorker(ctx context.Context, strict bool, admit func() error) 
 		common.SysError("distributor event sender not started: " + err.Error())
 	}
 	interval := 2 * time.Second
+	if strict && os.Getenv("AGENCY_DOMESTIC_AUTO_DELIVER") == "1" {
+		workers.Go(func() { a.automaticSender(ctx) })
+	}
 	// Keep scheduled evidence reads off the billing and provisioning loop.
 	pagedReconciliation := os.Getenv("OPS_GATEWAY_ID") == "gateway-production"
 	nextReconcile := time.Now().Add(a.config.ReconcileInterval)

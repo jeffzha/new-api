@@ -272,3 +272,16 @@ receipt = integrated.check_selected_recovery(
 - SQLite 3.50.4、MySQL 8.4.6、PostgreSQL 16.16：`go test ./service -run TestBackgroundHandoffPreservesClaimedTaskAcrossDatabases -count=1 -v`，两个外部连接通过 `BACKGROUND_TEST_MYSQL_DSN`、`BACKGROUND_TEST_POSTGRES_DSN` 指向本机隔离库。旧任务交接后仍可续租和完成，新 owner 不重复认领，后续任务正常接续；未修改结构或数据库语句。
 - 私有 DNS/快照门禁 11 项测试覆盖版本身份、旧回执拒绝、区域隔离、其他服务记录保留、CPU 75% 延后、85%/磁盘 90% 取消及内部付费 POST 不重放。真实 Caddy 2.11.4 本地演练确认私网监听、鉴权头/请求体透传、reload 前已开始的 SSE 完整结束。
 - 会话清理只改变执行者门禁，不改变有效期、撤销、凭据或认证判定。已阅读 OWASP Authentication Cheat Sheet、Session Management Cheat Sheet（2026-12-10），回归验证非 owner 不删除、交接后仅删除既有过期对象并保留有效认证流程；这不是全项目 ASVS 合规认证。
+
+## 国内单级人民币自动计佣试点（默认关闭）
+
+先验收 OPS 对应版本、受保护私网原账双向 TLS、唯一写入权、正式入口和兼容回退。只使用已核准的专用身份和真实入金原件。Hub 与所有相关聚合节点的 `AGENCY_DOMESTIC_AUTO_POLICY` 必须和产品 OPS `OPS_DOMESTIC_AUTO_POLICY` 完全相同，无换行：
+
+```text
+v1|gateway-production|租户ID|分销商ID|代理商ID|客户数字ID|Token数字ID|绑定ID|原模型名|销售基点|结算基点|首条入金原文SHA256|起始毫秒|截止毫秒|审核记录SHA256
+```
+
+1. 固定 `OPS_GATEWAY_ID=gateway-production`、`AGENCY_COMMISSION_OPS_TENANT`、`AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE=代理商ID:客户ID:TokenID`。仅单一真实回调入金、纯实付、单层 CNY、单模型受限 Token、串行 `POST /v1/chat/completions`、不超过 64 KiB 的内存请求。最长 15 分钟，禁止与手工首单目录、手工选单、全局组件开关并开。策略按账户范围，不是按提示词审批。未入选继续原逻辑，名单不能代替正式归属。
+2. 只在已验收的 Hub 后台使用 `AGENCY_DOMESTIC_AUTO_DELIVER=1`，复用 `OPS_BRIDGE_URL`、`OPS_GATEWAY_KEY`，通用 `OPS_BRIDGE_ENABLED` 不得开启。`AGENCY_COMMISSION_DELIVERY_DIR` 为私有绝对路径（0700），`selected-commission-v1` 原目录持久共享，Hub 可写，聚合蓝绿的 `AGENCY_DOMESTIC_CONFIRMED_DIR` 只读挂载该**子目录**。旧 CLI 与 Hub 必须共用原锁和尝试记录。不得删除锁、已确认进度或未知尝试文件，不新增常驻组件。
+3. 由 Hub 探测 OPS 当前写入进程及源账，首笔前核对空收件回执。后续核对完整原件序号与摘要。在审批窗口内，核验策略、绑定和资金后，才在生产者上单独配置 `AGENCY_DOMESTIC_AUTO_ADMIT=1`。每次只使用 30 秒内的就绪证明，预扣后独立本地检查，不在客户请求里等待 OPS。逐笔核对计划、结算时生成的归属、旧佣金账为零、OPS 事实回执、登记、净额与退款。入选不等于已登记或可提款。
+4. 保留原账连续序列，最多 64 条、256 KiB，给迟到冲回预留空间。按序逐笔验收，禁止混入其他单、并发新单或额外入金。缺失、回执倒退、未知投递、超限、混合资金或未选中流水均应停止扩大并人工核对；不得跳序发送、删除证据或重放金融 POST。停准入后继续保留原策略、兼容结算节点、Hub 投递、OPS 登记、旧快照和订单查询/补录。切回只能使用兼容版本，先验证退款及唯一写入权，不按空账处理已有单据。

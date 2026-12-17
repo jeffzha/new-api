@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/opsbridge"
 )
 
 // RunDomesticCommissionConsumerOnce projects only deliveries whose immutable
@@ -99,6 +102,12 @@ func (a *App) RunDomesticCommissionConsumer(ctx context.Context) error {
 }
 
 func (a *App) pollDomesticCommission(ctx context.Context, embedded bool) error {
+	if os.Getenv("AGENCY_DOMESTIC_AUTO_DELIVER") == "1" {
+		delivery, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); a.automaticSender(delivery) }()
+		defer func() { stop(); <-done }()
+	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
@@ -121,4 +130,85 @@ func (a *App) pollDomesticCommission(ctx context.Context, embedded bool) error {
 		}
 	}
 	return nil
+}
+
+// Delivery is independent of the local projection queue: an empty/done queue
+// does not imply that the OPS receipt has arrived. The original one-shot tool
+// and every Hub slot contend on the same persistent bridge lock.
+func (a *App) deliverAutomaticCommission(ctx context.Context, p model.DomesticAutoPolicy, bridge *opsbridge.Bridge) error {
+	rows, err := p.Delivery(ctx, a.db)
+	if err != nil || len(rows) == 0 {
+		return err
+	}
+	raw := make([]string, len(rows))
+	for i, row := range rows {
+		raw[i] = row.Payload
+	}
+	return bridge.ConfirmAutomaticDelivery(ctx, opsbridge.DomesticReceiptScope{Tenant: p.Tenant, Gateway: "gateway-production", Distributor: p.Distributor, Agency: strconv.FormatInt(p.Agency, 10), User: strconv.FormatInt(p.User, 10)}, p.Digest, raw)
+}
+
+func (a *App) automaticSender(ctx context.Context) {
+	p, err := model.DomesticAutoScope()
+	dir := os.Getenv("AGENCY_COMMISSION_DELIVERY_DIR")
+	st, statErr := os.Lstat(dir)
+	canonical, pathErr := filepath.EvalSymlinks(dir)
+	if err != nil || !a.canConsumeDomesticCommission() || !filepath.IsAbs(dir) || pathErr != nil || canonical != dir || statErr != nil || !st.IsDir() || st.Mode().Perm() != 0700 || os.Getenv("OPS_BRIDGE_ENABLED") == "true" || os.Getenv("AGENCY_DOMESTIC_AUTO_ADMIT") == "1" {
+		common.SysError("domestic automatic sender disabled: invalid scope or state directory")
+		return
+	}
+	cfg := opsbridge.Config{URL: os.Getenv("OPS_BRIDGE_URL"), Key: os.Getenv("OPS_GATEWAY_KEY"), GatewayID: "gateway-production", StateDir: filepath.Join(dir, "selected-commission-v1")}
+	if existing, err := os.Lstat(cfg.StateDir); err == nil && (!existing.IsDir() || existing.Mode().Perm() != 0700) || err != nil && !os.IsNotExist(err) {
+		common.SysError("domestic automatic sender disabled: unsafe receipt directory")
+		return
+	}
+	a.pollAutomaticDelivery(ctx, p, cfg)
+}
+
+func (a *App) pollAutomaticDelivery(ctx context.Context, p model.DomesticAutoPolicy, cfg opsbridge.Config) {
+	var sent int64
+	var nextProbe time.Time
+	retry := time.NewTimer(0)
+	defer retry.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-retry.C:
+		}
+		delay := 3 * time.Second
+		tick, stop := context.WithTimeout(ctx, 8*time.Second)
+		var account model.AgencyFundingAccount
+		err := a.db.WithContext(tick).Select("money_seq").Where("user_id=?", p.User).Take(&account).Error
+		changed := account.MoneySeq >= 3 && sent != account.MoneySeq
+		now := time.Now()
+		probe := (account.MoneySeq == 1 || account.MoneySeq >= 3 && account.MoneySeq <= 61) && now.UnixMilli() < p.Until && now.UnixMilli() >= p.From-30000 && (changed || !now.Before(nextProbe))
+		if err == nil && (changed || probe) {
+			var b *opsbridge.Bridge
+			b, err = opsbridge.Open(cfg)
+			if err == nil {
+				if changed {
+					err = a.deliverAutomaticCommission(tick, p, b)
+				}
+				if err == nil && probe {
+					scope := opsbridge.DomesticReceiptScope{Tenant: p.Tenant, Gateway: "gateway-production", Distributor: p.Distributor, Agency: strconv.FormatInt(p.Agency, 10), User: strconv.FormatInt(p.User, 10), FirstHash: p.Funding}
+					if b.ProbeAutomaticAdmission(tick, scope, p.Digest, account.MoneySeq) != nil {
+						common.SysError("automatic admission paused: OPS writer readiness unconfirmed")
+					}
+					nextProbe = now.Add(12 * time.Second)
+				}
+				if closeErr := b.Close(); err == nil {
+					err = closeErr
+				}
+				if err == nil {
+					sent = account.MoneySeq
+				}
+			}
+		}
+		stop()
+		if err != nil && ctx.Err() == nil {
+			common.SysError("domestic automatic delivery unconfirmed; retaining original attempt")
+			delay = 15 * time.Second
+		}
+		retry.Reset(delay)
+	}
 }

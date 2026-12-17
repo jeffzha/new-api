@@ -29,7 +29,7 @@ func TestReviewedRecovery(t *testing.T) {
 	pool, err := db.DB()
 	require.NoError(t, err)
 	defer pool.Close()
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}, &model.OpsFee{}, &model.OpsRequestEvent{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}, &model.OpsFee{}, &model.OpsRequestEvent{}, &model.OpsUpstreamAttempt{}))
 	require.NoError(t, model.MigrateAgency(db))
 	tx := db.Begin()
 	defer tx.Rollback()
@@ -78,9 +78,50 @@ func TestReviewedRecovery(t *testing.T) {
 		}
 		require.NoError(t, tx.Create(&e).Error)
 		require.NoError(t, tx.Create(&l).Error)
-		if success {
-			d.Log = int64(l.Id)
+		reject := func() {
+			t.Helper()
+			for _, approval := range []string{"", strings.Repeat("a", 64)} {
+				_, _, err := review(tx, uid, "fixture", d, approval)
+				require.ErrorIs(t, err, model.ErrAgencyChargeConflict)
+			}
+			var hold model.AgencyBillingJournal
+			require.NoError(t, tx.First(&hold, j.ID).Error)
+			require.Equal(t, "reserved", hold.Status)
+			require.EqualValues(t, 150, hold.ReserveQuota)
 		}
+		if !success {
+			reject() // 503, no local usage
+			require.NoError(t, tx.Model(&e).Updates(map[string]any{"status_code": 404, "upstream_status_code": 404, "error_code": "bad_response_status_code", "switch_count": 1, "retry_count": 1}).Error)
+			require.NoError(t, tx.Create(&model.OpsUpstreamAttempt{RequestID: cid, ChannelID: 1, StatusCode: 500}).Error)
+			require.NoError(t, tx.Create(&model.OpsUpstreamAttempt{RequestID: cid, ChannelID: 2, AttemptIndex: 1, StatusCode: 404, SwitchedChannel: true}).Error)
+			reject() // 404 after an uncertain first attempt
+			require.NoError(t, tx.First(&u, u.Id).Error)
+			require.Equal(t, before-78-150, u.Quota)
+			continue
+		}
+		d.Log = int64(l.Id)
+		reject() // missing attempt evidence
+		attempt := model.OpsUpstreamAttempt{RequestID: cid, ChannelID: 2, ModelName: e.ModelName, StatusCode: 200, Success: true, StartedAtMs: at + 1, CompletedAtMs: at + 9}
+		require.NoError(t, tx.Create(&attempt).Error)
+		require.NoError(t, tx.Model(&e).Update("is_stream", true).Error)
+		reject() // inconsistent event and log
+		require.NoError(t, tx.Model(&l).Update("is_stream", true).Error)
+		reject() // no stream end marker
+		base := strings.TrimSuffix(l.Other, "}")
+		setStream := func(data string) {
+			t.Helper()
+			require.NoError(t, tx.Model(&l).Update("other", base+`,"stream_status":`+data+`}`).Error)
+		}
+		setStream(`{"status":"error","end_reason":"client_gone","end_error":"context canceled"}`)
+		reject()
+		setStream(`{"status":"ok","end_reason":"done","error_count":1}`)
+		reject()
+		setStream(`{"status":"ok","end_reason":"done"}`)
+		stale, _, err := review(tx, uid, "fixture", d, "")
+		require.NoError(t, err)
+		require.NoError(t, tx.Model(&attempt).Update("completed_at_ms", at+8).Error)
+		_, _, err = review(tx, uid, "fixture", d, stale)
+		require.ErrorIs(t, err, model.ErrAgencyChargeConflict)
 		preview, _, err := review(tx, uid, "fixture", d, "")
 		require.NoError(t, err)
 		_, _, err = review(tx, uid, "fixture", d, "stale")
@@ -107,7 +148,7 @@ func TestTierRecoveryPreservesPaidFunds(t *testing.T) {
 	pool, err := db.DB()
 	require.NoError(t, err)
 	defer pool.Close()
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}, &model.OpsFee{}, &model.OpsRequestEvent{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}, &model.OpsFee{}, &model.OpsRequestEvent{}, &model.OpsUpstreamAttempt{}))
 	require.NoError(t, model.MigrateAgency(db))
 	tx := db.Begin()
 	defer tx.Rollback()
@@ -140,6 +181,7 @@ func TestTierRecoveryPreservesPaidFunds(t *testing.T) {
 	require.NoError(t, tx.Model(&j).Update("created_at_ms", at).Error)
 	e := model.OpsRequestEvent{RequestID: cid, UserID: u.Id, TokenID: tk.Id, ChannelID: 2, ModelName: snap.OriginModelName, Path: "/v1/chat/completions", Success: true, StatusCode: 200, InputTokens: 51532, OutputTokens: 1191, CompletedAtMs: at + 10}
 	require.NoError(t, tx.Create(&e).Error)
+	require.NoError(t, tx.Create(&model.OpsUpstreamAttempt{RequestID: cid, ChannelID: 2, ModelName: e.ModelName, StatusCode: 200, Success: true, StartedAtMs: at + 1, CompletedAtMs: at + 9}).Error)
 	expr := base64.StdEncoding.EncodeToString([]byte(`tier("base", p * 0.273972602739726 + cr * 0.00547945205479452 + c * 1.095890410958904)`))
 	l := model.Log{UserId: u.Id, TokenId: tk.Id, ChannelId: 2, ModelName: snap.OriginModelName, RequestId: cid, Type: 2, Quota: 4010, PromptTokens: 51532, CompletionTokens: 1191, Other: `{"group_ratio":0.52,"matched_tier":"base","expr_b64":"` + expr + `"}`}
 	require.NoError(t, tx.Create(&l).Error)
@@ -148,6 +190,15 @@ func TestTierRecoveryPreservesPaidFunds(t *testing.T) {
 	d := item{Journal: j.ID, Token: tid, Log: int64(l.Id), Reserve: 6132, Expected: 4010, Actual: 4010, Standard: 7712, Cost: 4010, ChargeHash: digest([]byte(cid)), Backup: strings.Repeat("c", 64)}
 	p, _, err := reviewMode(tx, uid, "fixture", d, "", true)
 	require.NoError(t, err)
+	err = tx.Transaction(func(q *gorm.DB) error {
+		require.NoError(t, q.Create(&model.OpsUpstreamAttempt{RequestID: cid, ChannelID: 1, StatusCode: 500}).Error)
+		for _, approval := range []string{"", p} {
+			_, _, err := reviewMode(q, uid, "fixture", d, approval, true)
+			require.ErrorIs(t, err, model.ErrAgencyChargeConflict)
+		}
+		return errors.New("restore single attempt")
+	})
+	require.EqualError(t, err, "restore single attempt")
 	_, _, err = reviewMode(tx, uid, "fixture", d, "changed", true)
 	require.Error(t, err)
 	roll := errors.New("rollback test")

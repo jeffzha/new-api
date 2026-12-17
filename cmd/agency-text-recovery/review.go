@@ -53,9 +53,9 @@ func reviewMode(tx *gorm.DB, userID int64, connection string, d item, approval s
 		return "", "", conflict
 	}
 	var funding any
-	version := "wallet-limit-recovery-v1"
+	version := "wallet-limit-recovery-v2"
 	if tier {
-		version = "tier-reservation-recovery-v1"
+		version = "tier-reservation-recovery-v2"
 		var err error
 		funding, err = paidReservation(lock, u, a, j, price, d)
 		if err != nil {
@@ -87,61 +87,55 @@ func reviewMode(tx *gorm.DB, userID int64, connection string, d item, approval s
 	if int64(e.UserID) != userID || int64(e.TokenID) != d.Token || e.ModelName != price.OriginModelName || e.TaskID != "" || e.CompletedAtMs < j.CreatedAtMS || e.CompletedAtMs > time.Now().Add(-10*time.Minute).UnixMilli() || e.CacheCreationTokens != 0 || e.InputTokens < 0 || e.CacheReadTokens < 0 || e.OutputTokens < 0 || (e.Path != "/v1/chat/completions" && e.Path != "/v1/messages" && e.Path != "/v1/responses") {
 		return "", "", conflict
 	}
-	var logs []model.Log
-	if lock().Select("id,user_id,token_id,channel_id,type,model_name,quota,prompt_tokens,completion_tokens,created_at,other").Where("request_id=?", j.ChargeID).Order("id").Limit(10).Find(&logs).Error != nil || len(logs) == 0 || len(logs) >= 10 {
+	// A terminal HTTP status does not account for earlier attempts or partial
+	// streams. Only a complete, single-attempt charge can be repriced here.
+	if !e.Success || e.StatusCode != 200 || e.ChannelID <= 0 || e.RetryCount != 0 || e.SwitchCount != 0 || e.ErrorCode != "" || e.ErrorType != "" || (e.UpstreamStatusCode != 0 && e.UpstreamStatusCode != 200) || d.Actual <= 0 {
 		return "", "", conflict
 	}
-	var success *model.Log
-	for i := range logs {
-		l := &logs[i]
-		if l.Type == 5 && l.Quota == 0 {
-			continue
-		}
-		if l.Type != 2 || success != nil || int64(l.Id) != d.Log || l.UserId != u.Id || l.TokenId != t.Id || l.ChannelId != e.ChannelID || l.ModelName != e.ModelName || int64(l.Quota) != d.Expected || int64(l.PromptTokens) != e.InputTokens+e.CacheReadTokens || int64(l.CompletionTokens) != e.OutputTokens {
-			return "", "", conflict
-		}
-		success = l
+	var attempts []model.OpsUpstreamAttempt
+	if lock().Where("request_id=?", j.ChargeID).Limit(2).Find(&attempts).Error != nil || len(attempts) != 1 {
+		return "", "", conflict
+	}
+	attempt := attempts[0]
+	if !attempt.Success || attempt.StatusCode != 200 || attempt.ErrorCode != "" || attempt.AttemptIndex != 0 || attempt.SwitchedChannel || attempt.ChannelID != e.ChannelID || attempt.ModelName != e.ModelName || attempt.StartedAtMs < j.CreatedAtMS || attempt.CompletedAtMs < attempt.StartedAtMs || attempt.CompletedAtMs > e.CompletedAtMs {
+		return "", "", conflict
+	}
+	var logs []model.Log
+	if lock().Select("id,user_id,token_id,channel_id,type,model_name,quota,prompt_tokens,completion_tokens,created_at,is_stream,other").Where("request_id=?", j.ChargeID).Limit(2).Find(&logs).Error != nil || len(logs) != 1 {
+		return "", "", conflict
+	}
+	l := logs[0]
+	if l.Type != 2 || int64(l.Id) != d.Log || l.UserId != u.Id || l.TokenId != t.Id || l.ChannelId != e.ChannelID || l.ModelName != e.ModelName || int64(l.Quota) != d.Expected || int64(l.PromptTokens) != e.InputTokens+e.CacheReadTokens || int64(l.CompletionTokens) != e.OutputTokens || l.IsStream != e.IsStream || !completeTextLog(l) {
+		return "", "", conflict
 	}
 	var fees []model.OpsFee
-	if lock().Where("connection=? AND request_id=?", connection, j.ChargeID).Limit(2).Find(&fees).Error != nil {
+	if lock().Where("connection=? AND request_id=?", connection, j.ChargeID).Limit(2).Find(&fees).Error != nil || len(fees) != 1 {
 		return "", "", conflict
 	}
-	ev := agencycontract.BillingEvent{FinancialChargeID: j.ChargeID, UserID: userID, Endpoint: e.Path, BusinessStatus: "cancelled", OccurredAtMS: e.CompletedAtMs, CommissionSkipReason: "failed_text_no_usage"}
-	if e.Success {
-		if e.StatusCode != 200 || success == nil || d.Actual <= 0 || len(fees) != 1 {
-			return "", "", conflict
-		}
-		f := fees[0]
-		if f.Status != "available" || f.StationAmount == nil || f.Model != e.ModelName || f.UserID != strconv.FormatInt(userID, 10) || f.Currency != "CNY" {
-			return "", "", conflict
-		}
-		station, err := decimal.NewFromString(*f.StationAmount)
-		if err != nil || !station.Sub(decimal.NewFromInt(d.Expected*146).Shift(-7)).Abs().LessThan(decimal.New(1, -6)) {
-			return "", "", conflict
-		}
-		if f.RefundAmount != nil {
-			v, err := decimal.NewFromString(*f.RefundAmount)
-			if err != nil || !v.IsZero() {
-				return "", "", conflict
-			}
-		}
-		if tier && !tierAmounts(d, price, *success, e) || !tier && !validAmounts(d, price, *success, e) {
-			return "", "", conflict
-		}
-		ev.BusinessStatus = "success"
-		ev.CommissionSkipReason = ""
-		ev.StandardQuota = d.Standard
-		ev.ChargedTotalQuota = d.Actual
-		ev.SettlementCostQuota = d.Cost
-		ev.CommissionableQuota = d.Actual
-		ev.TheoreticalCommissionQuota = d.Actual - d.Cost
-		ev.InputTokens = int64(success.PromptTokens)
-		ev.OutputTokens = e.OutputTokens
-		ev.CacheReadTokens = e.CacheReadTokens
-	} else if tier || success != nil || len(fees) != 0 || d.Log != 0 || d.Expected != 0 || d.Standard != 0 || e.InputTokens != 0 || e.OutputTokens != 0 || e.CacheReadTokens != 0 || e.UpstreamStatusCode != e.StatusCode || !((e.ErrorCode == "bad_response_status_code" && e.StatusCode == 404) || (e.ErrorCode == "service_unavailable" && (e.StatusCode == 502 || e.StatusCode == 503))) {
+	f := fees[0]
+	if f.Status != "available" || f.StationAmount == nil || f.Model != e.ModelName || f.UserID != strconv.FormatInt(userID, 10) || f.Currency != "CNY" {
 		return "", "", conflict
 	}
-	raw, err := common.Marshal([]any{d, j, funding, e.ID, e.CompletedAtMs, e.StatusCode, logs, ev})
+	station, err := decimal.NewFromString(*f.StationAmount)
+	if err != nil || !station.Sub(decimal.NewFromInt(d.Expected*146).Shift(-7)).Abs().LessThan(decimal.New(1, -6)) {
+		return "", "", conflict
+	}
+	if f.RefundAmount != nil {
+		v, err := decimal.NewFromString(*f.RefundAmount)
+		if err != nil || !v.IsZero() {
+			return "", "", conflict
+		}
+	}
+	if tier && !tierAmounts(d, price, l, e) || !tier && !validAmounts(d, price, l, e) {
+		return "", "", conflict
+	}
+	ev := agencycontract.BillingEvent{
+		FinancialChargeID: j.ChargeID, UserID: userID, Endpoint: e.Path, BusinessStatus: "success", OccurredAtMS: e.CompletedAtMs,
+		StandardQuota: d.Standard, ChargedTotalQuota: d.Actual, SettlementCostQuota: d.Cost,
+		CommissionableQuota: d.Actual, TheoreticalCommissionQuota: d.Actual - d.Cost,
+		InputTokens: int64(l.PromptTokens), OutputTokens: e.OutputTokens, CacheReadTokens: e.CacheReadTokens,
+	}
+	raw, err := common.Marshal([]any{version, d, j, funding, e.ID, e.CompletedAtMs, e.StatusCode, attempt, l, ev})
 	if err != nil {
 		return "", "", err
 	}
@@ -169,6 +163,26 @@ func reviewMode(tx *gorm.DB, userID int64, connection string, d item, approval s
 		return "", "", conflict
 	}
 	return preview, t.Key, nil
+}
+
+func completeTextLog(l model.Log) bool {
+	var info struct {
+		Stream *struct {
+			Status string   `json:"status"`
+			End    string   `json:"end_reason"`
+			Error  string   `json:"end_error"`
+			Count  int      `json:"error_count"`
+			Errors []string `json:"errors"`
+		} `json:"stream_status"`
+	}
+	if common.UnmarshalJsonStr(l.Other, &info) != nil {
+		return false
+	}
+	s := info.Stream
+	if !l.IsStream {
+		return s == nil
+	}
+	return s != nil && s.Status == "ok" && s.End == "done" && s.Error == "" && s.Count == 0 && len(s.Errors) == 0
 }
 
 // Only the linear p, cr, c expressions present in the signed-off inventory

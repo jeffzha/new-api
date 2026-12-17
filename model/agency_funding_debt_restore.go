@@ -132,7 +132,7 @@ func restoreAgencyAllocationDebtTx(tx *gorm.DB, allocation AgencyFundingAllocati
 				}
 				updates := map[string]any{"version": lot.Version + 1}
 				if kind == "paid" {
-					if lot.PaidDebtRepaid < take || lot.PaidAvailable > int64(common.MaxQuota)-take {
+					if lot.PaidDebtRepaid < take || lot.PaidAvailable > int64(common.MaxWalletQuota)-take {
 						return nil, 0, 0, ErrAgencyComponentRefundProvenance
 					}
 					updates["paid_debt_repaid"], updates["paid_available"] = lot.PaidDebtRepaid-take, lot.PaidAvailable+take

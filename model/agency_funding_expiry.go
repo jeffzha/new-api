@@ -54,7 +54,7 @@ func restoreAgencyBonusTx(tx *gorm.DB, lot *AgencyFundingLot, amount int64, from
 	}
 	expired := agencyFundingLotIsExpired(*lot, now)
 	if expired {
-		if lot.BonusExpired > int64(common.MaxQuota)-amount {
+		if lot.BonusExpired > int64(common.MaxWalletQuota)-amount {
 			return false, errors.New("agency redemption expiry balance overflow")
 		}
 		lot.BonusExpired += amount
@@ -63,7 +63,7 @@ func restoreAgencyBonusTx(tx *gorm.DB, lot *AgencyFundingLot, amount int64, from
 			return false, err
 		}
 	} else {
-		if lot.BonusAvailable > int64(common.MaxQuota)-amount {
+		if lot.BonusAvailable > int64(common.MaxWalletQuota)-amount {
 			return false, errors.New("agency funding bonus balance overflow")
 		}
 		lot.BonusAvailable += amount
@@ -115,7 +115,7 @@ func expireAgencyRedemptionLotsTx(tx *gorm.DB, userID, now int64) (int64, error)
 	var expired int64
 	for i := range lots {
 		amount := lots[i].BonusAvailable
-		if amount <= 0 || lots[i].BonusExpired > int64(common.MaxQuota)-amount || expired > int64(common.MaxQuota)-amount {
+		if amount <= 0 || lots[i].BonusExpired > int64(common.MaxWalletQuota)-amount || expired > int64(common.MaxWalletQuota)-amount {
 			return 0, errors.New("agency redemption expiry balance overflow")
 		}
 		lots[i].BonusAvailable = 0
@@ -145,7 +145,7 @@ func expireAgencyRedemptionLotsTx(tx *gorm.DB, userID, now int64) (int64, error)
 			return 0, err
 		}
 	}
-	if account.NonpaidAvailable < expired || int64(user.Quota)-expired < -int64(common.MaxQuota)-1 {
+	if account.NonpaidAvailable < expired || int64(user.Quota)-expired < -int64(common.MaxWalletQuota) {
 		return 0, errors.New("agency redemption expiry balance underflow")
 	}
 	if err := tx.Model(&User{}).Where("id = ?", userID).Update("quota", gorm.Expr("quota - ?", expired)).Error; err != nil {

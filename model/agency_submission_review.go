@@ -114,9 +114,12 @@ func ReviewAgencySubmissionTx(tx *gorm.DB, d AgencySubmissionDecision, approval 
 	if err != nil || parts[0]+parts[1]+parts[2] != d.ReserveQuota {
 		return "", "", ErrAgencyChargeConflict
 	}
+	var fundingProof any
 	reason := "submission_not_generated_or_charged"
 	if absorb {
-		if d.AssumeRiskJournalID != j.ID || parts != [3]int64{0, 0, d.ReserveQuota} || a.EvidenceTrace != "upstream_status_unknown" || account.DebtQuota < d.ReserveQuota {
+		credit := parts == [3]int64{0, 0, d.ReserveQuota}
+		bonus := parts == [3]int64{0, d.ReserveQuota, 0}
+		if d.AssumeRiskJournalID != j.ID || (!credit && !bonus) || a.EvidenceTrace != "upstream_status_unknown" || (credit && account.DebtQuota < d.ReserveQuota) {
 			return "", "", ErrAgencyChargeConflict
 		}
 		var events []OpsRequestEvent
@@ -134,19 +137,41 @@ func ReviewAgencySubmissionTx(tx *gorm.DB, d AgencySubmissionDecision, approval 
 		if err := lock().Where("charge_id=?", j.ChargeID).Limit(2).Find(&allocations).Error; err != nil {
 			return "", "", err
 		}
-		if len(allocations) != 1 || allocations[0].UserID != j.UserID || allocations[0].DebtConsumed != d.ReserveQuota || allocations[0].Released != 0 || allocations[0].Reversed != 0 {
+		if len(allocations) != 1 || allocations[0].UserID != j.UserID || allocations[0].Released != 0 || allocations[0].Reversed != 0 {
 			return "", "", ErrAgencyChargeConflict
 		}
 		var debts []AgencyFundingDebt
 		if err := lock().Where("allocation_id=?", allocations[0].ID).Limit(2).Find(&debts).Error; err != nil {
 			return "", "", err
 		}
-		if len(debts) != 1 || debts[0].UserID != j.UserID || debts[0].DebtKind != "model_charge" || debts[0].OriginalQuota != d.ReserveQuota || debts[0].OutstandingQuota != d.ReserveQuota || debts[0].ReversedQuota != 0 {
+		row := allocations[0]
+		if row.SegmentNo != 0 || row.Consumed != 0 || row.Reserved != 0 || row.RevokedReservedDebt != 0 || row.RevokedNonpaid != 0 || row.NonpaidConsumed != parts[1] || row.DebtConsumed != parts[2] {
+			return "", "", ErrAgencyChargeConflict
+		}
+		if bonus {
+			// Restore only an intact grant to its original non-expiring lot. Bind
+			// the source, not the running balance shared by other reservations.
+			if len(debts) != 0 || row.LotID <= 0 {
+				return "", "", ErrAgencyChargeConflict
+			}
+			var lot AgencyFundingLot
+			if err := lock().Where("id=? AND user_id=?", row.LotID, d.UserID).Take(&lot).Error; err != nil {
+				return "", "", err
+			}
+			if agencyFundingLotIsLegacyUnknown(lot) || lot.ExpiresAt != 0 || lot.BonusExpired != 0 || lot.BonusRevoked != 0 || lot.BonusConsumed < d.ReserveQuota || lot.BonusAvailable < 0 || lot.BonusInitial > common.MaxWalletQuota || lot.BonusInitial-lot.BonusConsumed < lot.BonusAvailable {
+				return "", "", ErrAgencyChargeConflict
+			}
+			fundingProof = []any{row, lot.SourceKind, lot.SourceID, lot.BonusInitial}
+		} else if len(debts) != 1 || debts[0].UserID != j.UserID || debts[0].DebtKind != "model_charge" || debts[0].OriginalQuota != d.ReserveQuota || debts[0].OutstandingQuota != d.ReserveQuota || debts[0].ReversedQuota != 0 {
 			return "", "", ErrAgencyChargeConflict
 		}
 		reason = "platform_absorbed_submission"
 	}
-	raw, err := common.Marshal([]any{d, j, a, parts})
+	facts := []any{d, j, a, parts}
+	if fundingProof != nil {
+		facts = append(facts, fundingProof)
+	}
+	raw, err := common.Marshal(facts)
 	if err != nil {
 		return "", "", err
 	}

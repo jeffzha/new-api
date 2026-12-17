@@ -617,6 +617,97 @@ func TestUnconfirmedSubmissionCannotCollectDebt(t *testing.T) {
 			assert.Equal(t, int64(20), a.PaidAvailable)
 			require.NoError(t, tx.First(&tk, tk.Id).Error)
 			assert.Equal(t, 60, tk.RemainQuota)
+			// A separate non-expiring grant must return to its original lot, never to paid funds.
+			require.NoError(t, RecordAgencyTopup(tx, uid, "payment", "bonus-only", "payment_callback", 0, 50))
+			snap := agencycontract.PricingSnapshot{AgencyID: 7, BindingID: 9, OriginModelName: "video", CurrencyCode: "CNY", QuotaPerUnit: "500000", ExchangeRate: "7.3", SettlementBPS: 5000, SalesBPS: 8000}
+			_, err = TryReserveAgencyWalletAndTokenWithSnapshot(u.Id, tk.Id, 40, tk.Key, "bonus-hold", 40, false, &snap)
+			require.NoError(t, err)
+			require.NoError(t, FreezeAgencyTaskChargeBasis(u.Id, "bonus-hold", AgencyTaskChargeBasis{Version: AgencyTaskChargeBasisVersion, Mode: "tokens", QuotaPerUnit: 1, ModelRatio: 1, OtherMultiplier: 1}))
+			require.NoError(t, BeginAgencyTaskSubmission(u.Id, "bonus-hold", "bonus-public", "body-hash", "/v1/videos"))
+			require.NoError(t, ResolveAgencyTaskSubmissionFailure("bonus-hold", false, "upstream_status_unknown"))
+			require.NoError(t, tx.Create(&OpsRequestEvent{RequestID: "bonus-hold", UserID: u.Id, TokenID: tk.Id, TaskID: "bonus-public", ChannelID: 40, ModelName: "video", StatusCode: 500, ErrorCode: "fail_to_fetch_task"}).Error)
+			checks, err = CheckPendingAgencySubmissions(tx, 0, 1<<62)
+			require.NoError(t, err)
+			require.Len(t, checks, 1)
+			writeoff.ChargeID = "bonus-hold"
+			writeoff.AssumeRiskJournalID = checks[0].JournalID
+			writeoff.AttemptID = checks[0].AttemptID
+			hash, _, err = ReviewAgencySubmissionTx(tx, writeoff, "")
+			require.NoError(t, err)
+			require.NoError(t, tx.SavePoint("lot_changed").Error)
+			require.NoError(t, tx.Model(&AgencyFundingLot{}).Where("user_id=?", uid).Update("bonus_revoked", 1).Error)
+			_, _, err = ReviewAgencySubmissionTx(tx, writeoff, hash)
+			require.ErrorIs(t, err, ErrAgencyChargeConflict)
+			require.NoError(t, tx.RollbackTo("lot_changed").Error)
+			_, _, err = ReviewAgencySubmissionTx(tx, writeoff, hash)
+			require.NoError(t, err)
+			_, _, err = ReviewAgencySubmissionTx(tx, writeoff, hash)
+			require.ErrorIs(t, err, ErrAgencyChargeConflict)
+			require.NoError(t, tx.Where("user_id=?", uid).Take(&a).Error)
+			require.EqualValues(t, 50, a.NonpaidAvailable)
+			require.EqualValues(t, 20, a.PaidAvailable)
+			var lot AgencyFundingLot
+			require.NoError(t, tx.Where("user_id=? AND source_id=?", uid, "bonus-only").Take(&lot).Error)
+			require.EqualValues(t, 50, lot.BonusAvailable)
+			require.Zero(t, lot.BonusConsumed)
+		})
+	}
+}
+
+func TestLargeAgencyWalletSettlement(t *testing.T) {
+	for _, engine := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(engine, func(t *testing.T) {
+			db := agencyDialectDB(t, engine)
+			if db == nil {
+				t.Skip("isolated database not configured")
+			}
+			pool, err := db.DB()
+			require.NoError(t, err)
+			defer pool.Close()
+			require.NoError(t, db.AutoMigrate(&User{}, &Token{}))
+			require.NoError(t, MigrateAgency(db))
+			tx := db.Begin()
+			require.NoError(t, tx.Error)
+			defer tx.Rollback()
+			prev := DB
+			DB = tx
+			defer func() { DB = prev }()
+			const start = common.MaxQuota + 50000
+			u := User{Username: "large-wallet", Password: "fixture", BillingMode: AgencyDurableBillingMode, FundingVersion: 1, Quota: start}
+			require.NoError(t, tx.Create(&u).Error)
+			uid := int64(u.Id)
+			tk := Token{UserId: u.Id, Key: "large-credit", RemainQuota: 300}
+			require.NoError(t, tx.Create(&tk).Error)
+			require.NoError(t, tx.Create(&AgencyFundingAccount{UserID: uid, Version: 1}).Error)
+			require.NoError(t, RecordAgencyTopup(tx, uid, "payment", "opening-large", "payment_callback", 0, common.MaxQuota))
+			require.NoError(t, RecordAgencyTopup(tx, uid, "payment", "second-credit", "payment_callback", 0, 50000))
+			snap := agencycontract.PricingSnapshot{AgencyID: 7, BindingID: 9, OriginModelName: "chat", CurrencyCode: "CNY", QuotaPerUnit: "500000", ExchangeRate: "7.3", SettlementBPS: 5000, SalesBPS: 8000}
+			total := 0
+			for _, cost := range []int{10, 60, 0} {
+				charge := "large-" + strconv.Itoa(cost)
+				_, err = TryReserveAgencyWalletAndTokenWithSnapshot(u.Id, tk.Id, 40, tk.Key, charge, 40, false, &snap)
+				require.NoError(t, err)
+				status := "success"
+				if cost == 0 {
+					status = "cancelled"
+				}
+				event := agencycontract.BillingEvent{UserID: uid, FinancialChargeID: charge, BusinessStatus: status, ChargedTotalQuota: int64(cost)}
+				for i := 0; i < 2; i++ {
+					_, err = AgencyCommitWalletCharge(event, tk.Key)
+					require.NoError(t, err)
+				}
+				total += cost
+				var a AgencyFundingAccount
+				require.NoError(t, tx.Where("user_id=?", uid).Take(&a).Error)
+				require.NoError(t, tx.First(&u, u.Id).Error)
+				require.NoError(t, tx.First(&tk, tk.Id).Error)
+				require.EqualValues(t, start-total, a.NonpaidAvailable)
+				require.Equal(t, start-total, u.Quota)
+				require.Equal(t, 300-total, tk.RemainQuota)
+			}
+			require.Error(t, AdjustAgencyChargeTx(tx, u.Id, 1, "unsafe", common.MaxQuota+1))
+			require.NoError(t, tx.Model(&u).Update("quota", common.MaxWalletQuota).Error)
+			require.Error(t, AdjustAgencyChargeTx(tx, u.Id, -1, "large-10", 9))
 		})
 	}
 }

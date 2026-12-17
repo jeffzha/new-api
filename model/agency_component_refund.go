@@ -265,7 +265,7 @@ func AgencyRefundWalletChargeTx(tx *gorm.DB, input AgencyComponentRefundInput, t
 	debtDelta += paidRepaid + nonpaidRepaid
 	expiredNonpaid := debtRestoration.ExpiredDebtNonpaid + debtRestoration.ExpiredDirectNonpaid
 	walletRefund := refundDelta - expiredNonpaid
-	if walletRefund < 0 || int64(user.Quota) > int64(common.MaxQuota)-walletRefund || before.PaidAvailable > int64(common.MaxQuota)-paidDelta || before.NonpaidAvailable > int64(common.MaxQuota)-nonpaidDelta {
+	if walletRefund < 0 || int64(user.Quota) > int64(common.MaxWalletQuota)-walletRefund || before.PaidAvailable > int64(common.MaxWalletQuota)-paidDelta || before.NonpaidAvailable > int64(common.MaxWalletQuota)-nonpaidDelta {
 		return agencycontract.BillingEvent{}, ErrAgencyFundingUnavailable
 	}
 	if int64(user.Quota) != before.PaidAvailable+before.NonpaidAvailable-before.DebtQuota {
@@ -401,7 +401,7 @@ func restoreAgencyComponentSourcesTx(tx *gorm.DB, journal AgencyBillingJournal, 
 				return err
 			}
 			if lot.UserID != journal.UserID || lot.PaidConsumed < delta[0] || lot.BonusConsumed < delta[1] ||
-				lot.PaidAvailable > int64(common.MaxQuota)-delta[0] {
+				lot.PaidAvailable > int64(common.MaxWalletQuota)-delta[0] {
 				return ErrAgencyComponentRefundProvenance
 			}
 			if delta[0] > 0 {

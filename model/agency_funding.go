@@ -69,30 +69,18 @@ func adjustAgencyChargeTxWithRule(tx *gorm.DB, userID, delta int, chargeID strin
 	if user.BillingMode == AgencyProvisioningBillingMode {
 		return ErrAgencyProvisioning
 	}
-	if delta > 0 && targetQuota < 0 {
+	// A single charge is bounded separately from the aggregate wallet. Check
+	// both operands before subtracting so even a malformed delta cannot wrap.
+	if delta > 0 && (targetQuota < 0 || targetQuota > common.MaxQuota) {
 		return ErrAgencyFundingUnavailable
 	}
-	// Keep the int32 wallet column bounded even when a provider reports a
-	// malformed settlement amount.
-	delta64 := int64(delta)
-	var targetWallet int64
-	if delta64 > 0 {
-		if delta64 > int64(user.Quota)+int64(common.MaxQuota)+1 {
-			return errors.New("agency user quota arithmetic overflow")
-		}
-		targetWallet = int64(user.Quota) - delta64
-	} else {
-		if delta64 == -int64(^uint64(0)>>1)-1 {
-			return errors.New("agency user quota arithmetic overflow")
-		}
-		increase := -delta64
-		if increase > int64(common.MaxQuota)-int64(user.Quota) {
-			return errors.New("agency user quota arithmetic overflow")
-		}
-		targetWallet = int64(user.Quota) + increase
-	}
-	if targetWallet > int64(common.MaxQuota) || targetWallet < -int64(common.MaxQuota)-1 {
+	wallet, change := int64(user.Quota), int64(delta)
+	if wallet < -common.MaxWalletQuota || wallet > common.MaxWalletQuota || change < -common.MaxQuota || change > common.MaxQuota {
 		return errors.New("agency user quota arithmetic overflow")
+	}
+	targetWallet := wallet - change
+	if targetWallet > common.MaxWalletQuota || targetWallet < -common.MaxWalletQuota {
+		return ErrWalletQuotaLimitExceeded
 	}
 	if user.BillingMode != AgencyDurableBillingMode {
 		return tx.Model(&User{}).Where("id = ?", userID).Update("quota", targetWallet).Error
@@ -984,11 +972,14 @@ func ReleaseUserQuotaAndAgencyTx(tx *gorm.DB, userID, amount int, chargeID strin
 		return 0, ErrAgencyFundingUnavailable
 	}
 	var user User
-	if err := AgencyLockForUpdate(tx).Select("id, billing_mode").First(&user, userID).Error; err != nil {
+	if err := AgencyLockForUpdate(tx).Select("id, quota, billing_mode").First(&user, userID).Error; err != nil {
 		return 0, err
 	}
 	if user.BillingMode == AgencyProvisioningBillingMode {
 		return 0, ErrAgencyProvisioning
+	}
+	if int64(amount) > common.MaxQuota || int64(user.Quota) > common.MaxWalletQuota-int64(amount) || int64(user.Quota) < -common.MaxWalletQuota {
+		return 0, ErrWalletQuotaLimitExceeded
 	}
 	if user.BillingMode != AgencyDurableBillingMode || amount == 0 {
 		if err := tx.Model(&User{}).Where("id = ?", userID).Update("quota", gorm.Expr("quota + ?", amount)).Error; err != nil {

@@ -176,6 +176,8 @@ func (w *Worker) recentRefund(ctx context.Context, at time.Time) (*model.Log, *m
 		Stage     string `json:"settlement_stage"`
 		Reason    string `json:"reason"`
 		Request   string `json:"request_id"`
+		Original  string `json:"original_request_id"`
+		Review    string `json:"review_sha256"`
 		Direction string `json:"quota_direction"`
 	}
 	var credits []model.Log
@@ -186,7 +188,12 @@ func (w *Worker) recentRefund(ctx context.Context, at time.Time) (*model.Log, *m
 		if common.UnmarshalJsonStr(r.Other, &m) != nil || m.Scope != w.Config.Scope {
 			continue
 		}
-		if m.Reason == "text_cache_price_correction" && m.Direction == model.LogQuotaCredit && r.Quota > 0 && r.RequestId != "" && r.RequestId == m.Request && r.UserId > 0 {
+		credit := m.Reason == "text_cache_price_correction"
+		if m.Reason == "provider_statement_v1" && m.Original == r.RequestId && len(m.Review) == 2*sha256.Size {
+			_, err := hex.DecodeString(m.Review)
+			credit = err == nil
+		}
+		if credit && m.Direction == model.LogQuotaCredit && r.Quota > 0 && r.RequestId != "" && r.RequestId == m.Request && r.UserId > 0 {
 			credits = append(credits, r)
 		}
 		if m.Task != "" && m.Stage == "settle" {
@@ -240,7 +247,7 @@ func (w *Worker) recentRefund(ctx context.Context, at time.Time) (*model.Log, *m
 	return w.recentCredit(db, logs, credits)
 }
 
-// Cache credits carry the original request ID. Use the existing shared
+// Cache and reviewed provider credits carry the original request ID. Use the existing shared
 // recovery budget; the local log only selects which OPS receipt to re-read.
 func (w *Worker) recentCredit(db, logs *gorm.DB, credits []model.Log) (*model.Log, *model.OpsFee, error) {
 	if len(credits) == 0 {

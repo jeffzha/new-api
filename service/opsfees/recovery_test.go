@@ -330,6 +330,24 @@ func TestMissingReceiptRecoveryAcrossDialects(t *testing.T) {
 			bad.StationAmount = &wrong
 			require.False(t, advancesPartialRefund(old, bad))
 			require.Zero(t, refreshRecoveredReceipt(db, old, &fee).RowsAffected, "stale receipt cannot win a race")
+			// A provider reversal can also arrive after the incremental feed passed
+			// the original. Wrongly linked credits must not select another receipt.
+			for _, rid := range []string{"bad-link", "provider-credit"} {
+				linked := "provider-credit"
+				review := strings.Repeat("a1", 32)
+				meta := `{"reason":"provider_statement_v1","quota_direction":"credit","request_id":"` + rid + `","original_request_id":"` + linked + `","review_sha256":"` + review + `"}`
+				require.NoError(t, db.Create(&model.OpsFee{Connection: "missing", RequestID: rid, UserID: "15", Model: "sample", Currency: "CNY", Status: "available", Amount: &net, StationAmount: &net, ChargedAt: now.Add(-time.Hour).UTC().Format(time.RFC3339), FetchedAt: now.Unix() - 400}).Error)
+				require.NoError(t, db.Create(&model.Log{Type: model.LogTypeConsume, UserId: 15, ModelName: "sample", RequestId: rid, CreatedAt: now.Add(-10 * 24 * time.Hour).Unix(), Other: `{}`}).Error)
+				require.NoError(t, db.Create(&model.Log{Type: model.LogTypeRefund, UserId: 15, ModelName: "sample", RequestId: rid, Quota: 85616, CreatedAt: now.Unix(), Other: meta}).Error)
+			}
+			n = len(calls)
+			now = now.Add(90 * time.Second)
+			require.NoError(t, blue.RecoverMissing(context.Background()))
+			require.NoError(t, green.RecoverMissing(context.Background()))
+			require.Equal(t, []string{"provider-credit"}, calls[n:])
+			fee = model.OpsFee{}
+			require.NoError(t, db.First(&fee, "connection=? AND request_id=?", "missing", "provider-credit").Error)
+			require.True(t, fee.FullyRefunded())
 			var state model.OpsFeeSync
 			require.NoError(t, db.First(&state, "connection = ?", "missing").Error)
 			assert.Equal(t, "normal-feed-unchanged", state.Cursor)

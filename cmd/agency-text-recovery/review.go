@@ -17,6 +17,7 @@ import (
 // Values are independently recomputed offline using the original expression,
 // matched tier, token counts and frozen BPS. Reject drift at the transaction.
 type item struct {
+	Receipt                                                        *model.ProviderStatement `json:"receipt,omitempty"`
 	Journal, Token, Log, Reserve, Expected, Actual, Standard, Cost int64
 	ChargeHash                                                     string `json:"charge_hash"`
 	Backup                                                         string

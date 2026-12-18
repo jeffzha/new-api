@@ -132,6 +132,7 @@ func runWorker(ctx context.Context, client *http.Client, owner string) {
 		}
 	}()
 	var lastSchedule, lastNotify, lastRetention int64 = -1, -1, -1
+	covered := make(map[string]int64)
 	for ctx.Err() == nil {
 		// Finish any operation already in flight on shutdown. The cycle deadline
 		// is shorter than the executor lease and the queue's submission lease.
@@ -148,7 +149,7 @@ func runWorker(ctx context.Context, client *http.Client, owner string) {
 			now := time.Now().Unix()
 			if now/15 != lastSchedule {
 				lastSchedule = now / 15
-				schedule(cycle, now)
+				schedule(cycle, now, covered)
 			}
 			if ctx.Err() == nil {
 				if err := work(cycle, client, time.Now().Unix()); err != nil && cycle.Err() == nil {
@@ -200,7 +201,7 @@ func expireEvidence(db *gorm.DB, now int64) error {
 	return nil
 }
 
-func schedule(ctx context.Context, now int64) {
+func schedule(ctx context.Context, now int64, covered map[string]int64) {
 	// The legacy all-channel job has its own billing and no per-model exclusion.
 	// Do not run another automatic generator while it covers enabled channels.
 	db := model.DB.WithContext(ctx)
@@ -220,11 +221,19 @@ func schedule(ctx context.Context, now int64) {
 		return
 	}
 	type scheduledProbe struct {
-		selection Selection
-		slot      int64
-		due       int64
+		window probeWindow
+		slot   int64
+		due    int64
+	}
+	// Cache only successes, never misses. Re-evaluate the interval on every tick.
+	for key, at := range covered {
+		if at <= now-7*daySeconds {
+			delete(covered, key)
+		}
 	}
 	var pending []scheduledProbe
+	var windows []probeWindow
+	hour := time.Unix(now, 0).In(cst).Hour()
 	for _, t := range targets {
 		if t.Paused || ctx.Err() != nil {
 			continue
@@ -232,6 +241,9 @@ func schedule(ctx context.Context, now int64) {
 		for _, ep := range t.Endpoints {
 			r, _, err := effectiveRule(db, t, ep)
 			if err != nil || !r.Enabled {
+				continue
+			}
+			if at := covered[overviewKey(t, ep)]; at > now-int64(r.IntervalSeconds) && at <= now {
 				continue
 			}
 			p, err := readTemplate(db, t, ep)
@@ -255,8 +267,18 @@ func schedule(ctx context.Context, now int64) {
 					continue
 				}
 			}
-			pending = append(pending, scheduledProbe{selection: Selection{Channel: t.ChannelID, Model: t.Model, Endpoint: ep}, slot: slot, due: due})
+			if hour < r.StartHour || hour >= r.EndHour {
+				continue
+			}
+			w := probeWindow{t, ep, int64(r.IntervalSeconds)}
+			windows = append(windows, w)
+			pending = append(pending, scheduledProbe{window: w, slot: slot, due: due})
 		}
+	}
+	successes, err := userSuccesses(db, windows, now)
+	if err != nil {
+		common.SysError("model health could not check user successes before scheduling")
+		return
 	}
 	// Budget and concurrency deferrals keep their original deadlines. A fixed
 	// channel order must not let newer probes repeatedly overtake overdue media.
@@ -265,7 +287,13 @@ func schedule(ctx context.Context, now int64) {
 		if ctx.Err() != nil {
 			return
 		}
-		_, _ = admit(ctx, probe.selection, "scheduled", "", 0, probe.slot)
+		t, ep := probe.window.target, probe.window.endpoint
+		key := overviewKey(t, ep)
+		if at := successes[key]; at > 0 {
+			covered[key] = at
+			continue
+		}
+		_, _ = admit(ctx, Selection{Channel: t.ChannelID, Model: t.Model, Endpoint: ep}, "scheduled", "", 0, probe.slot)
 	}
 }
 
@@ -287,12 +315,33 @@ func claim(ctx context.Context, now int64) (model.ModelHealthRun, error) {
 			if err != nil {
 				return err
 			}
-			overBudget := run.ReservationMicro > b.Run || run.TokenBudget > b.ChannelTPM
-			if b.Cycle {
-				target, err := findTarget(tx, run.ChannelID, run.ModelName, run.Endpoint)
+			var target Target
+			if b.Cycle || run.Source == "scheduled" {
+				target, err = findTarget(tx, run.ChannelID, run.ModelName, run.Endpoint)
 				if err != nil && !IsValidation(err) {
 					return err
 				}
+			}
+			// A user may have completed a request while this probe waited for capacity.
+			if run.Source == "scheduled" && err == nil && target.Upstream == run.UpstreamModel {
+				rule, _, err := effectiveRule(tx, target, run.Endpoint)
+				if err != nil {
+					return err
+				}
+				covered, err := userSuccesses(tx, []probeWindow{{target, run.Endpoint, int64(rule.IntervalSeconds)}}, now)
+				if err != nil {
+					return err
+				}
+				if len(covered) > 0 {
+					if err := tx.Model(&run).Updates(map[string]any{"state": "skipped", "stage": "queue", "reason": "user_success_in_cycle", "actual_micro": 0, "finished_at": now}).Error; err != nil {
+						return err
+					}
+					run = model.ModelHealthRun{}
+					return nil
+				}
+			}
+			overBudget := run.ReservationMicro > b.Run || run.TokenBudget > b.ChannelTPM
+			if b.Cycle {
 				if IsValidation(err) {
 					overBudget = true
 				} else {

@@ -29,6 +29,7 @@ import {
 } from '@/components/ui/sheet'
 import { TableScrollArea } from '@/components/ui/table-scroll-area'
 import { CompactDateTimeRangePicker } from '@/features/usage-logs/components/compact-date-time-range-picker'
+import { toIntlLocale } from '@/i18n/languages'
 import dayjs from '@/lib/dayjs'
 
 import {
@@ -76,6 +77,45 @@ const timePresets = [
     },
   },
 ]
+
+const cycleUnits = [
+  [86400, 'day'],
+  [3600, 'hour'],
+  [60, 'minute'],
+] as const
+
+function LastDetection({ details }: { details: Endpoint[] }) {
+  const { t, i18n } = useTranslation()
+  const last = Math.max(0, ...details.map((ep) => ep.last_probe))
+  const covered = details.filter((ep) => ep.covered_by_user_at)
+  if (!covered.length) return when(last)
+
+  return (
+    <div className='grid justify-items-start gap-1'>
+      {covered.map((ep) => {
+        const seconds = ep.coverage_seconds
+        if (!seconds) return null
+        const [divisor, unit] = cycleUnits.find(
+          ([size]) => seconds % size === 0
+        ) ?? [1, 'second']
+        const period = new Intl.NumberFormat(toIntlLocale(i18n.language), {
+          style: 'unit',
+          unit,
+          unitDisplay: 'long',
+        }).format(seconds / divisor)
+        return (
+          <Badge key={ep.name} variant='secondary' className='h-auto py-1'>
+            {details.length > 1 && <span className='font-mono'>{ep.name}</span>}
+            {t('User success in the last {{period}}', { period })}
+          </Badge>
+        )
+      })}
+      {last > 0 && (
+        <span className='text-muted-foreground text-xs'>{when(last)}</span>
+      )}
+    </div>
+  )
+}
 
 export function HealthOverview(props: {
   access: Access
@@ -399,10 +439,7 @@ export function HealthOverview(props: {
                     {
                       id: 'probe',
                       header: t('Last detection success'),
-                      cell: (r) =>
-                        when(
-                          Math.max(0, ...r.details.map((ep) => ep.last_probe))
-                        ),
+                      cell: (r) => <LastDetection details={r.details} />,
                     },
                     {
                       id: 'user',
@@ -498,6 +535,17 @@ export function HealthOverview(props: {
                 )}
                 {detail.run && <Status state={detail.run.state} />}
               </div>
+              {detail.covered_by_user_at && (
+                <p className='text-muted-foreground text-sm'>
+                  {t(
+                    'User call succeeded at {{time}}. Automatic detection is skipped for this cycle.',
+                    {
+                      time: when(detail.covered_by_user_at),
+                      interpolation: { escapeValue: false },
+                    }
+                  )}
+                </p>
+              )}
               <dl className='grid grid-cols-2 gap-3 text-sm'>
                 <div>
                   <dt className='text-muted-foreground'>

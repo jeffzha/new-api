@@ -409,12 +409,7 @@ func mediaScheduledAt(db *gorm.DB, t Target, endpoint string, r Rule, now int64)
 	if err != nil {
 		return 0, err
 	}
-	due = max(now, due)
-	day := dayStart(due)
-	if due >= day+int64(r.EndHour)*3600 {
-		day += daySeconds
-	}
-	return max(due, day+int64(r.StartHour)*3600), nil
+	return mediaWindowAt(max(now, due), r), nil
 }
 
 // Preserve the original deadline so overdue targets can be served oldest first.
@@ -449,11 +444,15 @@ func mediaDueAt(db *gorm.DB, t Target, endpoint string, r Rule, now int64) (int6
 	} else {
 		due = anchor + int64(r.IntervalSeconds)
 	}
+	return mediaWindowAt(due, r), nil
+}
+
+func mediaWindowAt(due int64, r Rule) int64 {
 	day := dayStart(due)
 	if due >= day+int64(r.EndHour)*3600 {
 		day += daySeconds
 	}
-	return max(due, day+int64(r.StartHour)*3600), nil
+	return max(due, day+int64(r.StartHour)*3600)
 }
 
 func Enqueue(ctx context.Context, s Selection, binding string, confirmed int64) (model.ModelHealthRun, error) {

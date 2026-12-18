@@ -113,7 +113,7 @@ func loadOverviewSnapshot(db *gorm.DB, targets []Target, f Filter) (*overviewSna
 	}
 	// Window limits apply to each source/endpoint, never to the whole catalogue.
 	eventColumns := "id, request_id, channel_id, model_name, upstream_model_name, path, method, endpoint_type, occurred_at_ms, completed_at_ms, duration_ms, status_code, upstream_status_code, success, business_limited, error_code, task_id, user_id, channel_key_index"
-	ranked := db.Model(&model.OpsRequestEvent{}).Select(eventColumns+", ROW_NUMBER() OVER (PARTITION BY channel_id, model_name, upstream_model_name, path, method, endpoint_type ORDER BY occurred_at_ms DESC, id DESC) AS evidence_rank").Where("channel_id IN ? AND occurred_at_ms >= ? AND occurred_at_ms < ?", channels, f.From*1000, f.To*1000)
+	ranked := userEvents(db).Select(eventColumns+", ROW_NUMBER() OVER (PARTITION BY channel_id, model_name, upstream_model_name, path, method, endpoint_type ORDER BY occurred_at_ms DESC, id DESC) AS evidence_rank").Where("channel_id IN ? AND occurred_at_ms >= ? AND occurred_at_ms < ?", channels, f.From*1000, f.To*1000)
 	var events []model.OpsRequestEvent
 	if err := db.Table("(?) AS ranked_events", ranked).Where("evidence_rank <= 60").Order("occurred_at_ms DESC, id DESC").Find(&events).Error; err != nil {
 		return nil, err
@@ -133,7 +133,7 @@ func loadOverviewSnapshot(db *gorm.DB, targets []Target, f Filter) (*overviewSna
 		N int
 	}
 	columns := "channel_id, model_name, upstream_model_name, path, method, endpoint_type, success, business_limited, status_code, upstream_status_code, task_id, user_id"
-	if err := db.Model(&model.OpsRequestEvent{}).Select(columns+", COUNT(*) AS n").Where("channel_id IN ? AND occurred_at_ms >= ? AND occurred_at_ms < ?", channels, f.From*1000, f.To*1000).Group(columns).Scan(&groups).Error; err != nil {
+	if err := userEvents(db).Select(columns+", COUNT(*) AS n").Where("channel_id IN ? AND occurred_at_ms >= ? AND occurred_at_ms < ?", channels, f.From*1000, f.To*1000).Group(columns).Scan(&groups).Error; err != nil {
 		return nil, err
 	}
 	for _, g := range groups {

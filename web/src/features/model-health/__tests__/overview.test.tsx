@@ -384,6 +384,52 @@ function blockingDetectionFixture(state: string, rules = true) {
   return { run, data, access }
 }
 
+it('labels only the covered endpoint and keeps real probe history and manual detection', async () => {
+  const { data, access } = blockingDetectionFixture('abnormal')
+  const details = data.rows[0].details
+  const last = 1796100000
+  const userAt = last + 300
+  details.push({ ...details[0], name: 'claude' })
+  details[0] = {
+    ...details[0],
+    last_probe: last,
+    last_probe_source: 'manual',
+    covered_by_user_at: userAt,
+    coverage_seconds: 7 * 86400,
+    next_at: userAt + 7 * 86400,
+  }
+  api.defaults.adapter = async (config) => ({
+    data: { success: true, data },
+    status: 200,
+    statusText: 'OK',
+    headers: {},
+    config,
+  })
+  const client = new QueryClient()
+  clients.push(client)
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={client}>
+      <HealthOverview access={access} onRules={vi.fn()} />
+    </QueryClientProvider>
+  )
+  const row = await screen.findByRole('row', { name: /kimi-k3/ })
+  const badge = within(row).getByText('User success in the last 7 days')
+  expect(badge).toHaveTextContent('openai')
+  expect(badge).not.toHaveTextContent('claude')
+  expect(
+    within(row).getByText(new Date(last * 1000).toLocaleString())
+  ).toBeVisible()
+  expect(
+    within(row).getByRole('button', { name: 'Run detection' })
+  ).toBeEnabled()
+  await user.click(within(row).getByRole('button', { name: /openai/ }))
+  const sheet = await screen.findByRole('dialog')
+  expect(
+    within(sheet).getByText(/Automatic detection is skipped/)
+  ).toHaveTextContent(new Date(userAt * 1000).toLocaleString())
+})
+
 it('verifies the exact blocking record beside the warning and refreshes readiness without rerunning detection', async () => {
   const { run, data, access } = blockingDetectionFixture('uncertain')
   const posted: { url: string; data: unknown }[] = []

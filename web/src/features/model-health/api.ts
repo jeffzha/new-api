@@ -35,6 +35,8 @@ export type Endpoint = {
   configured: boolean
   template_state?: 'missing' | 'draft' | 'ready'
   next_at: number
+  covered_by_user_at?: number
+  coverage_seconds?: number
   run?: Run
   last_user: number
   last_probe: number

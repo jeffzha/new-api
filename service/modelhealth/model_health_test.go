@@ -42,7 +42,7 @@ func healthDB(t *testing.T) *gorm.DB {
 	}
 	old := model.DB
 	model.DB = db
-	models := []any{&model.ModelHealthDelivery{}, &model.ModelHealthRun{}, &model.ModelHealthConfig{}, &model.OpsRequestEvent{}, &model.OpsUpstreamAttempt{}, &model.Task{}, &model.Channel{}, &model.Option{}, &model.TaskPlugin{}, &model.Model{}}
+	models := []any{&model.ModelHealthDelivery{}, &model.ModelHealthRun{}, &model.ModelHealthConfig{}, &model.OpsRequestEvent{}, &model.OpsUpstreamAttempt{}, &model.Task{}, &model.Channel{}, &model.Option{}, &model.TaskPlugin{}, &model.Model{}, &model.Token{}}
 	for _, m := range models {
 		if db.Migrator().HasTable(m) {
 			t.Fatal("model health integration tests require an empty, dedicated database")
@@ -323,6 +323,167 @@ func TestDetectionRuleCadence(t *testing.T) {
 	assert.Equal(t, old, textPlan.Rule)
 }
 
+func TestUserSuccessCoversOnlyCompletedVideoOnSameChannel(t *testing.T) {
+	db := healthDB(t)
+	migrateHealth(t, db)
+	ctx := t.Context()
+	sel, plan := seedHealth(t, db, "video")
+	other, _ := seedHealth(t, db, "video")
+	r := recommendedRule("video")
+	r.Enabled = true
+	require.NoError(t, SaveRule(ctx, "video", Selection{}, r))
+	now := time.Now().Unix()
+	finished := now - 6*daySeconds
+	for _, s := range []Selection{sel, other} {
+		target, err := findTarget(db, s.Channel, s.Model, s.Endpoint)
+		require.NoError(t, err)
+		require.NoError(t, model.SaveModelHealthConfig(db, "s-"+hash(target.ID, s.Endpoint)[:62], "media-schedule", now-60))
+		event := model.OpsRequestEvent{RequestID: fmt.Sprintf("submit-%d", s.Channel), ChannelID: s.Channel, UserID: 42,
+			ModelName: s.Model, UpstreamModelName: s.Model, Method: "POST", Path: "/v1/videos", EndpointType: "video_submit",
+			OccurredAtMs: (finished - 60) * 1000, CompletedAtMs: (finished - 58) * 1000, TaskID: fmt.Sprintf("task-%d", s.Channel), Success: true}
+		require.NoError(t, db.Create(&event).Error)
+		task := model.Task{UserId: event.UserID, ChannelId: s.Channel, TaskID: event.TaskID, Status: model.TaskStatusSuccess, FinishTime: finished,
+			Properties: model.Properties{OriginModelName: s.Model, UpstreamModelName: s.Model}}
+		if s == other {
+			task.Status = model.TaskStatusFailure
+		}
+		require.NoError(t, db.Create(&task).Error)
+	}
+	// Only the failed channel needs a probe. The earlier success is outside
+	// the default 24-hour chart and must not be added to either series.
+	covered := make(map[string]int64)
+	schedule(ctx, now, covered)
+	view, err := List(ctx, Filter{Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, view.Rows, 2)
+	first := view.Rows[0].Details[0]
+	assert.Equal(t, finished, first.CoveredByUserAt)
+	assert.EqualValues(t, 7*daySeconds, first.CoverageSeconds)
+	assert.Equal(t, finished+7*daySeconds, first.NextAt)
+	assert.Zero(t, first.LastUser)
+	assert.Zero(t, first.LastProbe)
+	assert.Zero(t, view.Outcomes)
+	assert.Nil(t, first.Run)
+	assert.Zero(t, view.Rows[1].Details[0].CoveredByUserAt)
+	require.NotNil(t, view.Rows[1].Details[0].Run)
+	assert.Equal(t, "queued", view.Rows[1].Details[0].Run.State)
+	// A real completion during the queue wait releases the reservation before submission.
+	require.NoError(t, db.Model(&model.Task{}).Where("channel_id = ?", other.Channel).Updates(map[string]any{"status": model.TaskStatusSuccess, "finish_time": now}).Error)
+	run, err := claim(ctx, now)
+	require.NoError(t, err)
+	assert.Zero(t, run.ID)
+	var skipped model.ModelHealthRun
+	require.NoError(t, db.First(&skipped).Error)
+	assert.Equal(t, "skipped", skipped.State)
+	assert.Equal(t, "user_success_in_cycle", skipped.Reason)
+	assert.Zero(t, skipped.StartedAt)
+	spent, err := spend(db, dayStart(now))
+	require.NoError(t, err)
+	assert.Zero(t, spent)
+	manual, err := Enqueue(ctx, sel, plan.Revision, plan.Template.MaxMicro)
+	require.NoError(t, err)
+	run, err = claim(ctx, now)
+	require.NoError(t, err)
+	assert.Equal(t, manual.ID, run.ID)
+	assert.Equal(t, "submitting", run.State)
+}
+
+func TestShorterMediaRuleExpiresCachedUserSuccess(t *testing.T) {
+	db := healthDB(t)
+	migrateHealth(t, db)
+	ctx := t.Context()
+	sel, _ := seedHealth(t, db, "video")
+	target, err := findTarget(db, sel.Channel, sel.Model, sel.Endpoint)
+	require.NoError(t, err)
+	now := time.Now().Unix()
+	r := recommendedRule("video")
+	r.Enabled = true
+	require.NoError(t, SaveRule(ctx, "video", Selection{}, r))
+	require.NoError(t, model.SaveModelHealthConfig(db, "s-"+hash(target.ID, sel.Endpoint)[:62], "media-schedule", now-60))
+	require.NoError(t, db.Create(&model.OpsRequestEvent{RequestID: "success", UserID: 8, ChannelID: sel.Channel, ModelName: sel.Model, UpstreamModelName: sel.Model,
+		EndpointType: "video_submit", Method: "POST", Path: "/v1/videos", TaskID: "completed", Success: true, OccurredAtMs: (now - 8*daySeconds) * 1000}).Error)
+	require.NoError(t, db.Create(&model.Task{TaskID: "completed", UserId: 8, ChannelId: sel.Channel, Status: model.TaskStatusSuccess, FinishTime: now - 6*daySeconds,
+		Properties: model.Properties{OriginModelName: sel.Model, UpstreamModelName: sel.Model}}).Error)
+	covered := make(map[string]int64)
+	schedule(ctx, now, covered)
+	var n int64
+	require.NoError(t, db.Model(&model.ModelHealthRun{}).Count(&n).Error)
+	assert.Zero(t, n)
+	r.IntervalSeconds = 4 * daySeconds
+	require.NoError(t, SaveRule(ctx, "model", sel, r))
+	schedule(ctx, now, covered)
+	run, err := claim(ctx, now)
+	require.NoError(t, err)
+	assert.Equal(t, "scheduled", run.Source)
+	assert.Equal(t, "submitting", run.State)
+}
+
+func TestUserSuccessUsesRollingRuleNotLastSampleOrProbe(t *testing.T) {
+	db := healthDB(t)
+	migrateHealth(t, db)
+	ctx := t.Context()
+	sel, _ := seedHealth(t, db, "text")
+	target, err := findTarget(db, sel.Channel, sel.Model, sel.Endpoint)
+	require.NoError(t, err)
+	r := recommendedRule("llm")
+	r.Enabled, r.PerCycle, r.PerDay = true, 3, 3
+	require.NoError(t, SaveRule(ctx, "model", sel, r))
+	now := time.Now().Unix()
+	at := now - 20*3600
+	probe := model.Token{UserId: 9, Name: "model-health/fixture"}
+	require.NoError(t, db.Create(&probe).Error)
+	require.NoError(t, db.Create(&model.ModelHealthRun{Target: target.ID, Source: "manual", RequestID: "probe", State: "succeeded", CreatedAt: now - 1}).Error)
+	base := model.OpsRequestEvent{ChannelID: sel.Channel, UserID: 9, ModelName: sel.Model, UpstreamModelName: sel.Model, Method: "POST", Path: "/v1/chat/completions", OccurredAtMs: now * 1000, CompletedAtMs: now * 1000, Success: true}
+	for _, key := range []string{"probe", "token", "internal", "mapping", "endpoint", "future", "limited", "expired", "pending"} {
+		e := base
+		e.RequestID = key
+		switch key {
+		case "token":
+			e.TokenID = probe.Id
+		case "internal":
+			e.UserID = 0
+		case "mapping":
+			e.UpstreamModelName = "other"
+		case "endpoint":
+			e.Path = "/v1/responses"
+		case "future":
+			e.CompletedAtMs += 10000
+		case "limited":
+			e.BusinessLimited = true
+		case "expired":
+			e.OccurredAtMs, e.CompletedAtMs = (now-daySeconds)*1000, (now-daySeconds)*1000
+		case "pending":
+			e.TaskID = "not-completed"
+		}
+		require.NoError(t, db.Create(&e).Error)
+	}
+	windows := []probeWindow{{target, sel.Endpoint, daySeconds}}
+	covered, err := userSuccesses(db, windows, now)
+	require.NoError(t, err)
+	assert.Empty(t, covered)
+	e := base
+	e.RequestID, e.OccurredAtMs, e.CompletedAtMs = "customer", at*1000, at*1000
+	require.NoError(t, db.Create(&e).Error)
+	var failures []model.OpsRequestEvent
+	for i := range 61 {
+		e := base
+		e.RequestID, e.Success, e.StatusCode = fmt.Sprintf("failed-%d", i), false, 502
+		failures = append(failures, e)
+	}
+	require.NoError(t, db.Create(&failures).Error)
+	view, err := List(ctx, Filter{Endpoint: sel.Endpoint, Limit: 1})
+	require.NoError(t, err)
+	require.Len(t, view.Rows, 1)
+	ep := view.Rows[0].Details[0]
+	assert.Equal(t, at, ep.CoveredByUserAt)
+	assert.Equal(t, "abnormal", ep.State)
+	assert.GreaterOrEqual(t, ep.NextAt, at+daySeconds)
+	windows[0].interval = now - at
+	covered, err = userSuccesses(db, windows, now)
+	require.NoError(t, err)
+	assert.Empty(t, covered, "the exact expiry second is eligible for a probe")
+}
+
 func TestMediaScheduleWaitsFullIntervalAfterLastProbe(t *testing.T) {
 	db := healthDB(t)
 	migrateHealth(t, db)
@@ -341,7 +502,8 @@ func TestMediaScheduleWaitsFullIntervalAfterLastProbe(t *testing.T) {
 		Source: "manual", State: "succeeded", CreatedAt: start - 180, StartedAt: start,
 		ActualMicro: common.GetPointer(int64(1)),
 	}).Error)
-	schedule(ctx, now)
+	covered := make(map[string]int64)
+	schedule(ctx, now, covered)
 	var queued int64
 	query := func() *gorm.DB {
 		return db.Model(&model.ModelHealthRun{}).Where("target = ? AND source = ? AND state = ?", target.ID, "scheduled", "queued")
@@ -352,12 +514,12 @@ func TestMediaScheduleWaitsFullIntervalAfterLastProbe(t *testing.T) {
 	t.Setenv("CHANNEL_TEST_ENABLED", "")
 	t.Setenv("CHANNEL_TEST_FREQUENCY", "")
 	require.NoError(t, db.Create(&model.Option{Key: "monitor_setting.auto_test_channel_enabled", Value: "true"}).Error)
-	schedule(ctx, now)
+	schedule(ctx, now, covered)
 	require.NoError(t, query().Count(&queued).Error)
 	assert.Zero(t, queued, "the legacy all-channel scheduler covers this target")
 	require.NoError(t, db.Create(&model.Option{Key: "monitor_setting.channel_test_mode", Value: "auto_ban_only"}).Error)
-	schedule(ctx, now)
-	schedule(ctx, now)
+	schedule(ctx, now, covered)
+	schedule(ctx, now, covered)
 	require.NoError(t, query().Count(&queued).Error)
 	assert.EqualValues(t, 1, queued)
 }

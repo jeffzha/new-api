@@ -365,7 +365,8 @@ func TestWeeklyScheduleServesOldestDeferredVideoBeforeEarlierChannel(t *testing.
 	require.NoError(t, err)
 	_, err = acquireWorker(ctx, "fixture", bindings)
 	require.NoError(t, err)
-	schedule(ctx, now)
+	covered := make(map[string]int64)
+	schedule(ctx, now, covered)
 	var runs []model.ModelHealthRun
 	require.NoError(t, db.Order("id").Find(&runs).Error)
 	require.Len(t, runs, 1)
@@ -374,7 +375,7 @@ func TestWeeklyScheduleServesOldestDeferredVideoBeforeEarlierChannel(t *testing.
 	// Once that attempt has a final charge, the untouched target still runs
 	// instead of waiting for its next weekly slot.
 	require.NoError(t, db.Model(&runs[0]).Updates(map[string]any{"state": "succeeded", "actual_micro": 100}).Error)
-	schedule(ctx, now)
+	schedule(ctx, now, covered)
 	require.NoError(t, db.Order("id").Find(&runs).Error)
 	require.Len(t, runs, 2)
 	assert.Equal(t, first.Channel, runs[1].ChannelID)

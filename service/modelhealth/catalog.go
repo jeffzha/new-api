@@ -229,6 +229,8 @@ type Endpoint struct {
 	Configured      bool                  `json:"configured"`
 	TemplateState   string                `json:"template_state"`
 	NextAt          int64                 `json:"next_at"`
+	CoveredByUserAt int64                 `json:"covered_by_user_at,omitempty"`
+	CoverageSeconds int64                 `json:"coverage_seconds,omitempty"`
 	Run             *model.ModelHealthRun `json:"run,omitempty"`
 	LastUser        int64                 `json:"last_user"`
 	LastProbe       int64                 `json:"last_probe"`
@@ -239,6 +241,7 @@ type Endpoint struct {
 	ProbeOK         int                   `json:"probe_ok"`
 	Excluded        int                   `json:"excluded"`
 	Recent          []Sample              `json:"recent"`
+	schedule        *Rule
 }
 
 type Row struct {
@@ -272,7 +275,7 @@ func matches(t Target, f Filter) bool {
 }
 
 func eventFilter(db *gorm.DB, t Target, endpoint string) *gorm.DB {
-	q := db.Model(&model.OpsRequestEvent{}).Where("channel_id = ? AND model_name = ? AND upstream_model_name = ?", t.ChannelID, t.Model, t.Upstream)
+	q := userEvents(db).Where("channel_id = ? AND model_name = ? AND upstream_model_name = ?", t.ChannelID, t.Model, t.Upstream)
 	var path string
 	switch endpoint {
 	case string(constant.EndpointTypeOpenAIVideo):
@@ -476,7 +479,41 @@ func List(ctx context.Context, f Filter) (Overview, error) {
 	result.Groups = slices.Compact(result.Groups)
 	slices.Sort(result.Endpoints)
 	result.Endpoints = slices.Compact(result.Endpoints)
-	return result, nil
+	return result, applyUserCoverage(db, result.Rows, now)
+}
+
+func applyUserCoverage(db *gorm.DB, rows []Row, now int64) error {
+	var windows []probeWindow
+	for _, row := range rows {
+		for _, ep := range row.Details {
+			if ep.schedule == nil {
+				continue
+			}
+			windows = append(windows, probeWindow{row.Target, ep.Name, int64(ep.schedule.IntervalSeconds)})
+		}
+	}
+	covered, err := userSuccesses(db, windows, now)
+	if err != nil || len(covered) == 0 {
+		return err
+	}
+	for _, row := range rows {
+		for i := range row.Details {
+			ep := &row.Details[i]
+			at := covered[overviewKey(row.Target, ep.Name)]
+			if at == 0 || ep.schedule == nil {
+				continue
+			}
+			rule := *ep.schedule
+			ep.CoveredByUserAt, ep.CoverageSeconds = at, int64(rule.IntervalSeconds)
+			expires := at + ep.CoverageSeconds
+			if paidMedia(row.Type) {
+				ep.NextAt = mediaWindowAt(max(ep.NextAt, expires), rule)
+			} else {
+				ep.NextAt = nextScheduled(row.Target, ep.Name, rule, expires-1)
+			}
+		}
+	}
+	return nil
 }
 
 func describe(db *gorm.DB, t Target, endpoint string, from, to, now int64, worker workerState) (Row, error) {
@@ -506,6 +543,7 @@ func describe(db *gorm.DB, t Target, endpoint string, from, to, now int64, worke
 			e.TemplateState = "draft"
 		}
 		if e.Configured && r.Enabled && !t.Paused && worker.active(now) && worker.hasProbe(template, t) {
+			e.schedule = &r
 			e.NextAt = nextScheduled(t, name, r, now)
 			if paidMedia(t.Type) {
 				e.NextAt, err = mediaScheduledAt(db, t, name, r, now)

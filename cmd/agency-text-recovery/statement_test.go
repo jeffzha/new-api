@@ -57,7 +57,7 @@ func TestProviderStatements(t *testing.T) {
 			t.Setenv("OPS_CN_FINANCE_V2_ENABLED", "true")
 			t.Setenv("OPS_GATEWAY_ID", "gateway-production")
 
-			for _, mode := range []string{"reverse", "linked", "paid"} {
+			for _, mode := range []string{"reverse", "linked", "paid", "grant", "old"} {
 				t.Run(mode, func(t *testing.T) {
 					cid := "statement-" + mode
 					u := model.User{Username: cid, AffCode: mode, Password: "fixture", Quota: 3300000000, UsedQuota: 39347, FundingVersion: 1, BillingMode: model.AgencyDurableBillingMode}
@@ -93,8 +93,25 @@ func TestProviderStatements(t *testing.T) {
 						snap.Hierarchy = []agencycontract.PricingTierNode{{AgencyID: parent, Depth: 1, CostBPS: 4700}, {AgencyID: 8, Depth: 2, ParentAgencyID: &parent, CostBPS: sale, SalesBPS: &sale}}
 					} else {
 						require.NoError(t, tx.Create(&model.AgencyFundingAccount{UserID: uid, Version: 1, NonpaidAvailable: int64(u.Quota)}).Error)
-						require.NoError(t, tx.Create(&model.AgencyFundingLot{UserID: uid, SourceKind: "provisioning_opening", SourceID: cid, BonusInitial: int64(u.Quota), BonusAvailable: int64(u.Quota), Version: 1}).Error)
-						if mode == "reverse" {
+						lot := model.AgencyFundingLot{UserID: uid, SourceKind: "provisioning_opening", SourceID: cid, BonusInitial: int64(u.Quota), BonusAvailable: int64(u.Quota), Version: 1}
+						if mode == "grant" {
+							lot.SourceKind = "admin_adjustment"
+							lot.CompletionSource = "quota_adjustment"
+							lot.ActorUserID = 1
+							require.NoError(t, tx.Create(&model.AgencyTopupFact{SourceOperationID: cid, SourceID: cid, UserID: uid, FundingSource: lot.SourceKind, PaymentStatus: "success", InitiatedByUserID: 1, BonusQuota: lot.BonusInitial, CreditedQuota: lot.BonusInitial}).Error)
+						}
+						if mode == "old" {
+							lot.CreatedAt = d.PostedAt + 1
+							lot.MoneySeq = 1
+							d.Reserve = 0
+							require.NoError(t, tx.Model(&model.AgencyFundingAccount{}).Where("user_id=?", uid).Updates(map[string]any{"money_seq": 1, "opening_snapshot": `{"basis":"verified_topup_legacy_reconstruction_v1","quota":3300000000,"nonpaid":3300000000,"paid":0,"paid_consumed":0,"debt":0}`}).Error)
+							require.NoError(t, tx.Model(&tk).Updates(map[string]any{"used_quota": 39347, "remain_quota": -39347}).Error)
+						}
+						require.NoError(t, tx.Create(&lot).Error)
+						if mode == "old" {
+							require.NoError(t, tx.Create(&model.AgencyFundingLedger{UserID: uid, OperationID: cid, LotID: &lot.ID, MoneySeq: 1, NonpaidDelta: lot.BonusInitial, NonpaidAfter: lot.BonusInitial, SourceKind: lot.SourceKind}).Error)
+						}
+						if mode == "reverse" || mode == "grant" || mode == "old" {
 							snap.OriginModelName = "deepseek-v4-pro"
 							d.Expected = 39347
 							d.Actual = 0
@@ -102,26 +119,29 @@ func TestProviderStatements(t *testing.T) {
 							d.ProviderQuota = 0
 						}
 					}
-					_, err := model.TryReserveAgencyWalletAndTokenWithSnapshot(u.Id, tk.Id, int(d.Reserve), tk.Key, cid, d.Reserve, true, &snap)
-					require.NoError(t, err)
 					typ := model.LogTypeConsume
-					if mode != "paid" {
-						status := "success"
-						if mode == "linked" {
-							status = "cancelled"
-							typ = model.LogTypeError
-						}
-						_, err = model.AgencyCommitWalletChargeTx(tx, agencycontract.BillingEvent{UserID: uid, FinancialChargeID: cid, BusinessStatus: status, ChargedTotalQuota: d.Expected, CommissionableQuota: d.Expected}, tk.Key)
-						require.NoError(t, err)
-					}
 					var j model.AgencyBillingJournal
 					var lot model.AgencyFundingLot
-					require.NoError(t, tx.Where("charge_id=?", cid).Take(&j).Error)
+					if mode != "old" {
+						_, err := model.TryReserveAgencyWalletAndTokenWithSnapshot(u.Id, tk.Id, int(d.Reserve), tk.Key, cid, d.Reserve, true, &snap)
+						require.NoError(t, err)
+
+						if mode != "paid" {
+							status := "success"
+							if mode == "linked" {
+								status = "cancelled"
+								typ = model.LogTypeError
+							}
+							_, err = model.AgencyCommitWalletChargeTx(tx, agencycontract.BillingEvent{UserID: uid, FinancialChargeID: cid, BusinessStatus: status, ChargedTotalQuota: d.Expected, CommissionableQuota: d.Expected}, tk.Key)
+							require.NoError(t, err)
+						}
+						require.NoError(t, tx.Where("charge_id=?", cid).Take(&j).Error)
+					}
 					require.NoError(t, tx.Where("user_id=?", uid).Take(&lot).Error)
 					d.Journal = j.ID
 					d.Lot = lot.ID
 					expr := base64.StdEncoding.EncodeToString([]byte(`tier("base", p * 0.273972602739726 + cr * 0.00547945205479452 + c * 1.095890410958904)`))
-					l := model.Log{UserId: u.Id, TokenId: tk.Id, ChannelId: ch.Id, ModelName: snap.OriginModelName, RequestId: cid, UpstreamRequestId: "up-" + cid, IsStream: true, CreatedAt: d.PostedAt, Type: typ, Quota: int(d.Expected), Other: `{"stream_status":{"status":"error","end_reason":"client_gone"},"expr_b64":"` + expr + `"}`}
+					l := model.Log{UserId: u.Id, TokenId: tk.Id, ChannelId: ch.Id, ModelName: snap.OriginModelName, RequestId: cid, UpstreamRequestId: "up-" + cid, IsStream: true, CreatedAt: d.PostedAt, Type: typ, Quota: int(d.Expected), Other: `{"billing_source":"wallet","stream_status":{"status":"error","end_reason":"client_gone"},"expr_b64":"` + expr + `"}`}
 					if mode == "paid" {
 						l.PromptTokens = 77710
 						l.CompletionTokens = 1644
@@ -130,6 +150,12 @@ func TestProviderStatements(t *testing.T) {
 					d.Log = int64(l.Id)
 					if mode != "linked" {
 						require.NoError(t, tx.Create(&model.OpsFee{RequestID: cid, UserID: strconv.Itoa(u.Id), Model: l.ModelName, Connection: "fixture", Status: "available", Currency: "CNY", StationAmount: &station}).Error)
+					}
+					if mode == "old" || mode == "grant" {
+						require.NoError(t, tx.Model(&lot).Update("bonus_revoked", 1).Error)
+						_, _, e := model.ReviewProviderStatementTx(tx, uid, "fixture", d, "")
+						require.Error(t, e)
+						require.NoError(t, tx.Model(&lot).Update("bonus_revoked", 0).Error)
 					}
 					hash, _, err := model.ReviewProviderStatementTx(tx, uid, "fixture", d, "")
 					require.NoError(t, err)
@@ -150,14 +176,21 @@ func TestProviderStatements(t *testing.T) {
 					require.NoError(t, apply(hash, false))
 					require.Error(t, apply(hash, false))
 					require.NoError(t, tx.First(&u, u.Id).Error)
-					require.Equal(t, before-int(d.Actual), u.Quota)
+					if mode == "old" {
+						require.Equal(t, before+int(d.Expected), u.Quota)
+						var n int64
+						require.NoError(t, tx.Model(&model.AgencyBillingJournal{}).Where("user_id=?", uid).Count(&n).Error)
+						require.Zero(t, n)
+					} else {
+						require.Equal(t, before-int(d.Actual), u.Quota)
+					}
 					require.NoError(t, tx.First(&tk, tk.Id).Error)
 					require.Equal(t, int(d.Actual), tk.UsedQuota)
 					var logs []model.Log
 					require.NoError(t, tx.Where("upstream_request_id=?", l.UpstreamRequestId).Order("id").Find(&logs).Error)
 					require.Len(t, logs, 2)
 					require.Equal(t, l.Type, logs[0].Type)
-					if mode == "reverse" {
+					if d.Provider == "uzoom" {
 						require.Equal(t, model.LogTypeRefund, logs[1].Type)
 						require.Equal(t, cid, logs[1].RequestId)
 						require.Equal(t, 39347, logs[1].Quota)

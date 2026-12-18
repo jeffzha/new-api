@@ -53,7 +53,7 @@ func ReviewProviderStatementTx(tx *gorm.DB, uid int64, conn string, d ProviderSt
 			return "", "", fail
 		}
 	}
-	if tx == nil || uid <= 0 || d.Journal <= 0 || d.Token <= 0 || d.Log <= 0 || d.Channel <= 0 || d.Lot <= 0 || d.Reserve <= 0 || d.Reserve > common.MaxQuota || d.Input <= 0 || d.Input > 1000000 || d.Output <= 0 || d.Output > 1000000 || d.PostedAt <= 0 {
+	if tx == nil || uid <= 0 || d.Journal < 0 || d.Token <= 0 || d.Log <= 0 || d.Channel <= 0 || d.Lot <= 0 || d.Reserve < 0 || d.Reserve > common.MaxQuota || d.Input <= 0 || d.Input > 1000000 || d.Output <= 0 || d.Output > 1000000 || d.PostedAt <= 0 {
 		return "", "", fail
 	}
 	lock := func() *gorm.DB {
@@ -61,6 +61,12 @@ func ReviewProviderStatementTx(tx *gorm.DB, uid int64, conn string, d ProviderSt
 			return lockForUpdate(tx)
 		}
 		return tx
+	}
+	if d.Journal == 0 {
+		return refundPreBindingTx(tx, lock, uid, conn, d, approval)
+	}
+	if d.Reserve == 0 {
+		return "", "", fail
 	}
 	var u User
 	var a AgencyFundingAccount
@@ -144,7 +150,15 @@ func ReviewProviderStatementTx(tx *gorm.DB, uid int64, conn string, d ProviderSt
 		}
 	}
 	if refund || cancel {
-		if lot.SourceKind != "provisioning_opening" || lot.BonusConsumed < r.NonpaidConsumed || a.PaidAvailable != 0 || r.Consumed != 0 || p.SalesBPS != 7000 || len(p.Hierarchy) > 1 {
+		if refund && lot.SourceKind == "admin_adjustment" {
+			var fact AgencyTopupFact
+			if lot.PaidInitial != 0 || lot.CompletionSource != "quota_adjustment" || lot.BonusInitial != lot.BonusAvailable+lot.BonusConsumed+lot.BonusReserved || lot.BonusExpired != 0 || lot.BonusDebtRepaid != 0 || lot.ActorUserID <= 0 || lock().Where("source_operation_id=? AND user_id=?", lot.SourceID, uid).Take(&fact).Error != nil || fact.FundingSource != lot.SourceKind || fact.SourceID != lot.SourceID || fact.PaymentStatus != "success" || fact.InitiatedByUserID != lot.ActorUserID || fact.BonusQuota != lot.BonusInitial || fact.CreditedQuota != lot.BonusInitial || fact.PaidQuota != 0 || fact.RefundedQuota != 0 || fact.ExpiredQuota != 0 {
+				return "", "", fail
+			}
+		} else if lot.SourceKind != "provisioning_opening" {
+			return "", "", fail
+		}
+		if lot.BonusConsumed < r.NonpaidConsumed || a.PaidAvailable != 0 || r.Consumed != 0 || p.SalesBPS != 7000 || len(p.Hierarchy) > 1 {
 			return "", "", fail
 		}
 	}

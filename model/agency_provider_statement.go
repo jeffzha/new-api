@@ -43,6 +43,20 @@ func (d ProviderStatement) expectedProviderQuota() int64 {
 	return ((d.Input+4*d.Output)*rate + 50) / 100
 }
 
+// Flash statements with a confirmed zero total can include completed calls.
+// Bind the receipt to both usage counters on completed calls. A disconnected
+// stream can have more tokens at the provider than arrived at the gateway.
+func (d ProviderStatement) flashCredit(l Log, status, end string) bool {
+	if d.Provider != "uzoom" || l.ModelName != "deepseek-v4.1-flash" || d.ProviderQuota != 0 || d.Actual != 0 || d.Expected <= 0 || l.Type != LogTypeConsume || d.Input <= 0 || d.Output < 0 {
+		return false
+	}
+	if l.IsStream && status == "error" && (end == "client_gone" || end == "timeout") {
+		return d.Output > 0
+	}
+	complete := l.IsStream && status == "ok" && end == "done" || !l.IsStream && status == "" && end == ""
+	return complete && d.Input == int64(l.PromptTokens) && d.Output == int64(l.CompletionTokens)
+}
+
 // ReviewProviderStatementTx must be called within the operator transaction.
 // The approval binds both provider evidence and mutable order state. The
 // current wallet balance may change independently between preview and apply.
@@ -53,7 +67,10 @@ func ReviewProviderStatementTx(tx *gorm.DB, uid int64, conn string, d ProviderSt
 			return "", "", fail
 		}
 	}
-	if tx == nil || uid <= 0 || d.Journal < 0 || d.Token <= 0 || d.Log <= 0 || d.Channel <= 0 || d.Lot <= 0 || d.Reserve < 0 || d.Reserve > common.MaxQuota || d.Input <= 0 || d.Input > 1000000 || d.Output <= 0 || d.Output > 1000000 || d.PostedAt <= 0 {
+	if d.Lot == 0 && (d.Journal != 0 || d.Provider != "uzoom") {
+		return "", "", fail
+	}
+	if tx == nil || uid <= 0 || d.Journal < 0 || d.Token <= 0 || d.Log <= 0 || d.Channel <= 0 || d.Lot < 0 || d.Reserve < 0 || d.Reserve > common.MaxQuota || d.Input <= 0 || d.Input > 1000000 || d.Output < 0 || (d.Output == 0 && (d.Provider != "uzoom" || d.Journal == 0)) || d.Output > 1000000 || d.PostedAt <= 0 {
 		return "", "", fail
 	}
 	lock := func() *gorm.DB {
@@ -65,7 +82,7 @@ func ReviewProviderStatementTx(tx *gorm.DB, uid int64, conn string, d ProviderSt
 	if d.Journal == 0 {
 		return refundPreBindingTx(tx, lock, uid, conn, d, approval)
 	}
-	if d.Reserve == 0 {
+	if d.Reserve == 0 || d.Lot == 0 {
 		return "", "", fail
 	}
 	var u User
@@ -100,7 +117,7 @@ func ReviewProviderStatementTx(tx *gorm.DB, uid int64, conn string, d ProviderSt
 	}
 	var l Log
 	var fees []OpsFee
-	if lock().Where("request_id=? AND user_id=? AND token_id=? AND channel_id=?", j.ChargeID, uid, d.Token, d.Channel).First(&l, d.Log).Error != nil || l.UpstreamRequestId == "" || creditSHA([]byte(l.UpstreamRequestId)) != d.RequestHash || !l.IsStream || l.ModelName != p.OriginModelName || d.PostedAt < l.CreatedAt-90 || d.PostedAt > l.CreatedAt+90 || int64(l.Quota) != d.Expected || lock().Where("connection=? AND request_id=?", conn, j.ChargeID).Limit(2).Find(&fees).Error != nil {
+	if lock().Where("request_id=? AND user_id=? AND token_id=? AND channel_id=?", j.ChargeID, uid, d.Token, d.Channel).First(&l, d.Log).Error != nil || l.UpstreamRequestId == "" || creditSHA([]byte(l.UpstreamRequestId)) != d.RequestHash || l.ModelName != p.OriginModelName || d.PostedAt < l.CreatedAt-90 || d.PostedAt > l.CreatedAt+90 || int64(l.Quota) != d.Expected || lock().Where("connection=? AND request_id=?", conn, j.ChargeID).Limit(2).Find(&fees).Error != nil {
 		return "", "", fail
 	}
 	sid := "provider-" + d.ChargeHash[:48]
@@ -124,6 +141,10 @@ func ReviewProviderStatementTx(tx *gorm.DB, uid int64, conn string, d ProviderSt
 	if common.UnmarshalJsonStr(l.Other, &x) != nil {
 		return "", "", fail
 	}
+	flash := d.flashCredit(l, x.Stream.Status, x.Stream.End)
+	if !l.IsStream && !flash {
+		return "", "", fail
+	}
 	cancel := j.Status == "cancelled"
 	refund := d.Provider == "uzoom"
 	if cancel {
@@ -131,7 +152,7 @@ func ReviewProviderStatementTx(tx *gorm.DB, uid int64, conn string, d ProviderSt
 			return "", "", fail
 		}
 	} else {
-		if l.Type != LogTypeConsume || x.Stream.Status != "error" || x.Stream.End != "client_gone" || len(fees) != 1 || d.Expected <= 0 || d.Expected > common.MaxQuota {
+		if l.Type != LogTypeConsume || (!flash && (x.Stream.Status != "error" || x.Stream.End != "client_gone")) || len(fees) != 1 || d.Expected <= 0 || d.Expected > common.MaxQuota {
 			return "", "", fail
 		}
 		f := fees[0]
@@ -158,12 +179,19 @@ func ReviewProviderStatementTx(tx *gorm.DB, uid int64, conn string, d ProviderSt
 		} else if lot.SourceKind != "provisioning_opening" {
 			return "", "", fail
 		}
-		if lot.BonusConsumed < r.NonpaidConsumed || a.PaidAvailable != 0 || r.Consumed != 0 || p.SalesBPS != 7000 || len(p.Hierarchy) > 1 {
+		if flash {
+			if p.SettlementBPS != 5000 || (p.SalesBPS != 5000 && p.SalesBPS != 7000) || lot.PaidInitial != 0 || r.NonpaidConsumed != d.Expected {
+				return "", "", fail
+			}
+		} else if a.PaidAvailable != 0 || p.SalesBPS != 7000 {
+			return "", "", fail
+		}
+		if lot.BonusConsumed < r.NonpaidConsumed || r.Consumed != 0 || len(p.Hierarchy) > 1 {
 			return "", "", fail
 		}
 	}
 	if refund {
-		if d.ProviderQuota != 0 || d.Actual != 0 || l.ModelName != "deepseek-v4-pro" || j.Status != "finalized" || j.BusinessStatus != "success" || j.Revision != 2 || op.Operation != "finalize" || j.ChargedTotalQuota != d.Expected || prior.NonpaidAllocatedQuota != d.Expected || r.NonpaidConsumed != d.Expected || r.Released != d.Reserve-d.Expected || int64(t.UsedQuota) < d.Expected || int64(u.UsedQuota) < d.Expected {
+		if d.ProviderQuota != 0 || d.Actual != 0 || (!flash && (l.ModelName != "deepseek-v4-pro" || d.Output <= 0)) || j.Status != "finalized" || j.BusinessStatus != "success" || j.Revision != 2 || op.Operation != "finalize" || j.ChargedTotalQuota != d.Expected || prior.NonpaidAllocatedQuota != d.Expected || r.NonpaidConsumed != d.Expected || r.Released != d.Reserve-d.Expected || int64(t.UsedQuota) < d.Expected || int64(u.UsedQuota) < d.Expected {
 			return "", "", fail
 		}
 	} else {
@@ -213,7 +241,7 @@ func applyProviderTx(tx *gorm.DB, d ProviderStatement, hash, sid, audit string, 
 			return "", "", err
 		}
 		var after AgencyFundingAccount
-		if tx.Where("user_id=?", j.UserID).Take(&after).Error != nil || after.MoneySeq != a.MoneySeq+1 || after.NonpaidAvailable != a.NonpaidAvailable-delta || after.PaidAvailable != 0 || after.DebtQuota != 0 {
+		if tx.Where("user_id=?", j.UserID).Take(&after).Error != nil || after.MoneySeq != a.MoneySeq+1 || after.NonpaidAvailable != a.NonpaidAvailable-delta || after.PaidAvailable != a.PaidAvailable || after.DebtQuota != 0 {
 			return "", "", fail
 		}
 		// The release has its own ledger entry. Supersede the v1 invoice with

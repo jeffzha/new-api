@@ -57,11 +57,13 @@ func TestProviderStatements(t *testing.T) {
 			t.Setenv("OPS_CN_FINANCE_V2_ENABLED", "true")
 			t.Setenv("OPS_GATEWAY_ID", "gateway-production")
 
-			for _, mode := range []string{"reverse", "linked", "paid", "grant", "old"} {
+			for _, mode := range []string{"reverse", "linked", "paid", "grant", "old", "flash", "legacy", "nonstream"} {
 				t.Run(mode, func(t *testing.T) {
 					cid := "statement-" + mode
 					u := model.User{Username: cid, AffCode: mode, Password: "fixture", Quota: 3300000000, UsedQuota: 39347, FundingVersion: 1, BillingMode: model.AgencyDurableBillingMode}
-					if mode == "paid" {
+					if mode == "legacy" {
+						u.BillingMode = "legacy"
+					} else if mode == "paid" {
 						u.Quota = 10000
 					}
 					require.NoError(t, tx.Create(&u).Error)
@@ -91,6 +93,14 @@ func TestProviderStatements(t *testing.T) {
 						snap.SalesBPS = sale
 						snap.SettlementBPS = sale
 						snap.Hierarchy = []agencycontract.PricingTierNode{{AgencyID: parent, Depth: 1, CostBPS: 4700}, {AgencyID: 8, Depth: 2, ParentAgencyID: &parent, CostBPS: sale, SalesBPS: &sale}}
+					} else if mode == "legacy" {
+						snap.OriginModelName = "deepseek-v4.1-flash"
+						d.Expected = 39347
+						d.Actual = 0
+						d.Reserve = 0
+						d.Provider = "uzoom"
+						d.ProviderQuota = 0
+						require.NoError(t, tx.Model(&tk).Updates(map[string]any{"used_quota": 39347, "remain_quota": -39347}).Error)
 					} else {
 						require.NoError(t, tx.Create(&model.AgencyFundingAccount{UserID: uid, Version: 1, NonpaidAvailable: int64(u.Quota)}).Error)
 						lot := model.AgencyFundingLot{UserID: uid, SourceKind: "provisioning_opening", SourceID: cid, BonusInitial: int64(u.Quota), BonusAvailable: int64(u.Quota), Version: 1}
@@ -111,6 +121,20 @@ func TestProviderStatements(t *testing.T) {
 						if mode == "old" {
 							require.NoError(t, tx.Create(&model.AgencyFundingLedger{UserID: uid, OperationID: cid, LotID: &lot.ID, MoneySeq: 1, NonpaidDelta: lot.BonusInitial, NonpaidAfter: lot.BonusInitial, SourceKind: lot.SourceKind}).Error)
 						}
+						if mode == "flash" || mode == "nonstream" {
+							snap.OriginModelName = "deepseek-v4.1-flash"
+							snap.SalesBPS = 5000
+							snap.SettlementBPS = 5000
+							d.Expected = 39347
+							d.Actual = 0
+							d.Output = 0
+							if mode == "nonstream" {
+								d.Output = 1
+								snap.SalesBPS = 7000
+							}
+							d.Provider = "uzoom"
+							d.ProviderQuota = 0
+						}
 						if mode == "reverse" || mode == "grant" || mode == "old" {
 							snap.OriginModelName = "deepseek-v4-pro"
 							d.Expected = 39347
@@ -122,7 +146,7 @@ func TestProviderStatements(t *testing.T) {
 					typ := model.LogTypeConsume
 					var j model.AgencyBillingJournal
 					var lot model.AgencyFundingLot
-					if mode != "old" {
+					if mode != "old" && mode != "legacy" {
 						_, err := model.TryReserveAgencyWalletAndTokenWithSnapshot(u.Id, tk.Id, int(d.Reserve), tk.Key, cid, d.Reserve, true, &snap)
 						require.NoError(t, err)
 
@@ -137,7 +161,9 @@ func TestProviderStatements(t *testing.T) {
 						}
 						require.NoError(t, tx.Where("charge_id=?", cid).Take(&j).Error)
 					}
-					require.NoError(t, tx.Where("user_id=?", uid).Take(&lot).Error)
+					if mode != "legacy" {
+						require.NoError(t, tx.Where("user_id=?", uid).Take(&lot).Error)
+					}
 					d.Journal = j.ID
 					d.Lot = lot.ID
 					expr := base64.StdEncoding.EncodeToString([]byte(`tier("base", p * 0.273972602739726 + cr * 0.00547945205479452 + c * 1.095890410958904)`))
@@ -145,6 +171,18 @@ func TestProviderStatements(t *testing.T) {
 					if mode == "paid" {
 						l.PromptTokens = 77710
 						l.CompletionTokens = 1644
+					}
+					if mode == "flash" || mode == "nonstream" {
+						l.PromptTokens = int(d.Input)
+						l.Other = `{"billing_source":"wallet","stream_status":{"status":"ok","end_reason":"done"}}`
+						if mode == "nonstream" {
+							l.Other = `{"billing_source":"wallet"}`
+							l.CompletionTokens = 1
+							l.IsStream = false
+						}
+						require.NoError(t, tx.Model(&model.AgencyFundingAccount{}).Where("user_id=?", uid).Update("paid_available", 200).Error)
+						require.NoError(t, tx.Model(&u).Update("quota", gorm.Expr("quota+?", 200)).Error)
+						before += 200
 					}
 					require.NoError(t, tx.Create(&l).Error)
 					d.Log = int64(l.Id)
@@ -156,6 +194,12 @@ func TestProviderStatements(t *testing.T) {
 						_, _, e := model.ReviewProviderStatementTx(tx, uid, "fixture", d, "")
 						require.Error(t, e)
 						require.NoError(t, tx.Model(&lot).Update("bonus_revoked", 0).Error)
+					}
+					if mode == "flash" || mode == "nonstream" {
+						bad := d
+						bad.Input++
+						_, _, er := model.ReviewProviderStatementTx(tx, uid, "fixture", bad, "")
+						require.Error(t, er)
 					}
 					hash, _, err := model.ReviewProviderStatementTx(tx, uid, "fixture", d, "")
 					require.NoError(t, err)
@@ -176,7 +220,7 @@ func TestProviderStatements(t *testing.T) {
 					require.NoError(t, apply(hash, false))
 					require.Error(t, apply(hash, false))
 					require.NoError(t, tx.First(&u, u.Id).Error)
-					if mode == "old" {
+					if mode == "old" || mode == "legacy" {
 						require.Equal(t, before+int(d.Expected), u.Quota)
 						var n int64
 						require.NoError(t, tx.Model(&model.AgencyBillingJournal{}).Where("user_id=?", uid).Count(&n).Error)

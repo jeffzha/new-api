@@ -933,34 +933,64 @@ func recordAgencyProportionalRefundEventTx(tx *gorm.DB, originalEventID, chargeI
 		if reversedQuota > remainingQuota {
 			reversedQuota = remainingQuota
 		}
-		remainingCommission := original.CommissionAmountMicros - journal.ReversedCommissionQuota
-		// Refund amounts are accumulated on the journal before calculating the
-		// commission delta. Rounding each callback independently can front-load
-		// a micro-commission (for example, eight one-quota refunds against a
-		// five-micro commission), making the partial-refund history differ from
-		// one cumulative refund. The journal is the durable cumulative
-		// watermark; the emitted reversal contains only the newly due delta.
 		cumulativeQuota := journal.ReversedQuota + reversedQuota
-		commissionTarget := decimal.NewFromInt(original.CommissionAmountMicros).
-			Mul(decimal.NewFromInt(cumulativeQuota)).
-			Div(decimal.NewFromInt(original.ChargedTotalQuota)).
-			Round(0)
-		if commissionTarget.GreaterThan(decimal.NewFromInt(math.MaxInt64)) {
-			return errors.New("agency refund commission overflow")
-		}
-		reversedCommission := commissionTarget.IntPart() - journal.ReversedCommissionQuota
-		if reversedCommission < 0 {
-			return errors.New("agency refund commission rounding regressed")
-		}
-		if remainingCommission < 0 {
-			return errors.New("agency refund commission state is invalid")
-		}
-		// A small refund can legitimately round to zero commission. Keep the
-		// zero-amount reversal event below so the gateway journal, operation
-		// receipt, and sidecar delivery still record that quota refund; the
-		// sidecar will mark the event skipped without changing its balance.
-		if reversedCommission > remainingCommission {
-			reversedCommission = remainingCommission
+		var reversedCommission int64
+		var splits []agencycontract.CommissionSplit
+		if len(original.CommissionSplits) > 0 {
+			if original.EventType != "agency.billing_finalized" || original.UserID != journal.UserID || original.JournalRevision <= 0 ||
+				original.JournalRevision > journal.Revision || journal.ReversedQuota < 0 ||
+				original.CurrencyCode != journal.CurrencyCode || original.ChargedTotalQuota != journal.ChargedTotalQuota ||
+				(originalEventID != "" && original.EventID != strings.TrimSpace(originalEventID)) ||
+				(chargeID != "" && original.FinancialChargeID != strings.TrimSpace(chargeID)) {
+				return errors.New("tiered reversal original journal mismatch")
+			}
+			var op model.AgencyBillingOperation
+			if err := tx.Where("charge_id = ? AND segment_no = ? AND revision = ? AND operation = ?",
+				original.FinancialChargeID, original.SegmentNo, original.JournalRevision, "finalize").Take(&op).Error; err != nil {
+				return err
+			}
+			var receipt model.AgencyBillingOutbox
+			if err := tx.Where("event_id = ?", original.EventID).Take(&receipt).Error; err != nil {
+				return err
+			}
+			digest := sha256.Sum256([]byte(op.CommittedResult))
+			if receipt.Payload != op.CommittedResult || receipt.PayloadHash != hex.EncodeToString(digest[:]) ||
+				receipt.UserID != original.UserID || receipt.OperationID != original.OperationID || receipt.MoneySeq != original.MoneySeq {
+				return errors.New("tiered reversal original receipt mismatch")
+			}
+			splits, reversedCommission, err = buildTieredReversalSplits(original, journal.ReversedQuota, cumulativeQuota, journal.ReversedCommissionQuota)
+			if err != nil {
+				return err
+			}
+		} else {
+			remainingCommission := original.CommissionAmountMicros - journal.ReversedCommissionQuota
+			// Refund amounts are accumulated on the journal before calculating the
+			// commission delta. Rounding each callback independently can front-load
+			// a micro-commission (for example, eight one-quota refunds against a
+			// five-micro commission), making the partial-refund history differ from
+			// one cumulative refund. The journal is the durable cumulative
+			// watermark; the emitted reversal contains only the newly due delta.
+			commissionTarget := decimal.NewFromInt(original.CommissionAmountMicros).
+				Mul(decimal.NewFromInt(cumulativeQuota)).
+				Div(decimal.NewFromInt(original.ChargedTotalQuota)).
+				Round(0)
+			if commissionTarget.GreaterThan(decimal.NewFromInt(math.MaxInt64)) {
+				return errors.New("agency refund commission overflow")
+			}
+			reversedCommission = commissionTarget.IntPart() - journal.ReversedCommissionQuota
+			if reversedCommission < 0 {
+				return errors.New("agency refund commission rounding regressed")
+			}
+			if remainingCommission < 0 {
+				return errors.New("agency refund commission state is invalid")
+			}
+			// A small refund can legitimately round to zero commission. Keep the
+			// zero-amount reversal event below so the gateway journal, operation
+			// receipt, and sidecar delivery still record that quota refund; the
+			// sidecar will mark the event skipped without changing its balance.
+			if reversedCommission > remainingCommission {
+				reversedCommission = remainingCommission
+			}
 		}
 		eventID := common.NewRequestId()
 		now := time.Now().UnixMilli()
@@ -977,14 +1007,7 @@ func recordAgencyProportionalRefundEventTx(tx *gorm.DB, originalEventID, chargeI
 		event.BillingStatus = "reversed"
 		event.CommissionAmountMicros = 0
 		event.ReversedCommissionAmountMicros = reversedCommission
-		if len(original.CommissionSplits) > 0 {
-			splits, splitTotal, splitErr := buildTieredReversalSplits(tx, original, cumulativeQuota)
-			if splitErr != nil {
-				return splitErr
-			}
-			event.CommissionSplits = splits
-			event.ReversedCommissionAmountMicros = splitTotal
-		}
+		event.CommissionSplits = splits
 		if reversedCommission == 0 {
 			event.CommissionSkipReason = "zero_commission_refund"
 		}
@@ -1033,47 +1056,33 @@ func recordAgencyProportionalRefundEventTx(tx *gorm.DB, originalEventID, chargeI
 	}
 }
 
-func buildTieredReversalSplits(tx *gorm.DB, original agencycontract.BillingEvent, cumulativeQuota int64) ([]agencycontract.CommissionSplit, int64, error) {
-	if tx == nil || original.ChargedTotalQuota <= 0 || cumulativeQuota < 0 || cumulativeQuota > original.ChargedTotalQuota {
+// The journal is locked by the caller. Never use asynchronous Hub ledger
+// rows as the refund watermark: prior reversals may still be in the outbox,
+// and a zero-valued tier legitimately has no ledger entry at all.
+func buildTieredReversalSplits(original agencycontract.BillingEvent, previous, cumulative, priorMicros int64) ([]agencycontract.CommissionSplit, int64, error) {
+	if original.ChargedTotalQuota <= 0 || previous < 0 || cumulative <= previous || cumulative > original.ChargedTotalQuota {
 		return nil, 0, errors.New("invalid tiered reversal inputs")
 	}
-	result := make([]agencycontract.CommissionSplit, 0, len(original.CommissionSplits))
-	var total int64
-	for _, split := range original.CommissionSplits {
-		var originalEntry model.AgencyCommissionLedger
-		if err := tx.Where("event_id = ? AND agency_id = ? AND entry_type = ?", original.EventID, split.AgencyID, "earned").First(&originalEntry).Error; err != nil {
-			return nil, 0, err
-		}
-		var already int64
-		if err := tx.Model(&model.AgencyCommissionLedger{}).
-			Where("original_entry_id = ? AND entry_type = ?", originalEntry.ID, "reversal").
-			Select("COALESCE(SUM(-amount_micros),0)").Scan(&already).Error; err != nil {
-			return nil, 0, err
-		}
-		target := decimal.NewFromInt(split.CommissionAmountMicros).
-			Mul(decimal.NewFromInt(cumulativeQuota)).
-			Div(decimal.NewFromInt(original.ChargedTotalQuota)).Round(0).IntPart()
-		remaining := split.CommissionAmountMicros - already
-		if target < already {
-			return nil, 0, errors.New("tiered reversal rounding regressed")
-		}
-		amount := target - already
-		if amount > remaining {
-			amount = remaining
-		}
-		if amount < 0 {
-			return nil, 0, errors.New("tiered reversal exceeds original split")
-		}
-		result = append(result, agencycontract.CommissionSplit{
-			AgencyID: split.AgencyID, ParentAgencyID: split.ParentAgencyID, Depth: split.Depth,
-			CostBPS: split.CostBPS, SalesBPS: split.SalesBPS,
-			TheoreticalQuota: split.TheoreticalQuota, PaidAllocatedQuota: split.PaidAllocatedQuota,
-			CommissionQuota: split.CommissionQuota, ReversedCommissionAmountMicros: amount,
-		})
-		if total > math.MaxInt64-amount {
-			return nil, 0, errors.New("tiered reversal commission overflow")
-		}
-		total += amount
+	if err := agencycontract.ValidateCommissionSplits(original); err != nil {
+		return nil, 0, err
+	}
+	denominator := decimal.NewFromInt(original.ChargedTotalQuota)
+	target := func(amount, quota int64) int64 {
+		return decimal.NewFromInt(amount).Mul(decimal.NewFromInt(quota)).DivRound(denominator, 0).IntPart()
+	}
+	result := make([]agencycontract.CommissionSplit, len(original.CommissionSplits))
+	var prior, total int64
+	for i, split := range original.CommissionSplits {
+		// Validated nonnegative original amounts bound both sums.
+		before := target(split.CommissionAmountMicros, previous)
+		prior += before
+		split.ReversedCommissionAmountMicros = target(split.CommissionAmountMicros, cumulative) - before
+		split.CommissionAmountMicros = 0
+		total += split.ReversedCommissionAmountMicros
+		result[i] = split
+	}
+	if prior != priorMicros {
+		return nil, 0, errors.New("tiered reversal prior commission requires reconciliation")
 	}
 	return result, total, nil
 }

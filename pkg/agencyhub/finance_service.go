@@ -795,11 +795,16 @@ func (a *App) projectCommissionSplits(tx *gorm.DB, event agencycontract.BillingE
 		if err := tx.Model(&balance).Updates(map[string]any{"available_micros": available, "earned_micros": earned, "reversed_micros": reversed, "version": balance.Version + 1, "updated_at_ms": now}).Error; err != nil {
 			return 0, err
 		}
-		if amount > 0 {
-			if total > math.MaxInt64-amount {
-				return 0, errors.New("tiered commission overflow")
+		// As with single-tier reversals, hold only affected beneficiaries
+		// and pass a negative delta to the daily projection.
+		if amount < 0 {
+			if err := holdUnpaidWithdrawals(tx, split.AgencyID, event.CurrencyCode, event.EventID, now); err != nil {
+				return 0, err
 			}
-			total += amount
+		}
+		total, err = checkedAdd(total, amount)
+		if err != nil {
+			return 0, err
 		}
 	}
 	return total, nil

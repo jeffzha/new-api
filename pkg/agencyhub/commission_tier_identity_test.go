@@ -3,6 +3,7 @@ package agencyhub
 import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/agencycontract"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"testing"
 )
@@ -44,4 +45,48 @@ func TestTierLedgerReplaysAndReversesEachBeneficiaryOnce(t *testing.T) {
 		require.NoError(t, a.db.Where("original_entry_id=? AND agency_id=?", entry.ID, entry.AgencyID).Find(&rows).Error)
 		require.Len(t, rows, 1)
 	}
+}
+
+func TestZeroTierRefundOnlyHoldsAffectedBeneficiary(t *testing.T) {
+	a := newAgencyTestApp(t)
+	parent, leaf := int64(7), int64(8)
+	e := agencycontract.BillingEvent{SchemaVersion: agencycontract.SchemaVersion, EventType: "agency.billing_finalized", EventID: "tier-zero", OperationID: "op-tier-zero", UserID: 101, AgencyID: &leaf, OriginModelName: "chat", CurrencyCode: "CNY", CommissionEligible: true, CommissionAmountMicros: 58, ChargedTotalQuota: 13, TheoreticalCommissionQuota: 4, PaidAllocatedQuota: 13, CommissionQuota: 4, OccurredAtMS: 1,
+		CommissionSplits: []agencycontract.CommissionSplit{{AgencyID: parent, Depth: 1, TheoreticalQuota: 4, CommissionQuota: 4, CommissionAmountMicros: 58}, {AgencyID: leaf, Depth: 2, ParentAgencyID: &parent}}}
+	require.NoError(t, a.ProcessBillingEvent(e))
+	requests := []model.AgencyWithdrawal{
+		{RequestNo: "parent", AgencyID: parent, CurrencyCode: "CNY", Status: "approved", Version: 1},
+		{RequestNo: "child", AgencyID: leaf, CurrencyCode: "CNY", Status: "submitted", Version: 1},
+		{RequestNo: "paid", AgencyID: parent, CurrencyCode: "CNY", Status: "paid", PaymentReference: "ref-old", Version: 1},
+		{RequestNo: "other", AgencyID: parent, CurrencyCode: "USD", Status: "approved", Version: 1},
+	}
+	require.NoError(t, a.db.Create(&requests).Error)
+	e.EventType = "agency.billing_reversed"
+	e.OriginalEventID = e.EventID
+	e.EventID = "refund-tier-zero"
+	e.OperationID = "refund-op"
+	e.CommissionAmountMicros = 0
+	e.ReversedCommissionAmountMicros = 58
+	e.CommissionSplits[0].CommissionAmountMicros = 0
+	e.CommissionSplits[0].ReversedCommissionAmountMicros = 58
+	for range 2 {
+		require.NoError(t, a.ProcessBillingEvent(e))
+	}
+	for i, status := range []string{"on_hold", "submitted", "paid", "approved"} {
+		var got model.AgencyWithdrawal
+		require.NoError(t, a.db.Take(&got, requests[i].ID).Error)
+		assert.Equal(t, status, got.Status)
+		if i == 0 {
+			assert.Equal(t, "approved", got.PreviousStatus)
+			assert.EqualValues(t, 2, got.Version)
+		} else {
+			assert.EqualValues(t, 1, got.Version)
+			assert.Equal(t, requests[i].PaymentReference, got.PaymentReference)
+		}
+	}
+	var n int64
+	require.NoError(t, a.db.Model(&model.AgencyWithdrawalTransition{}).Where("evidence=?", e.EventID).Count(&n).Error)
+	assert.EqualValues(t, 1, n)
+	var stat model.AgencyDailyStat
+	require.NoError(t, a.db.Where("agency_id=?", leaf).Take(&stat).Error)
+	assert.EqualValues(t, 58, stat.ReversalMicros)
 }

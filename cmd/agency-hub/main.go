@@ -27,6 +27,11 @@ func main() {
 }
 
 func run() error {
+	// A read-only review must not initialize the application, run schema
+	// repairs or start the sender, even on a misconfigured host.
+	if len(os.Args) > 1 && os.Args[1] == "review-tier-delivery" {
+		return reviewTierDelivery(os.Args[2:])
+	}
 	_ = godotenv.Load(".env")
 	common.InitEnv()
 	common.IsMasterNode = false

@@ -41,6 +41,15 @@ func (p TierRecovery) fresh(now int64) bool {
 // RecoverTierDelivery uses the ordinary consumer, including its durable OPS
 // hooks. The caller must verify the producer fleet under the release lock.
 func RecoverTierDelivery(ctx context.Context, db *gorm.DB, p TierRecovery, stillCurrent func() bool) (TierReceipt, error) {
+	return recoverTier(ctx, db, p, stillCurrent, false)
+}
+
+// RecoverTierReversal consumes the exact producer refund, never creates one.
+func RecoverTierReversal(ctx context.Context, db *gorm.DB, p TierRecovery, stillCurrent func() bool) (TierReceipt, error) {
+	return recoverTier(ctx, db, p, stillCurrent, true)
+}
+
+func recoverTier(ctx context.Context, db *gorm.DB, p TierRecovery, stillCurrent func() bool, reversal bool) (TierReceipt, error) {
 	if stillCurrent == nil || !stillCurrent() || db == nil || db.Dialector.Name() != "postgres" ||
 		p.Database == "" || p.DeliveryID <= 0 || p.UserID <= 0 || p.MoneySeq <= 0 || p.MoneySeq > 1200 ||
 		len(p.Evidence) != 64 || !p.fresh(time.Now().Unix()) ||
@@ -66,7 +75,11 @@ func RecoverTierDelivery(ctx context.Context, db *gorm.DB, p TierRecovery, still
 		stage = "original"
 		var o model.AgencyBillingOutbox
 		var e agencycontract.BillingEvent
-		if tx.Where("user_id=? AND money_seq=? AND event_index=0", p.UserID, p.MoneySeq).Take(&o).Error != nil || common.UnmarshalJsonStr(o.Payload, &e) != nil || !ordinaryPaidPair(e) {
+		var original model.AgencyEventDelivery
+		if tx.Where("id=?", p.DeliveryID).Take(&original).Error != nil ||
+			tx.Where("event_id=? AND user_id=? AND money_seq=? AND event_index=0", original.EventID, p.UserID, p.MoneySeq).Take(&o).Error != nil ||
+			common.UnmarshalJsonStr(o.Payload, &e) != nil || e.EventID != o.EventID || e.FinancialChargeID == "" ||
+			(!reversal && !ordinaryPaidPair(e)) || (reversal && e.EventType != "agency.billing_reversed") {
 			return errors.New("missing original")
 		}
 		// Follow the refund producer's journal-first order. If it or the old worker
@@ -78,7 +91,14 @@ func RecoverTierDelivery(ctx context.Context, db *gorm.DB, p TierRecovery, still
 			return errors.New("not due or conflict")
 		}
 		stage = "evidence"
-		review, err := reviewTierSnapshot(tx, p.Database, p.DeliveryID, p.UserID, p.MoneySeq)
+		var review TierReview
+		var refund tierReversalState
+		var err error
+		if reversal {
+			review, refund, err = reviewTierReversalSnapshot(tx, p.Database, p.DeliveryID, p.UserID, p.MoneySeq)
+		} else {
+			review, err = reviewTierSnapshot(tx, p.Database, p.DeliveryID, p.UserID, p.MoneySeq)
+		}
 		if err != nil || review.Evidence != p.Evidence || !p.fresh(time.Now().Unix()) {
 			return errors.New("review changed")
 		}
@@ -94,10 +114,19 @@ func RecoverTierDelivery(ctx context.Context, db *gorm.DB, p TierRecovery, still
 			return err
 		}
 		stage = "receipt"
-		if !verifyTierReceipt(tx, d, e, o) || !stillCurrent() || !p.fresh(time.Now().Unix()) {
+		amount := e.CommissionAmountMicros
+		if reversal {
+			if !refund.verify(tx, d, e, o) {
+				return errors.New("refund receipt mismatch")
+			}
+			amount = -e.ReversedCommissionAmountMicros
+		} else if !verifyTierReceipt(tx, d, d.Attempts+1, e, o) {
+			return errors.New("income receipt mismatch")
+		}
+		if !stillCurrent() || !p.fresh(time.Now().Unix()) {
 			return errors.New("receipt mismatch or expired")
 		}
-		result = TierReceipt{DeliveryID: d.ID, MoneySeq: e.MoneySeq, Evidence: p.Evidence, Attempts: d.Attempts + 1, CommissionMicros: e.CommissionAmountMicros}
+		result = TierReceipt{DeliveryID: d.ID, MoneySeq: e.MoneySeq, Evidence: p.Evidence, Attempts: d.Attempts + 1, CommissionMicros: amount}
 		stage = "commit"
 		return nil
 	}, &sql.TxOptions{Isolation: sql.LevelSerializable})
@@ -107,13 +136,13 @@ func RecoverTierDelivery(ctx context.Context, db *gorm.DB, p TierRecovery, still
 	return result, nil
 }
 
-func verifyTierReceipt(tx *gorm.DB, d model.AgencyEventDelivery, e agencycontract.BillingEvent, o model.AgencyBillingOutbox) bool {
+func verifyTierReceipt(tx *gorm.DB, d model.AgencyEventDelivery, attempts int, e agencycontract.BillingEvent, o model.AgencyBillingOutbox) bool {
 	var done model.AgencyEventDelivery
 	var source model.AgencySourceEvent
 	var facts []model.AgencyUsageFact
 	var rows []model.AgencyCommissionLedger
 	if tx.Where("id=? AND event_id=? AND lease_owner=? AND lease_token=?", d.ID, e.EventID, d.LeaseOwner, d.LeaseToken).Take(&done).Error != nil ||
-		done.Status != "done" || done.LeaseUntil != 0 || done.ProcessedAt == nil || done.Attempts != d.Attempts+1 || done.NextRetryAt != 0 || done.LastError != "" ||
+		done.Status != "done" || done.LeaseUntil != 0 || done.ProcessedAt == nil || done.Attempts != attempts || done.NextRetryAt != 0 || done.LastError != "" ||
 		tx.Where("event_id=?", e.EventID).Take(&source).Error != nil ||
 		source.ProcessingStatus != "done" || source.UserID != e.UserID || source.MoneySeq != e.MoneySeq ||
 		source.Payload != o.Payload || source.PayloadHash != o.PayloadHash || source.SourceOperationID != e.OperationID ||

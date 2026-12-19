@@ -97,10 +97,14 @@ func (a tierApproval) current() bool {
 	return len(a.Producers) == 3 && a.Producers[0].current() && a.Producers[1].current() && a.Producers[2].current()
 }
 
-func recoverTierDelivery(args []string) error {
+func recoverTierDelivery(args []string, reversal bool) error {
+	mode := "one-reviewed-delivery"
+	if reversal {
+		mode = "one-reviewed-reversal"
+	}
 	if len(args) != 1 || os.Getenv("SQL_DSN") == "" ||
 		os.Getenv("AGENCY_HUB_BACKGROUND_DISABLED") != "true" || os.Getenv("AGENCY_HUB_AUTO_MIGRATE") != "false" ||
-		os.Getenv("AGENCY_HUB_TIER_RECOVERY") != "one-reviewed-delivery" ||
+		os.Getenv("AGENCY_HUB_TIER_RECOVERY") != mode ||
 		os.Getenv("AGENCY_COMMISSION_OPS_TENANT") != "tenant_37d7eee224105e97" {
 		return errors.New("explicit isolated domestic recovery command required")
 	}
@@ -121,6 +125,9 @@ func recoverTierDelivery(args []string) error {
 		return errors.New("invalid approval or unverified refund producers")
 	}
 	return tierReport(func(ctx context.Context, db *gorm.DB) (any, error) {
+		if reversal {
+			return agencyhub.RecoverTierReversal(ctx, db, approval.Scope, approval.current)
+		}
 		return agencyhub.RecoverTierDelivery(ctx, db, approval.Scope, approval.current)
 	})
 }

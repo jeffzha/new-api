@@ -27,6 +27,14 @@ type TierReview struct {
 // ReviewTierDelivery is deliberately restricted to the legacy domestic PG
 // worker's first blocked ordinary v1 settlement. Never start a worker here.
 func ReviewTierDelivery(ctx context.Context, db *gorm.DB, database string, deliveryID, userID, seq int64) (TierReview, error) {
+	return reviewTier(ctx, db, database, deliveryID, userID, seq, false)
+}
+
+func ReviewTierReversal(ctx context.Context, db *gorm.DB, database string, deliveryID, userID, seq int64) (TierReview, error) {
+	return reviewTier(ctx, db, database, deliveryID, userID, seq, true)
+}
+
+func reviewTier(ctx context.Context, db *gorm.DB, database string, deliveryID, userID, seq int64, reversal bool) (TierReview, error) {
 	if db == nil || db.Dialector.Name() != "postgres" || os.Getenv("OPS_GATEWAY_ID") != "gateway-production" ||
 		database == "" || deliveryID <= 0 || userID <= 0 || seq <= 0 || seq > 1200 {
 		return TierReview{}, errors.New("tier review requires a bounded domestic PostgreSQL scope")
@@ -46,7 +54,11 @@ func ReviewTierDelivery(ctx context.Context, db *gorm.DB, database string, deliv
 		if err := model.ValidateDomesticCommissionClaims(tx); err != nil {
 			return errors.New("unverified ownership guards")
 		}
-		report, refused = reviewTierSnapshot(tx, database, deliveryID, userID, seq)
+		if reversal {
+			report, _, refused = reviewTierReversalSnapshot(tx, database, deliveryID, userID, seq)
+		} else {
+			report, refused = reviewTierSnapshot(tx, database, deliveryID, userID, seq)
+		}
 		return refused
 	}, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {

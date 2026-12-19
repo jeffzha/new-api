@@ -29,11 +29,13 @@ func main() {
 func run() error {
 	// A read-only review must not initialize the application, run schema
 	// repairs or start the sender, even on a misconfigured host.
-	if len(os.Args) > 1 && os.Args[1] == "review-tier-delivery" {
-		return reviewTierDelivery(os.Args[2:])
-	}
-	if len(os.Args) > 1 && os.Args[1] == "recover-tier-delivery" {
-		return recoverTierDelivery(os.Args[2:])
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "review-tier-delivery", "review-tier-reversal":
+			return reviewTierDelivery(os.Args[2:], os.Args[1] == "review-tier-reversal")
+		case "recover-tier-delivery", "recover-tier-reversal":
+			return recoverTierDelivery(os.Args[2:], os.Args[1] == "recover-tier-reversal")
+		}
 	}
 	_ = godotenv.Load(".env")
 	common.InitEnv()

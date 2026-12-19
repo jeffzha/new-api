@@ -15,7 +15,7 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-func reviewTierDelivery(args []string) error {
+func reviewTierDelivery(args []string, reversal bool) error {
 	if len(args) != 4 || os.Getenv("OPS_GATEWAY_ID") != "gateway-production" || os.Getenv("SQL_DSN") == "" {
 		return errors.New("review-tier-delivery requires domestic PostgreSQL, expected database, delivery ID, user ID and money sequence")
 	}
@@ -28,6 +28,9 @@ func reviewTierDelivery(args []string) error {
 		ids[i] = n
 	}
 	return tierReport(func(ctx context.Context, db *gorm.DB) (any, error) {
+		if reversal {
+			return agencyhub.ReviewTierReversal(ctx, db, args[0], ids[0], ids[1], ids[2])
+		}
 		return agencyhub.ReviewTierDelivery(ctx, db, args[0], ids[0], ids[1], ids[2])
 	})
 }

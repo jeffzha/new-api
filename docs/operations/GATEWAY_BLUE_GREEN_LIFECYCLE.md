@@ -86,6 +86,17 @@
 
 仅检查 `cn-agency-d8ace7402-worker` 的普通重试，原错误必须是分层组件唯一键冲突。限资金序号 1–1200，每序号单事件，人民币 v1、两层正佣金、全实付、未退款且未分配 OPS；要求原始结算、操作、投递、前序回执、原文哈希和归属保护一致。先前正文已归档、缺证、混合资金、同序冲回、存在任务或投影时拒绝。摘要会随旧版再次领取而变化；成功只说明该次快照符合核验条件，**没有停领、锁单、授权、重投或入账功能**。不得据此发停机指令、跳过前序或开放多级财务接管。
 
+### 分层冲突单笔恢复（国内产品、一次性，仅限发布运维）
+
+`agency-hub recover-tier-delivery` 是原普通佣金消费者的受限入口，不是 OPS 接管开关。无菜单、HTTP 接口、定时任务、迁移、独立发件器和批量模式。普通构建没有三槽固定清单，不能执行。**不得用测试覆盖层、测试构建、只读核验摘要或仅有版本号直接操作生产账。**
+
+1. 先在可信构建机逐槽核对真实来源、不可变镜像、版本、退款用例和回退物。调用 `scripts/domestic_commission/tier_recovery.py` 的 `refund_fleet_ldflag(repo, slots)`，`repo` 是完整可信产品 Git 库；`slots` 的 `blue`、`green`、`standby` 分别为 `(完整提交, 从正式镜像提取的 new-api 路径, 核准构建清单 SHA256)`。要求全部包含 `10ea48854`，退款生成文件及契约和该提交一致；将返回值整体作为 `go build -trimpath -ldflags` 的参数构建 `./cmd/agency-hub`，留存输入和产物摘要。清单来自独立发布验收，不能用现场自报摘要代替。不得再回退到无修复版本；若有额外退款生成者或旧版仍可能生成退款，停止。原 Hub 不支持新分层键冲回，必须另有通过验收的退款消费和提现保护路径，才能放行真实入账。
+2. 满足同版本索引、外部发布互斥、上文负载与可用性门禁；核对同一主库、国内租户、旧后台唯一完整 ID 和启动身份、三网关完整 ID 与主进程、受益人、原账、资金来源和提现状态。单独审核一笔原单，执行上文只读命令。**一笔完成会让旧后台自行领取后面符合条件的单据**，必须预先核清后续顺序、兼容性及副作用。轮到该笔正常重试且核准证据仍新鲜时，才可执行一次；不可改到期时间或占用前任租约。
+3. 在宿主 PID 命名空间，以受保护的主库连接 `SQL_DSN` 显式设置 `OPS_GATEWAY_ID=gateway-production`、`AGENCY_COMMISSION_OPS_TENANT=tenant_37d7eee224105e97`、`AGENCY_HUB_BACKGROUND_DISABLED=true`、`AGENCY_HUB_AUTO_MIGRATE=false`、`AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED=false`、`OPS_DISTRIBUTOR_EVENTS_ENABLED=true`、`OPS_DISTRIBUTOR_STATS_COALESCE=true`、`OPS_DISTRIBUTOR_STATE_COALESCE=true` 和本命令独用的 `AGENCY_HUB_TIER_RECOVERY=one-reviewed-delivery`。不加载 `.env`，不得把这些临时变量写入常驻服务。`agency-hub recover-tier-delivery "$approved_sha256" < "$approval_file"`，只从重定向的本机私有普通文件读取（受限目录，0600，最多 4096 字节）。文件是 `cmd/agency-hub/tier_recovery.go` 的 `tierApproval` 紧凑 JSON，UTF-8 无 BOM、无换行；字段顺序如下：
+   - `scope`：`database`、`userId`、`deliveryId`、`moneySeq`、`evidenceSha256`、`approvedAt`（Unix 秒，30 秒内，摘要绑定投递原租约、尝试、原文及结算版本）。
+   - `refundFix`：完整 `10ea488541f2e268270984638ea3ad911f72dbca`；`producers`：按 blue、green、standby 排列的三项，每项依次 `role`、`pid`（宿主实际进程数字）、`start`（`/proc/PID/stat` 第 22 字段字符串）、`sha256`、`revision`。现场校验进程、启动标识和实际文件哈希；更新或重启须重验。摘要防漂移，不代替审批或访问控制。
+4. PostgreSQL 串行化事务，2 秒上限，语句 450ms、锁等待 60ms。依次锁原结算、原投递，复核证据，按现有租约机制领取、投影、记回执和发件，提交前核对两层流水、单次用量和三槽进程。输出投递、资金序号、原摘要、尝试次数与佣金微元。无回执、响应丢失或非零退出**先按原单查证，绝不自动重试**。查原租约、两层流水及余额、用量、日报、发件、OPS 同租户网关实际收件与投影，确认下一笔顺序；成功不是 OPS 收件或旧后台排空证明。撤回工具无需改表或常驻配置，已提交事实只能经正常核对及冲回处理。
+
 ### 同机 Agency Hub 完整后台交接
 
 只适用于已验证支持 `AGENCY_HUB_HANDOFF_DIR` 的国内产品 Linux Hub。此配置是同机互斥和排空手段，不授权开单或切流。不能用它给不识别该协议的旧进程补发回执；旧进程未能证明排空时保留原执行者及兼容消费者。**禁止向未配置或不支持该协议的进程发送 SIGUSR1。**

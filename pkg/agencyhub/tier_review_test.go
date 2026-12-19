@@ -2,6 +2,8 @@ package agencyhub
 
 import (
 	"context"
+	"errors"
+	"gorm.io/gorm"
 	"testing"
 	"time"
 
@@ -42,12 +44,19 @@ func TestReviewTierDeliveryRejectsOtherFundingAndIdentity(t *testing.T) {
 	}
 }
 
-func TestReviewTierDeliveryPostgres(t *testing.T) {
+func tierFixture(t *testing.T, missing bool) (*gorm.DB, string, agencycontract.BillingEvent, model.AgencyEventDelivery, model.AgencyBillingJournal, model.AgencySourceEvent) {
+	t.Helper()
 	t.Setenv("OPS_GATEWAY_ID", "gateway-production")
 	db := reconciliationConcurrentDB(t, "postgres")
 	var name string
 	require.NoError(t, db.Raw("SELECT current_database()").Scan(&name).Error)
 	e := reviewExample()
+	// Isolate balances from other external suites and repeated runs on this DB.
+	parent, leaf := e.UserID-2, e.UserID-1
+	e.AgencyID = &leaf
+	e.CommissionSplits[0].AgencyID = parent
+	e.CommissionSplits[1].AgencyID = leaf
+	e.CommissionSplits[1].ParentAgencyID = &parent
 	raw, err := common.Marshal(e)
 	require.NoError(t, err)
 	o := model.AgencyBillingOutbox{
@@ -73,19 +82,10 @@ func TestReviewTierDeliveryPostgres(t *testing.T) {
 	for _, row := range []any{&j, &op, &o, &d} {
 		require.NoError(t, db.Create(row).Error)
 	}
-	check := func(want string) TierReview {
-		r, err := ReviewTierDelivery(context.Background(), db, name, d.ID, e.UserID, 2)
-		if want != "" {
-			require.ErrorContains(t, err, want)
-			require.Zero(t, r)
-		} else {
-			require.NoError(t, err)
-			require.True(t, r.ReadOnly)
-			require.EqualValues(t, 1, r.PriorReceipts)
-		}
-		return r
+	if missing {
+		_, err := ReviewTierDelivery(context.Background(), db, name, d.ID, e.UserID, 2)
+		require.ErrorContains(t, err, "earlier delivery")
 	}
-	check("earlier delivery")
 	p := model.AgencyBillingOutbox{
 		EventID: common.GetUUID(), OperationID: common.GetUUID(), EventKind: "agency.billing_reserved",
 		SchemaVersion: e.SchemaVersion, UserID: e.UserID, MoneySeq: 1, EventCount: 1, Payload: "{}",
@@ -99,9 +99,27 @@ func TestReviewTierDeliveryPostgres(t *testing.T) {
 	for _, row := range []any{&p, &model.AgencyEventDelivery{EventID: p.EventID, Status: "done", ProcessedAt: &at}, &source} {
 		require.NoError(t, db.Create(row).Error)
 	}
+	return db, name, e, d, j, source
+}
+
+func TestReviewTierDeliveryPostgres(t *testing.T) {
+	db, name, e, d, j, source := tierFixture(t, true)
+	priorHash := source.PayloadHash
+	check := func(want string) TierReview {
+		r, err := ReviewTierDelivery(context.Background(), db, name, d.ID, e.UserID, 2)
+		if want != "" {
+			require.ErrorContains(t, err, want)
+			require.Zero(t, r)
+		} else {
+			require.NoError(t, err)
+			require.True(t, r.ReadOnly)
+			require.EqualValues(t, 1, r.PriorReceipts)
+		}
+		return r
+	}
 	require.NoError(t, db.Model(&source).Update("payload_hash", billingPayloadHash("changed")).Error)
 	check("earlier delivery")
-	require.NoError(t, db.Model(&source).Update("payload_hash", p.PayloadHash).Error)
+	require.NoError(t, db.Model(&source).Update("payload_hash", priorHash).Error)
 	one := check("")
 	require.Equal(t, one, check(""))
 	require.NoError(t, db.Model(&d).Update("lease_token", 12).Error)
@@ -112,6 +130,99 @@ func TestReviewTierDeliveryPostgres(t *testing.T) {
 	require.NoError(t, db.Model(&j).Update("reversed_quota", 1).Error)
 	check("refunded")
 	require.NoError(t, db.Model(&j).Update("reversed_quota", 0).Error)
-	require.NoError(t, db.Create(&model.AgencyCommissionLedger{EventID: e.EventID, AgencyID: 7, AmountMicros: 29, CurrencyCode: "CNY", EntryType: "earned"}).Error)
+	require.NoError(t, db.Create(&model.AgencyCommissionLedger{EventID: e.EventID, AgencyID: *e.AgencyID, AmountMicros: 29, CurrencyCode: "CNY", EntryType: "earned"}).Error)
 	check("existing ownership")
+}
+
+func TestRecoverTierDeliveryPostgres(t *testing.T) {
+	db, name, e, d, j, _ := tierFixture(t, false)
+	ctx := context.Background()
+	review, err := ReviewTierDelivery(ctx, db, name, d.ID, e.UserID, 2)
+	require.NoError(t, err)
+	p := TierRecovery{Database: name, UserID: e.UserID, DeliveryID: d.ID, MoneySeq: 2, Evidence: review.Evidence, ApprovedAt: time.Now().Unix()}
+	t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "false")
+	t.Setenv("OPS_DISTRIBUTOR_EVENTS_ENABLED", "true")
+	t.Setenv("OPS_DISTRIBUTOR_STATS_COALESCE", "true")
+	t.Setenv("OPS_DISTRIBUTOR_STATE_COALESCE", "true")
+	reject := func(x TierRecovery, stage string) {
+		t.Helper()
+		r, err := RecoverTierDelivery(ctx, db, x, func() bool { return true })
+		require.ErrorContains(t, err, stage)
+		require.Zero(t, r)
+	}
+	for _, change := range []func(*TierRecovery){
+		func(x *TierRecovery) { x.Database += "-wrong" },
+		func(x *TierRecovery) { x.UserID++ },
+		func(x *TierRecovery) { x.MoneySeq++ },
+		func(x *TierRecovery) { x.DeliveryID++ },
+		func(x *TierRecovery) { x.Evidence = billingPayloadHash("wrong") },
+		func(x *TierRecovery) { x.ApprovedAt -= 31 },
+	} {
+		x := p
+		change(&x)
+		reject(x, "")
+	}
+	// A refund holding the journal lock wins without the recovery waiting for it.
+	lock := db.Begin()
+	require.NoError(t, lock.Error)
+	require.NoError(t, model.AgencyLockForUpdate(lock).First(&model.AgencyBillingJournal{}, j.ID).Error)
+	reject(p, "original")
+	require.NoError(t, lock.Rollback().Error)
+	legacy := New(db, nil, Config{InstanceID: d.LeaseOwner})
+	ok, _, err := legacy.claimDeliveryContext(ctx, d)
+	require.NoError(t, err)
+	require.True(t, ok)
+	reject(p, "original")
+	require.NoError(t, db.Model(&d).Updates(map[string]any{"status": "retry", "lease_until": 0}).Error)
+	reject(p, "evidence")
+	review, err = ReviewTierDelivery(ctx, db, name, d.ID, e.UserID, 2)
+	require.NoError(t, err)
+	p.Evidence = review.Evidence
+	require.NoError(t, db.Model(&j).UpdateColumn("reversed_quota", 1).Error)
+	reject(p, "evidence")
+	require.NoError(t, db.Model(&j).UpdateColumn("reversed_quota", 0).Error)
+	// Fail after the projections and sender hooks. No done row, ledger,
+	// usage, receipt or queued OPS fact may escape the outer transaction.
+	var before int64
+	require.NoError(t, db.Model(&model.AgencyOpsEvent{}).Count(&before).Error)
+	const hook = "test:fail_tier_finish"
+	require.NoError(t, db.Callback().Update().After("gorm:update").Register(hook, func(tx *gorm.DB) {
+		m, ok := tx.Statement.Dest.(map[string]any)
+		if ok && tx.Statement.Table == d.TableName() && m["status"] == "done" {
+			tx.AddError(errors.New("cancel before commit"))
+		}
+	}))
+	reject(p, "projection")
+	require.NoError(t, db.Callback().Update().Remove(hook))
+	checks := 0
+	_, err = RecoverTierDelivery(ctx, db, p, func() bool { checks++; return checks == 1 })
+	require.ErrorContains(t, err, "receipt")
+	require.Equal(t, 2, checks)
+	after, err := ReviewTierDelivery(ctx, db, name, d.ID, e.UserID, 2)
+	require.NoError(t, err)
+	require.Equal(t, review, after)
+	var n int64
+	require.NoError(t, db.Model(&model.AgencyOpsEvent{}).Count(&n).Error)
+	require.Equal(t, before, n)
+	type result struct {
+		r   TierReceipt
+		err error
+	}
+	ch := make(chan result, 2)
+	for i := 0; i < 2; i++ {
+		go func() { r, err := RecoverTierDelivery(ctx, db, p, func() bool { return true }); ch <- result{r, err} }()
+	}
+	a, b := <-ch, <-ch
+	if a.err != nil {
+		a, b = b, a
+	}
+	require.NoError(t, a.err)
+	require.Error(t, b.err)
+	require.EqualValues(t, 58, a.r.CommissionMicros)
+	reject(p, "original")
+	ok, _, err = legacy.claimDeliveryContext(ctx, d)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.NoError(t, db.Model(&model.AgencyOpsEvent{}).Where("payload::jsonb->>'kind'='commissions' AND payload::jsonb->'record'->>'event_id'=?", e.EventID).Count(&n).Error)
+	require.EqualValues(t, 2, n)
 }

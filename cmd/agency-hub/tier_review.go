@@ -27,25 +27,31 @@ func reviewTierDelivery(args []string) error {
 		}
 		ids[i] = n
 	}
+	return tierReport(func(ctx context.Context, db *gorm.DB) (any, error) {
+		return agencyhub.ReviewTierDelivery(ctx, db, args[0], ids[0], ids[1], ids[2])
+	})
+}
+
+func tierReport(run func(context.Context, *gorm.DB) (any, error)) error {
 	db, err := gorm.Open(postgres.New(postgres.Config{DSN: os.Getenv("SQL_DSN"), PreferSimpleProtocol: true}), &gorm.Config{DisableAutomaticPing: true, Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
-		return errors.New("cannot configure review database")
+		return errors.New("cannot configure tier database")
 	}
 	pool, err := db.DB()
 	if err != nil {
-		return errors.New("review pool unavailable")
+		return errors.New("tier database pool unavailable")
 	}
 	defer pool.Close()
 	pool.SetMaxOpenConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	result, err := agencyhub.ReviewTierDelivery(ctx, db, args[0], ids[0], ids[1], ids[2])
+	result, err := run(ctx, db)
 	if err != nil {
 		return err
 	}
 	data, err := common.Marshal(result)
 	if err != nil {
-		return errors.New("cannot encode review report")
+		return errors.New("cannot encode tier report; reconcile original")
 	}
 	_, err = fmt.Println(string(data))
 	return err

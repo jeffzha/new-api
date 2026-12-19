@@ -32,6 +32,9 @@ func run() error {
 	if len(os.Args) > 1 && os.Args[1] == "review-tier-delivery" {
 		return reviewTierDelivery(os.Args[2:])
 	}
+	if len(os.Args) > 1 && os.Args[1] == "recover-tier-delivery" {
+		return recoverTierDelivery(os.Args[2:])
+	}
 	_ = godotenv.Load(".env")
 	common.InitEnv()
 	common.IsMasterNode = false

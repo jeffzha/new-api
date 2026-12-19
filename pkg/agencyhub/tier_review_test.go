@@ -157,6 +157,7 @@ func TestRecoverTierDeliveryPostgres(t *testing.T) {
 		func(x *TierRecovery) { x.DeliveryID++ },
 		func(x *TierRecovery) { x.Evidence = billingPayloadHash("wrong") },
 		func(x *TierRecovery) { x.ApprovedAt -= 31 },
+		func(x *TierRecovery) { x.RetryAt = review.RetryAt + 1 },
 	} {
 		x := p
 		change(&x)
@@ -178,6 +179,7 @@ func TestRecoverTierDeliveryPostgres(t *testing.T) {
 	review, err = ReviewTierDelivery(ctx, db, name, d.ID, e.UserID, 2)
 	require.NoError(t, err)
 	p.Evidence = review.Evidence
+	p.RetryAt = review.RetryAt
 	require.NoError(t, db.Model(&j).UpdateColumn("reversed_quota", 1).Error)
 	reject(p, "evidence")
 	require.NoError(t, db.Model(&j).UpdateColumn("reversed_quota", 0).Error)

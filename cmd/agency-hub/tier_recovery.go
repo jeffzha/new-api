@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/agencyhub"
@@ -31,6 +32,7 @@ type refundProducer struct {
 	Start    string `json:"start"`
 	SHA256   string `json:"sha256"`
 	Revision string `json:"revision"`
+	verified os.FileInfo
 }
 
 type tierApproval struct {
@@ -40,6 +42,12 @@ type tierApproval struct {
 }
 
 func (p refundProducer) current() bool {
+	if p.verified != nil {
+		info, err := os.Stat("/proc/" + strconv.Itoa(p.PID) + "/exe")
+		if err != nil || !os.SameFile(p.verified, info) {
+			return false
+		}
+	}
 	stat, err := os.ReadFile("/proc/" + strconv.Itoa(p.PID) + "/stat")
 	if err != nil {
 		return false
@@ -84,17 +92,47 @@ func (a tierApproval) verify() bool {
 			return false
 		}
 		h := sha256.New()
+		info, statErr := f.Stat()
 		_, err = io.Copy(h, f)
 		f.Close()
-		if err != nil || hex.EncodeToString(h.Sum(nil)) != p.SHA256 {
+		if statErr != nil || err != nil || hex.EncodeToString(h.Sum(nil)) != p.SHA256 {
 			return false
 		}
+		a.Producers[i].verified = info
 	}
 	return a.current()
 }
 
 func (a tierApproval) current() bool {
 	return len(a.Producers) == 3 && a.Producers[0].current() && a.Producers[1].current() && a.Producers[2].current()
+}
+
+// Optional, bounded preflight for the original retry. Hash the three binaries
+// before the due second, then wait without a DB connection or a reserved lease.
+// A different retry is never followed; the transaction rechecks the evidence.
+func (a tierApproval) awaitOriginal(ctx context.Context) error {
+	p := a.Scope
+	if p.RetryAt == 0 {
+		return nil
+	}
+	now := time.Now()
+	if p.ApprovedAt > now.Unix() || p.ApprovedAt <= now.Unix()-30 || p.RetryAt < p.ApprovedAt ||
+		p.RetryAt > p.ApprovedAt+3 || p.RetryAt < now.Unix() {
+		return errors.New("outside reviewed retry window")
+	}
+	if delay := time.Unix(p.RetryAt, 0).Sub(now); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if ctx.Err() != nil || time.Now().Unix() != p.RetryAt || !a.current() {
+		return errors.New("retry window or refund producer changed")
+	}
+	return nil
 }
 
 func recoverTierDelivery(args []string, reversal bool) error {
@@ -123,6 +161,9 @@ func recoverTierDelivery(args []string, reversal bool) error {
 	canonical, err := common.Marshal(approval)
 	if err != nil || !bytes.Equal(raw, canonical) || !approval.verify() {
 		return errors.New("invalid approval or unverified refund producers")
+	}
+	if err := approval.awaitOriginal(context.Background()); err != nil {
+		return err
 	}
 	return tierReport(func(ctx context.Context, db *gorm.DB) (any, error) {
 		if reversal {

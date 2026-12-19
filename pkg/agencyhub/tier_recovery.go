@@ -22,6 +22,7 @@ type TierRecovery struct {
 	MoneySeq   int64  `json:"moneySeq"`
 	Evidence   string `json:"evidenceSha256"`
 	ApprovedAt int64  `json:"approvedAt"`
+	RetryAt    int64  `json:"retryAt,omitempty"`
 }
 
 type TierReceipt struct {
@@ -99,7 +100,7 @@ func recoverTier(ctx context.Context, db *gorm.DB, p TierRecovery, stillCurrent 
 		} else {
 			review, err = reviewTierSnapshot(tx, p.Database, p.DeliveryID, p.UserID, p.MoneySeq)
 		}
-		if err != nil || review.Evidence != p.Evidence || !p.fresh(time.Now().Unix()) {
+		if err != nil || review.Evidence != p.Evidence || (p.RetryAt != 0 && p.RetryAt != review.RetryAt) || !p.fresh(time.Now().Unix()) {
 			return errors.New("review changed")
 		}
 		stage = "claim"

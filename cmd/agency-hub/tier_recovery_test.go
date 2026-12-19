@@ -1,10 +1,47 @@
 package main
 
 import (
-	"github.com/stretchr/testify/require"
+	"context"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestTierRecoveryWaitIsBoundedAndDoesNotFollowAnotherAttempt(t *testing.T) {
+	var a tierApproval
+	require.NoError(t, a.awaitOriginal(context.Background())) // previous protocol
+	now := time.Now().Unix()
+	a.Scope.ApprovedAt = now
+	a.Scope.RetryAt = now + 4
+	require.ErrorContains(t, a.awaitOriginal(context.Background()), "outside reviewed")
+	a.Scope.RetryAt = now - 1
+	require.ErrorContains(t, a.awaitOriginal(context.Background()), "outside reviewed")
+	a.Scope.RetryAt = now + 3
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, a.awaitOriginal(ctx), context.Canceled)
+	a.Scope.RetryAt = time.Now().Unix()
+	require.Error(t, a.awaitOriginal(context.Background())) // no verified processes
+}
+
+func TestTierRecoveryRechecksExecutableIdentity(t *testing.T) {
+	stat, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		t.Skip("requires procfs")
+	}
+	fields := strings.Fields(string(stat[strings.LastIndex(string(stat), ") ")+2:]))
+	exe, err := os.Stat("/proc/self/exe")
+	require.NoError(t, err)
+	p := refundProducer{PID: os.Getpid(), Start: fields[19], verified: exe}
+	require.True(t, p.current(), strconv.Itoa(os.Getpid()))
+	p.verified, err = os.Stat("/proc/self/stat")
+	require.NoError(t, err)
+	require.False(t, p.current())
+}
 
 func TestTierRecoveryRequiresExactThreeSlotBuild(t *testing.T) {
 	var pins []string

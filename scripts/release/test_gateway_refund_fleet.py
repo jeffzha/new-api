@@ -108,6 +108,35 @@ class ProtectedRouting(unittest.TestCase):
         self.answer = b'10.2.0.1 new-api-pricing-reserve\n'
         self.reject('rollback')
 
+    def test_reserve_proposal_requires_exact_source_and_all_four_routes(self):
+        alias = 'cn-gateway-bbbbbbbbb-reserve'
+        pin = dict(container=alias, revision='b'*40)
+        proxy = dict(handler='reverse_proxy', upstreams=[dict(dial=fleet.LEGACY_RESERVE+':3000')])
+        checked = dict(proxy, health_checks=dict(active=dict(interval=10_000_000_000)))
+        doc = dict(apps=dict(http=dict(servers=dict(domestic=[proxy, checked, checked, proxy]))),
+                   unrelated={'dial': 'another:8080'})
+        prior = copy.deepcopy(doc)
+        with self.assertRaises(ValueError):
+            fleet.reserve_proposal(doc, pin)
+        digest = hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        with patch.object(fleet, 'RESERVE_BASE', digest):
+            proposed = fleet.reserve_proposal(doc, pin)
+            self.assertEqual(prior, doc)
+            self.assertEqual(fleet._reserve_config(proposed, alias, fleet.LEGACY_RESERVE), prior)
+            with self.assertRaises(ValueError):
+                fleet.reserve_proposal(doc, dict(pin, revision='c'*40))
+        checked['transport'] = {'resolver': {'addresses': ['10.2.0.7:53']}}
+        with self.assertRaises(ValueError):
+            fleet._reserve_config(doc, fleet.LEGACY_RESERVE, alias)
+
+    def test_named_fallback_must_not_silently_use_legacy_approval(self):
+        active = b'{"dial":"cn-gateway-bbbbbbbbb-reserve:3000"}'
+        self.mark['caddyConfigSha256'] = self.doc['caddyConfigSha256'] = hashlib.sha256(active).hexdigest()
+        self.seal()
+        with patch.object(cli, 'docker', side_effect=lambda *a: self.answer if 'getent' in a else active):
+            self.reject('rollback')
+            self.reject('split', '--green-percent', '5')
+
     def test_old_index_cannot_be_reused_even_if_ready(self):
         write(self.root / 'fallback-indexes', dict(ready=True, site='gateway-production', revision='0'*40))
         self.reject('rollback')

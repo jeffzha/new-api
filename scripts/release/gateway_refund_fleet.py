@@ -75,14 +75,82 @@ def resolver(doc, dns, root):
             'unexpected resolver')
 
 
-def reserve(doc, edge, node, docker):
+LEGACY_RESERVE = 'new-api-pricing-reserve'
+# Bind only the four reviewed domestic emergency / static destinations. This
+# transformation produces an offline proposal, never a Caddy reload or a grant.
+RESERVE_BASE = '563635a53b862daf6c04b3ff4ae815c24dc1160e6a4da63f8b951df58f9dfc7b'
+
+
+def _reserve_name(pin):
+    name = 'cn-gateway-' + pin['revision'][:9] + '-reserve'
+    require(re.fullmatch('[0-9a-f]{40}', pin['revision']) and pin['container'] == name,
+            'wrong versioned reserve name')
+    return name
+
+
+def _reserve_config(source, previous, replacement):
+    body = json.dumps(source, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
+    require(body.count(previous.encode()) == 4
+            and replacement.encode() not in body, 'unreviewed reserve configuration')
+    result = json.loads(body)
+    intervals = []
+
+    def visit(item):
+        if isinstance(item, list):
+            for child in item:
+                visit(child)
+        elif isinstance(item, dict):
+            if item.get('upstreams') == [{'dial': previous + ':3000'}]:
+                require(item.get('handler') == 'reverse_proxy' and 'dynamic_upstreams' not in item
+                        and 'resolver' not in item.get('transport', {}), 'unexpected reserve proxy')
+                intervals.append(item.get('health_checks', {}).get('active', {}).get('interval'))
+                item['upstreams'] = [{'dial': replacement + ':3000'}]
+            for child in item.values():
+                visit(child)
+
+    visit(result['apps']['http']['servers'])
+    require(intervals.count(10_000_000_000) == intervals.count(None) == 2, 'missing reserve routes')
+    return result
+
+
+def reserve_proposal(source, pin):
+    raw = json.dumps(source, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
+    require(hashlib.sha256(raw).hexdigest() == RESERVE_BASE, 'unreviewed reserve baseline')
+    return _reserve_config(source, LEGACY_RESERVE, _reserve_name(pin))
+
+
+def reserve(doc, edge, node, docker, active):
     """The emergency and static routes can bypass both weighted DNS records."""
-    alias = 'new-api-pricing-reserve'
-    primary = doc['slots']['fallback']['address']
+    alias = LEGACY_RESERVE
+    pin = doc['slots']['fallback']
+    primary = pin['address']
+    versioned = 'reserveRoute' in doc
+    if versioned:
+        alias = _reserve_name(pin)
+        require(doc['reserveRoute'] == alias and node['Id'] == pin['containerId']
+                and node['State']['Health']['Status'] == 'healthy' and node['RestartCount'] == 0,
+                'unhealthy or unbound reserve')
+        config = json.loads(active)
+        root = Path('/proc', str(edge['State']['Pid']), 'root')
+        saved = root / 'config/caddy/autosave.json'
+        mounts = [m for m in edge['Mounts'] if m['Destination'] == '/etc/caddy'
+                  or m['Destination'].startswith('/etc/caddy/')]
+        require(len(mounts) == 1 and mounts[0]['Destination'] == '/etc/caddy' and not mounts[0]['RW']
+                and mounts[0]['Type'] == 'bind' and edge['Args'] == ['run', '--config', '/etc/caddy/entry.json'],
+                'unverified reserve startup')
+        startup = Path(mounts[0]['Source']) / 'entry.json'
+        require(startup.resolve(strict=True) == startup and startup.samefile(root / 'etc/caddy/entry.json')
+                and json.loads(startup.read_bytes()) == json.loads(saved.read_bytes()) == config,
+                'reserve runtime and startup differ')
+        _reserve_config(config, alias, LEGACY_RESERVE)
+    else:
+        require(not re.search(rb'cn-gateway-[0-9a-f]{9}-reserve', active), 'missing reserve binding')
     shared = edge['NetworkSettings']['Networks']
     endpoints = node['NetworkSettings']['Networks']
     accepted = {primary}
     compat = 'cn-gateway-backup-compat'
+    if versioned:
+        require(set(shared).intersection(endpoints) == {doc['network']}, 'ambiguous reserve network')
     if compat in endpoints and compat in shared:
         accepted.add(endpoints[compat]['IPAddress'])
     for network in (doc['network'], compat):
@@ -93,7 +161,8 @@ def reserve(doc, edge, node, docker):
     for entry in (Path(doc['dnsConfig']) / 'hosts', Path('/proc', str(edge['State']['Pid']), 'root/etc/hosts')):
         records = [line.partition('#')[0].lower().split() for line in entry.read_text().splitlines()]
         bound = [r[0] for r in records if alias in [v.rstrip('.') for v in r[1:]]]
-        require(not bound or (len(bound) == 1 and bound[0] in accepted), 'stale reserve override')
+        require(not bound or (not versioned and len(bound) == 1 and bound[0] in accepted),
+                'stale reserve override')
     rows = docker('exec', edge['Id'], 'getent', 'hosts', alias).decode().splitlines()
     require(len(rows) == 1 and rows[0].split()[0] in accepted, 'reserve resolves outside prepared fallback')
 

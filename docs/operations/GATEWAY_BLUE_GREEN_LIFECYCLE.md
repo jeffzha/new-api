@@ -46,6 +46,13 @@
 2. 由可信发布控制器保管同版本 `gateway_private_dns.py`、`gateway_refund_fleet.py`、`gateway_commission_assets.py`。互斥内提供独立受保护的 `releases/domestic-refund-fleet.json` 和路由标记的 `refundFleetSha256`（文件原字节）。记录包含 `site=gateway-production`、`network=new-api-seedance_edge`、`dnsConfig`、`dnsId`、`corefileSha256`、`caddyId`、`caddyConfigSha256`、`refundFix` 完整提交、`approvedRefundFleet`（上述 `-X main.approvedRefundFleet=` 右侧完整值）和 `slots`。其键 `blue/green/fallback` 依次对应 Hub 的 `blue/green/standby`。每槽包含 `verify_bound` 的五项固定字段、`container`、`address`、`releaseDir`、`readyForTraffic=true`、`argsSha256`（预审 Docker Args，空为 `[]`，紧凑 JSON、默认 ASCII 编码）、`assetsSha256` 和 `indexesSha256`。后两项对应 `prepared[槽]` 或当前 `preparedBlue/Green/Fallback` 下的独立回执原字节。静态回执来自 `verify_bound`，索引回执须有 `ready=true`、同一 `site` 和完整 `revision`，另留原始索引报告。每次换版、重建或重启都需重新验收。保护记录与标记由发布方独立保管，不能同时撤除、回滚到旧脚本或改用另一目录规避核验。
 3. 已登记后 `split --green-percent <比例>` 在改文件前重新核实正权重槽和备用，`rollback` 只要求已核准的热备可用，不再依赖故障主槽在线。两者均检查入口实际 `getent hosts new-api-pricing-reserve`、静态覆盖及受保护程序和回执。未登记的旧环境保持原紧急回退行为，`check-refund` 拒绝；仅有记录或仅有标记摘要也拒绝切换。新旧交接前后检查两次真实入口健康周期、实际连接和持久源；二文件顺序发布不等于跨文件事务。任何结果不明先复核实际解析与流量，禁止重放财务 POST。不得删除回执、改路由记录强行复用不兼容回退包。
 
+#### 国内产品：旧备用网络保留时独立验证新版热备
+
+- 旧入口仍解析 `new-api-pricing-reserve`，Docker 兼容网络上的别名可能遮蔽私有 DNS。旧入口、旧热备及其已有连接保持原样，不断开兼容网，不在生产 hosts 写死动态地址。此流程只供国内产品发布运维使用，没有前端菜单或按钮。
+- 在受保护的发布进程内，核实正式配置、静态资源、退款版本和真实启动来源；`gateway_refund_fleet.reserve_proposal(source, pin)` 仅对已核验的原配置生成内存候选，限定替换四处独立备用代理地址，两处保留 10 秒主动检查。其余路由、证书、普通上报、财务写权不变；源摘要变化立即重新评审。命名 `cn-gateway-<完整提交的前9位>-reserve`，使用 Docker 实际容器名，和入口只共享国内 edge 网络。先验收热备，在已有蓝绿持续服务的前提下再启动无公开端口的独立候选入口，跨两个健康检查周期实测所有备用路径、旧连接和依赖。先启入口可能缓存热备不可用状态，不能只看 `getent`。
+- 使用新名时，独立审核的 `domestic-refund-fleet.json` 须含 `reserveRoute`（必须等于该热备完整容器名），并按原流程绑定新入口与核准清单摘要。`check-refund`、`split`、`rollback` 均要求原生配置目录为只读挂载且启动文件、运行和自动保存内容一致、明示容器身份及仅有一个正确地址，拒绝静态覆盖或降回旧名。保留旧清单的原检查。入口和控制器须配套交付；配置生成或检查成功不等于登记、核准接流或授权接管。全站依赖、两端实际解析、独立证书管理和公网双协议交接另验，回退必须使用含退款修复的版本。
+
+
 ## 后台职责与数据库迁移分离
 
 - 两台正常 HTTP 网关继续使用 `NODE_TYPE=slave`。仅搬迁后台职责不能把候选改成 master；master 启动会执行数据库迁移及角色初始化，属于另一项受门禁约束的工作。

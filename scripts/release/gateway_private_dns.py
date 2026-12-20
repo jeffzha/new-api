@@ -165,7 +165,7 @@ def main():
             if record is not None:
                 ip = fleet.target(record, role, node, preparation(marker, role))
                 if role == 'fallback':
-                    fleet.reserve(record, caddy, node, docker)
+                    fleet.reserve(record, caddy, node, docker, active)
                 return ip
             if role != 'fallback':
                 return prepared(marker, node, preparation(marker, role))

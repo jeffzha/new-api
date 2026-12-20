@@ -61,6 +61,17 @@ def preparation(marker, color):
     return candidate
 
 
+def refund_record(path, marker):
+    # Unenrolled installations historically ship this controller as a single file.
+    if 'refundFleetSha256' not in marker:
+        try:
+            (path.parent / 'domestic-refund-fleet.json').lstat()
+        except FileNotFoundError:
+            return None
+    from gateway_refund_fleet import load
+    return load(path, marker)
+
+
 def replace_gateway_hosts(current, addresses, alternate):
     preserved = []
     for line in current.splitlines():
@@ -120,15 +131,17 @@ def main():
     operations = parser.add_subparsers(dest='operation', required=True)
     operations.add_parser('status')
     operations.add_parser('rollback')
+    operations.add_parser('check-refund')
     split = operations.add_parser('split')
     split.add_argument('--green-percent', type=int, choices=range(101), required=True)
     args = parser.parse_args()
-    marker = json.loads(args.marker.read_text())
-    if marker['mode'] != 'private-dns':
-        raise ValueError('Environment does not use private DNS routing')
     deploy = args.marker.parent.parent
-    with (deploy / '.gateway-blue-green.lock').open('a') as lock:
+    with (deploy / '.gateway-blue-green.lock').open('rb' if args.operation == 'check-refund' else 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        original = args.marker.read_bytes()
+        marker = json.loads(original)
+        if marker['mode'] != 'private-dns':
+            raise ValueError('Environment does not use private DNS routing')
         caddy = inspect(marker['caddy'])
         if caddy['Id'] != marker['caddyId']:
             raise ValueError('Caddy identity changed; confirm its new active configuration first')
@@ -142,20 +155,54 @@ def main():
                               'green': marker['green'], 'hosts': (root / 'hosts').read_text(),
                               'weights': (root / 'weights').read_text(), 'caddyUnchanged': True}, indent=2))
             return
-        if not inspect(marker['dns'])['State']['Running']:
+        dns = inspect(marker['dns'])
+        if not dns['State']['Running']:
             raise ValueError('Private resolver is not running')
-        if args.operation == 'rollback':
-            fallback = inspect(marker['fallback'])
-            if fallback['State'].get('Health', {}).get('Status') != 'healthy':
+        record = refund_record(args.marker, marker)
+
+        def address(role):
+            node = inspect(marker[role])
+            if record is not None:
+                ip = fleet.target(record, role, node, preparation(marker, role))
+                if role == 'fallback':
+                    fleet.reserve(record, caddy, node, docker)
+                return ip
+            if role != 'fallback':
+                return prepared(marker, node, preparation(marker, role))
+            if node['State'].get('Health', {}).get('Status') != 'healthy':
                 raise ValueError('Recorded fallback is not healthy')
-            ip = str(ipaddress.ip_address(fallback['NetworkSettings']['Networks'][marker['network']]['IPAddress']))
+            return str(ipaddress.ip_address(node['NetworkSettings']['Networks'][marker['network']]['IPAddress']))
+
+        def confirm():
+            if args.marker.read_bytes() != original or refund_record(args.marker, marker) != record:
+                raise ValueError('Routing evidence changed; keep current traffic')
+
+        if record is not None:
+            import gateway_refund_fleet as fleet
+            fleet.resolver(record, dns, root)
+        if args.operation == 'check-refund':
+            if record is None:
+                raise ValueError('No approved refund fleet')
+            for role in fleet.SLOTS:
+                address(role)
+            confirm()
+            print(json.dumps({'scope': 'domestic-refund-routing-only', 'verifiedSlots': 3,
+                              'refundFleetSha256': marker['refundFleetSha256'], 'trafficChanged': False}))
+            return
+        if args.operation == 'rollback':
+            # Don't make recovery depend on either failed primary being reachable.
+            ip = address('fallback')
+            confirm()
             atomic(root / 'weights', 'new-api\n' + ip + ' 100\n')
             atomic(root / 'hosts', replace_gateway_hosts((root / 'hosts').read_text(), [ip], ip))
         else:
             addresses = {}
             for color, share in (('blue', 100 - args.green_percent), ('green', args.green_percent)):
                 if share:
-                    addresses[color] = (prepared(marker, inspect(marker[color]), preparation(marker, color)), share)
+                    addresses[color] = (address(color), share)
+            if record is not None:
+                address('fallback')
+            confirm()
             # Update weights first, then atomically expose only prepared positive-weight targets.
             atomic(root / 'weights', 'new-api\n' + ''.join(f'{ip} {share}\n' for ip, share in addresses.values()))
             alternate = addresses.get('green', addresses.get('blue'))[0]

@@ -1,0 +1,138 @@
+import copy
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import gateway_private_dns as cli
+import gateway_refund_fleet as fleet
+
+
+def write(path, doc):
+    data = json.dumps(doc).encode()
+    path.write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+class ProtectedRouting(unittest.TestCase):
+    def setUp(self):
+        wd = tempfile.TemporaryDirectory()
+        self.addCleanup(wd.cleanup)
+        self.root = Path(wd.name)
+        self.record = self.root / 'releases' / fleet.RECORD
+        self.record.parent.mkdir()
+        self.marker = self.record.with_name('gateway-routing-mode.json')
+        (self.root / '.gateway-blue-green.lock').touch()
+        self.dns = self.root / 'dns'
+        self.dns.mkdir()
+        for name in ('hosts', 'weights', 'Corefile'):
+            (self.dns / name).write_text('old\n')
+        net = 'new-api-seedance_edge'
+        common = dict(caddyId='e'*64, caddyConfigSha256=hashlib.sha256(b'{}').hexdigest(),
+                      network=net, dnsConfig=str(self.dns))
+        self.mark = dict(common, mode='private-dns', caddy='edge', dns='dns',
+                         snapshotSite='gateway-production', prepared={})
+        self.doc = dict(common, refundFix=fleet.FIX, site='gateway-production', slots={}, dnsId='d'*64,
+                        corefileSha256=hashlib.sha256(b'old\n').hexdigest())
+        self.nodes = {'edge': {'Id': common['caddyId'], 'State': {'Pid': 'self'},
+                               'NetworkSettings': {'Networks': {net: {'NetworkID': 'lab'}}}},
+                      'dns': dict(Id='d'*64, State=dict(Running=True), Mounts=[dict(
+                          Source=str(self.dns), Destination='/config', Type='bind', RW=False)])}
+        for i, role in enumerate(fleet.SLOTS, 1):
+            name = 'cn-' + role
+            self.mark[role] = name
+            pin = dict(containerId=str(i)*64, imageId='sha256:'+'a'*64, revision='b'*40,
+                       binarySha256='c'*64, manifest='4'*64)
+            asset = self.root / (role + '-assets')
+            index = self.root / (role + '-indexes')
+            self.mark['prepared'][role] = dict(containerId=pin['containerId'], imageId=pin['imageId'],
+                                               assetsReceipt=str(asset), indexesReceipt=str(index))
+            self.doc['slots'][role] = dict(pin, address='10.2.0.'+str(i), container=name,
+                releaseDir=str(self.root), readyForTraffic=True, argsSha256=hashlib.sha256(b'[]').hexdigest(),
+                assetsSha256=write(asset, dict(pin, ready=True, startedAt='epoch', processId=5,
+                                   processStartTicks='100', scope='domestic-static-assets-only')),
+                indexesSha256=write(index, dict(ready=True, revision='b'*40, site='gateway-production')))
+            self.nodes[name] = dict(Name='/'+name, State=dict(Running=True), Path='/new-api', Args=[],
+                Config=dict(Labels={'release.scope': 'cn-refund-gateway'},
+                            Env=['OPS_GATEWAY_ID=gateway-production', 'NODE_TYPE=slave']),
+                NetworkSettings={'Networks': {net: dict(IPAddress='10.2.0.'+str(i), NetworkID='lab')}})
+        self.doc['approvedRefundFleet'] = ','.join(['b'*40+':'+'c'*64]*3)
+        self.seal()
+        self.answer = b'10.2.0.3 new-api-pricing-reserve\n'
+        self.runtime = self.enterContext(patch.object(fleet, '_runtime', return_value=('epoch', 4, 5, '100')))
+        self.enterContext(patch.object(cli, 'inspect', side_effect=lambda n: self.nodes[n]))
+        self.enterContext(patch.object(cli, 'docker', side_effect=lambda *a: self.answer if 'getent' in a else b'{}'))
+
+    def seal(self):
+        self.mark['refundFleetSha256'] = write(self.record, self.doc)
+        write(self.marker, self.mark)
+
+    def run_cli(self, *args):
+        with patch.object(sys, 'argv', ['cli', '--marker', str(self.marker), *args]):
+            cli.main()
+
+    def reject(self, *args):
+        with self.assertRaises((ValueError, OSError)):
+            self.run_cli(*args)
+        self.unchanged()
+
+    def unchanged(self):
+        for name in ('hosts', 'weights'):
+            self.assertEqual((self.dns / name).read_text(), 'old\n')
+
+    def test_read_only_and_emergency_recovery_without_primaries(self):
+        self.run_cli('check-refund')
+        self.assertEqual(self.runtime.call_count, 3)
+        self.unchanged()
+        for role in ('blue', 'green'):
+            del self.nodes['cn-'+role]
+        self.run_cli('rollback')
+        self.assertEqual((self.dns / 'weights').read_text(), 'new-api\n10.2.0.3 100\n')
+
+    def test_downgraded_marker_or_missing_file_stops_both_paths(self):
+        old = copy.deepcopy(self.mark)
+        old.pop('refundFleetSha256')
+        write(self.marker, old)
+        self.reject('rollback')
+        self.reject('split', '--green-percent', '10')
+        self.seal()
+        self.record.unlink()
+        self.reject('rollback')
+
+    def test_stale_alias_or_multiple_answers(self):
+        self.answer += b'10.2.0.5 new-api-pricing-reserve\n'
+        self.reject('split', '--green-percent', '0')
+        self.answer = b'10.2.0.1 new-api-pricing-reserve\n'
+        self.reject('rollback')
+
+    def test_old_index_cannot_be_reused_even_if_ready(self):
+        write(self.root / 'fallback-indexes', dict(ready=True, site='gateway-production', revision='0'*40))
+        self.reject('rollback')
+        self.reject('split', '--green-percent', '100')
+
+    def test_epoch_and_region_are_bound(self):
+        self.runtime.return_value = ('epoch', 4, 5, '101')
+        self.reject('rollback')
+        self.runtime.return_value = ('epoch', 4, 5, '100')
+        self.nodes['cn-green']['Config']['Env'][0] = 'OPS_GATEWAY_ID=other'
+        self.reject('split', '--green-percent', '1')
+        self.run_cli('split', '--green-percent', '0')
+        self.assertEqual((self.dns / 'weights').read_text(), 'new-api\n10.2.0.1 100\n')
+
+    def test_mismatched_hub_or_unapproved_standby(self):
+        self.doc['slots']['fallback']['revision'] = '7'*40
+        self.seal()
+        self.reject('rollback')
+        self.doc['slots']['fallback'].update(revision='b'*40, readyForTraffic=False)
+        self.seal()
+        self.reject('split', '--green-percent', '50')
+
+    def test_concurrent_change_keeps_route(self):
+        def drift(*args):
+            self.marker.write_bytes(self.marker.read_bytes()+b' ')
+            return 'epoch', 4, 5, '100'
+        self.runtime.side_effect = drift
+        self.reject('rollback')

@@ -38,6 +38,14 @@
 - `inspect` 按完整 ID 获取真实容器，`landing` 对当前候选直连 GET 首页并用同版本 `gateway-static-assets.py` 的 `entries` 解析，`direct` 对同一容器下载入口文件，`public` 从现用 HTTPS 入口下载全部文件。两种下载与上节一样验证状态、类型和内容，`guard` 检查原服务、锁、实时负载及变更中止条件。任一异常停止推进。首次和末次检查核对容器、启动时间、init 的唯一子进程、实际执行文件和挂载同源。容器重建后重新核验。
 - 仅把 `scope=domestic-static-assets-only` 的回执附到本次对应容器的独立记录。不可覆盖基镜像清单，不替代未挂载程序的镜像验收或索引、健康、职责、退路和正式入口审查；只读预演的回执不得用于放量。未通过正式接流验收时不得写入路由标记。保留原版本回退材料。
 
+### 国内佣金退款生产者：三槽核验与受限回退
+
+仅发布运维使用，无页面、按钮或新增服务。`python3 -B scripts/release/gateway_private_dns.py --marker /opt/new-api/deploy/releases/gateway-routing-mode.json check-refund` 在原网关锁内只读核验，结果看标准输出 `scope=domestic-refund-routing-only`、`verifiedSlots=3` 和退出状态。命令不自动登记、不启动服务，不表示公网、后台、财务单写、数据库或原单恢复已获准。外层编排负责其余互斥锁和持续保护，不能先单独占住子命令要取的网关锁。
+
+1. 首次登记前，按本文下方单笔恢复流程从独立可信构建及三份审批材料执行 `refund_fleet_ldflag`，取得包含修复的三槽固定清单。不能从现场自报版本拼出许可。核实候选经过生产级可写、回退、签名访问、职责及同版本索引验收，版本均支持分层退款；独立审核 Caddy 运行与重建配置、两个解析路径、备用别名、长连接、真实目标与备用职责。不能以只读预演替代，不能沿用旧版三个标签。此流程只支持 `NODE_TYPE=slave`、`release.scope=cn-refund-gateway`、只读绑定独立可执行文件的正式槽。先保留原服务，未满足上述条件不得启用。
+2. 由可信发布控制器保管同版本 `gateway_private_dns.py`、`gateway_refund_fleet.py`、`gateway_commission_assets.py`。互斥内提供独立受保护的 `releases/domestic-refund-fleet.json` 和路由标记的 `refundFleetSha256`（文件原字节）。记录包含 `site=gateway-production`、`network=new-api-seedance_edge`、`dnsConfig`、`dnsId`、`corefileSha256`、`caddyId`、`caddyConfigSha256`、`refundFix` 完整提交、`approvedRefundFleet`（上述 `-X main.approvedRefundFleet=` 右侧完整值）和 `slots`。其键 `blue/green/fallback` 依次对应 Hub 的 `blue/green/standby`。每槽包含 `verify_bound` 的五项固定字段、`container`、`address`、`releaseDir`、`readyForTraffic=true`、`argsSha256`（预审 Docker Args，空为 `[]`，紧凑 JSON、默认 ASCII 编码）、`assetsSha256` 和 `indexesSha256`。后两项对应 `prepared[槽]` 或当前 `preparedBlue/Green/Fallback` 下的独立回执原字节。静态回执来自 `verify_bound`，索引回执须有 `ready=true`、同一 `site` 和完整 `revision`，另留原始索引报告。每次换版、重建或重启都需重新验收。保护记录与标记由发布方独立保管，不能同时撤除、回滚到旧脚本或改用另一目录规避核验。
+3. 已登记后 `split --green-percent <比例>` 在改文件前重新核实正权重槽和备用，`rollback` 只要求已核准的热备可用，不再依赖故障主槽在线。两者均检查入口实际 `getent hosts new-api-pricing-reserve`、静态覆盖及受保护程序和回执。未登记的旧环境保持原紧急回退行为，`check-refund` 拒绝；仅有记录或仅有标记摘要也拒绝切换。新旧交接前后检查两次真实入口健康周期、实际连接和持久源；二文件顺序发布不等于跨文件事务。任何结果不明先复核实际解析与流量，禁止重放财务 POST。不得删除回执、改路由记录强行复用不兼容回退包。
+
 ## 后台职责与数据库迁移分离
 
 - 两台正常 HTTP 网关继续使用 `NODE_TYPE=slave`。仅搬迁后台职责不能把候选改成 master；master 启动会执行数据库迁移及角色初始化，属于另一项受门禁约束的工作。

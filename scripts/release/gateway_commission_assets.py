@@ -95,3 +95,67 @@ def stage(root, manifest, *, pin, additions, guard, verify):
     _check(guard() is True and _directory(root) == identity, 'release changed')
     return dict(revision=doc['release'], manifest=pin, staged=sorted(additions),
                 verified=len(files), trafficChanged=False)
+
+
+def _runtime(node, slot, root):
+    """Check both the immutable bind and the actual process behind Docker init."""
+    state = node['State']
+    _check(node['Id'] == slot['containerId'] and node['Image'] == slot['imageId']
+           and node['Config']['Labels']['org.opencontainers.image.revision'] == slot['revision']
+           and node['Config']['Entrypoint'] == ['/new-api'] and state['Status'] == 'running'
+           and not state['Paused'] and not state['Restarting'] and node['RestartCount'] == 0
+           and state.get('Health', {}).get('Status') == 'healthy', 'unverified slot')
+    mount, = [m for m in node['Mounts'] if m['Destination'] == '/new-api']
+    _check(mount['Type'] == 'bind' and mount['RW'] is False
+           and mount['Source'] == str(root / 'new-api'), 'unexpected runtime mount')
+    pid = state['Pid']
+    _check(type(pid) is int and pid > 1, 'invalid init pid')
+    if node['HostConfig'].get('Init') is True:
+        child, = Path('/proc', str(pid), 'task', str(pid), 'children').read_text().split()
+        pid = int(child)
+    process = Path('/proc', str(pid))
+    ticks = (process / 'stat').read_text().rsplit(') ', 1)[1].split()[19]
+    file = root / 'new-api'
+    info = file.lstat()
+    _check(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o222
+           and info.st_mode & 0o100 and info.st_nlink == 1 and (process / 'exe').samefile(file)
+           and (process / 'root/new-api').samefile(file), 'unverified executable')
+    with file.open('rb') as src:
+        _check(hashlib.file_digest(src, 'sha256').hexdigest() == slot['binarySha256'], 'binary mismatch')
+    return state['StartedAt'], state['Pid'], pid, ticks, info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def verify_bound(root, manifest, slot, *, inspect, landing, direct, public, guard):
+    """Return a per-container receipt. Never replace the shared base image record."""
+    root = Path(root)
+    identity = _directory(root)
+    raw = json.dumps(manifest, separators=(',', ':'), sort_keys=True).encode()
+    doc = json.loads(raw)
+    pin = dict(slot)
+    _check(set(pin) == {'containerId', 'imageId', 'revision', 'binarySha256', 'manifest'}
+           and all(re.fullmatch('[a-f0-9]{64}', pin[k]) for k in ('containerId', 'binarySha256', 'manifest'))
+           and re.fullmatch('sha256:[a-f0-9]{64}', pin['imageId'])
+           and re.fullmatch('[a-f0-9]{40}', pin['revision']) and doc['release'] == pin['revision']
+           and _sha(raw) == pin['manifest'], 'unapproved release')
+    files = doc['files']
+    refs = doc['entries']
+    _check(refs and sorted(set(refs)) == refs and set(refs) <= files.keys()
+           and all(re.fullmatch('/static/[A-Za-z0-9._/-]+', path)
+                   and not set(path[1:].split('/')) & {'', '.', '..'}
+                   and re.fullmatch('[a-f0-9]{64}', value) for path, value in files.items()), 'invalid manifest')
+
+    def snapshot():
+        _check(guard() is True and identity == _directory(root), 'release changed')
+        node = inspect(pin['containerId'])
+        stamp = _runtime(node, pin, root)
+        _check(landing(node) == refs, 'HTML does not match bundle')
+        return node, stamp
+
+    node, before = snapshot()
+    for path in refs:
+        _check(guard() is True and direct(node, path, files[path]) is True, 'entry differs')
+    for path, expected in files.items():
+        _check(guard() is True and public(path, expected) is True, 'archive differs')
+    _check(snapshot()[1] == before and guard() is True, 'process changed')
+    return dict(pin, ready=True, files=len(files), entries=len(refs), startedAt=before[0],
+                processStartTicks=before[3], processId=before[2], scope='domestic-static-assets-only')

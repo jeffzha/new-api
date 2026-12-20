@@ -104,7 +104,15 @@ func (a tierApproval) verify() bool {
 }
 
 func (a tierApproval) current() bool {
-	return len(a.Producers) == 3 && a.Producers[0].current() && a.Producers[1].current() && a.Producers[2].current()
+	if len(a.Producers) != 3 || !onlyApprovedGateways("/proc", a.Producers) {
+		return false
+	}
+	for _, p := range a.Producers {
+		if p.verified == nil || !p.current() {
+			return false
+		}
+	}
+	return true
 }
 
 // Optional, bounded preflight for the original retry. Hash the three binaries

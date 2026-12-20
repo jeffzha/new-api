@@ -229,13 +229,14 @@ class IntegratedTest(unittest.TestCase):
         versions = {'deliver': 'c'*64, 'binding-watch': 'c'*64, 'review': 'd'*64, 'project': 'e'*64}
         receipts = {role: (f'{role}.json', dict(mode='read-only', region='domestic-product',
                     bindingReady=True, storagePreviewReady=True, containerId='a'*64, bridgeSha256='b'*64,
+                    previewOnly=False, bridgeProfileSha256='7'*64,
                     workerSha256=version, tenant=route.TENANT, gateway=release.GATEWAY,
                     handoffRole=role, hubStartedAt=hub_start, hubPid=41,
                     observedAt=(start + timedelta(seconds=i)).isoformat()))
                     for i, (role, version) in enumerate(versions.items(), 1)}
         receipts['binding-watch'][1]['deliveryRun'] = manager
 
-        def verify(records, units=(active, active), nodes=(hub, hub)):
+        def verify(records, units=(active, active), nodes=(hub, hub), profile='7'*64):
             with tempfile.TemporaryDirectory() as folder, patch('integrated.subprocess.check_output', side_effect=units):
                 paths = {}
                 for role, (file, record) in records.items():
@@ -245,9 +246,24 @@ class IntegratedTest(unittest.TestCase):
                     path.chmod(0o600)
                 live = iter(nodes)
                 return release.check_bridge_receipts('a'*64, 'b'*64, versions, paths, started=start, checked=end,
-                                                     inspect_hub=lambda cid: next(live))
+                                                     inspect_hub=lambda cid: next(live), original_profile=profile)
 
-        self.assertEqual(verify(receipts)['bridgeReceiptsChecked'], 4)
+        proof = verify(receipts)
+        self.assertEqual(proof['bridgeReceiptsChecked'], 4)
+        self.assertEqual(proof['bridgeProfileSha256'], '7'*64)
+        for incorrect in (None, '', '7'*63, '8'*64):
+            with self.subTest(profile=incorrect), self.assertRaisesRegex(ValueError, 'profile'):
+                verify(receipts, profile=incorrect)
+        for role in versions:
+            for key, invalid in [('previewOnly', True), ('previewOnly', 0), ('previewOnly', 'false'),
+                                 ('previewOnly', None), ('bridgeProfileSha256', None), ('bridgeProfileSha256', '9'*64)]:
+                changed = copy.deepcopy(receipts)
+                if invalid is None:
+                    del changed[role][1][key]
+                else:
+                    changed[role][1][key] = invalid
+                with self.subTest(role=role, key=key, value=invalid), self.assertRaisesRegex(ValueError, 'profile'):
+                    verify(changed)
         with self.assertRaises(ValueError):
             verify({k: v for k, v in receipts.items() if k != 'project'})
         for field, bad in [('tenant', 'other'), ('gateway', 'overseas'), ('containerId', '1'*64),

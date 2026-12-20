@@ -370,17 +370,22 @@ def _live_bridge_run(container_id, inspect_hub):
             dict(service=unit, invocation=row['InvocationID'], pid=int(row['MainPID'])))
 
 
-def check_bridge_receipts(container_id, bridge_hash, workers, paths, *, started, checked, inspect_hub):
+def check_bridge_receipts(container_id, bridge_hash, workers, paths, *, started, checked, inspect_hub,
+                          original_profile):
     """Compare four independent checker results to an approved candidate.
 
     The host adapter supplies trusted per-unit results and a UTC observation
     window bounded by the candidate's latest start and the actual reread.
     inspect_hub must return fresh local Docker inspect data for the full ID.
+    original_profile is pinned on the serving predecessor before the move,
+    independently of the candidate and the four receipt files.
     This is never permission to stop a worker or activate its replacement.
     """
     def digest(value):
         return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
 
+    if not digest(original_profile):
+        raise ValueError('original domestic bridge profile required')
     if (not digest(container_id) or not digest(bridge_hash) or
             set(workers) != set(BRIDGE_ROLES) or set(paths) != set(BRIDGE_ROLES) or
             not all(digest(value) for value in workers.values()) or
@@ -399,6 +404,10 @@ def check_bridge_receipts(container_id, bridge_hash, workers, paths, *, started,
         if (receipt.get('handoffRole') != role or receipt.get('hubStartedAt') != hub_start
                 or type(receipt.get('hubPid')) is not int or receipt['hubPid'] != hub_pid):
             raise ValueError(f'{role}: wrong role or Hub run')
+        # The checker is always read-only. A preview-only target cannot take
+        # over the live bridge even if storage-preview and binding succeeded.
+        if receipt.get('previewOnly') is not False or receipt.get('bridgeProfileSha256') != original_profile:
+            raise ValueError(f'{role}: preview-only or unverified domestic bridge profile')
         if role == 'binding-watch':
             if (receipt.get('deliveryRun') != manager or type(receipt['deliveryRun']['pid']) is not int):
                 raise ValueError('running delivery manager not verified')
@@ -416,7 +425,8 @@ def check_bridge_receipts(container_id, bridge_hash, workers, paths, *, started,
         seen_times.add(observed_at)
     if _live_bridge_run(container_id, inspect_hub) != (hub_start, hub_pid, manager):
         raise ValueError('bridge changed while reading receipts')
-    return {'bridgeReceiptsChecked': len(seen_files), 'containerId': container_id}
+    return {'bridgeReceiptsChecked': len(seen_files), 'containerId': container_id,
+            'bridgeProfileSha256': original_profile}
 
 
 def gateway_settings(network):

@@ -798,6 +798,174 @@ func TestTaskAdaptorMapsJSContract(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestDoubaoUzoomVideoLifecycle(t *testing.T) {
+	const (
+		base  = "https://api.uzoomtech.com"
+		alias = "doubao-seedance-2-0-260128"
+		fast  = "doubao-seedance-2-0-fast-260128"
+	)
+	source, err := plugins.Source("doubao")
+	require.NoError(t, err)
+	plugin, err := pluginruntime.NewRegistry().RegisterFactory(source, pluginruntime.Options{Key: "doubao"})
+	require.NoError(t, err)
+	info := &relaycommon.RelayInfo{
+		ChannelMeta:     &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeDoubaoVideo, ChannelBaseUrl: base + "/", ApiKey: "test-key", UpstreamModelName: fast},
+		OriginModelName: alias, TaskRelayInfo: &relaycommon.TaskRelayInfo{PublicTaskID: "task_public"},
+	}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+	c.Set(pluginruntime.ContextKeyPinnedEndpoint, pluginruntime.PinnedEndpoint{Plugin: plugin, Protocol: "openai_video", Model: alias})
+	c.Set(pluginruntime.ContextKeyProtocolRequest, pluginruntime.ProtocolRequestContext{
+		Protocol: "openai_video", Model: alias,
+		RouteRequestContext: pluginruntime.RouteRequestContext{Body: map[string]any{"kind": "json", "value": map[string]any{
+			"model": alias, "prompt": "A red paper boat", "seconds": "4", "resolution": "480p",
+			"metadata": map[string]any{"ratio": "16:9", "generate_audio": false, "model": "untrusted"},
+		}}},
+	})
+	adaptor := New(plugin)
+	adaptor.Init(info)
+	require.Nil(t, adaptor.ValidateRequestAndSetAction(c, info))
+	url, err := adaptor.BuildRequestURL(info)
+	require.NoError(t, err)
+	assert.Equal(t, base+"/v1/videos", url)
+	req := httptest.NewRequest(http.MethodPost, url, nil)
+	require.NoError(t, adaptor.BuildRequestHeader(c, req, info))
+	assert.Equal(t, "Bearer test-key", req.Header.Get("Authorization"))
+	assert.Equal(t, "application/json", req.Header.Get("Content-Type"))
+	assert.Equal(t, "application/json", req.Header.Get("Accept"))
+	body, err := adaptor.BuildRequestBody(c, info)
+	require.NoError(t, err)
+	wire, err := io.ReadAll(body)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"model":"doubao-seedance-2-0-fast-260128","prompt":"A red paper boat","duration":4,"resolution":"480p","ratio":"16:9","generate_audio":false}`, string(wire))
+	facts, err := adaptor.ExtractUsageFactsValidated(c, info)
+	require.NoError(t, err)
+	assert.Equal(t, "480p", facts["resolution"])
+	assert.EqualValues(t, 38430, facts["tokens"])
+	resp := &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"task_upstream","object":"video","status":"queued","progress":"0"}`))}
+	parsed, taskErr := adaptor.ParseResponse(c, resp, info)
+	require.Nil(t, taskErr)
+	require.NotNil(t, parsed)
+	task := &model.Task{
+		TaskID: info.PublicTaskID, Properties: model.Properties{OriginModelName: alias, UpstreamModelName: fast},
+		PrivateData: model.TaskPrivateData{UpstreamTaskID: parsed.UpstreamTaskID, PluginState: parsed.PluginState}, Data: parsed.TaskData,
+	}
+	// A new poller has no request-scoped state. Only the persisted task links the two steps.
+	poller := New(plugin)
+	client, err := service.GetHttpClientWithProxy("")
+	require.NoError(t, err)
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+	client.Transport = mediaProbeTestTransport(func(r *http.Request) (*http.Response, error) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, base+"/v1/videos/task_upstream", r.URL.String())
+		assert.Equal(t, "Bearer test-key", r.Header.Get("Authorization"))
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})
+	query, err := poller.FetchTask(base, "test-key", task, "")
+	require.NoError(t, err)
+	defer query.Body.Close()
+	for _, tc := range []struct{ body, status, progress string }{
+		{`{"id":"task_upstream","status":"queued","progress":"0"}`, "QUEUED", "0%"},
+		{`{"id":"task_upstream","status":"in_progress","progress":"50"}`, "IN_PROGRESS", "50%"},
+		{`{"id":"task_upstream","object":"video","status":"completed","progress":"100","completed_at":200}`, "SUCCESS", "100%"},
+	} {
+		result, err := poller.ParseTaskResult(task, query, []byte(tc.body))
+		require.NoError(t, err)
+		require.Equal(t, tc.status, result.Status)
+		assert.Equal(t, tc.progress, result.Progress)
+		assert.Empty(t, result.Url)
+		assert.Empty(t, result.UsageFacts, "missing usage must not overwrite the submitted estimate with zero")
+		task.Status, task.Progress, task.Data = model.TaskStatus(result.Status), result.Progress, []byte(tc.body)
+		if task.Status != model.TaskStatusSuccess {
+			artifacts, err := poller.ListArtifacts(task)
+			require.NoError(t, err)
+			assert.Empty(t, artifacts)
+		}
+	}
+	task.FinishTime = 200
+	rendered, err := poller.ConvertToOpenAIVideo(task)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"id":"task_public","object":"video","model":"doubao-seedance-2-0-260128","status":"completed","progress":100,"created_at":0,"completed_at":200}`, string(rendered))
+	artifacts, err := poller.ListArtifacts(task)
+	require.NoError(t, err)
+	require.Equal(t, []channel.TaskArtifact{{Key: "video", Type: "video"}}, artifacts)
+	poller.Init(info)
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		download, err := poller.BuildContentRequest(task, "video", channel.TaskArtifactClientRequest{Method: method})
+		require.NoError(t, err)
+		require.NotNil(t, download)
+		assert.Equal(t, base+"/v1/videos/task_upstream/content", download.URL)
+		assert.Equal(t, method, download.Method)
+		assert.Equal(t, "Bearer test-key", download.Headers["Authorization"])
+		assert.False(t, download.Credentialless)
+	}
+	info.ChannelBaseUrl = base + ".invalid"
+	_, err = poller.BuildContentRequest(task, "video", channel.TaskArtifactClientRequest{Method: http.MethodGet})
+	assert.Error(t, err)
+	_, err = poller.FetchTask(info.ChannelBaseUrl, "test-key", task, "")
+	assert.Error(t, err)
+
+	for _, tc := range []struct{ body, status, reason string }{
+		{`{"id":"task_other","status":"completed"}`, "UNKNOWN", "UZOOM task ID mismatch"},
+		{`{"status":"failed","error":{"message":"generation rejected"}}`, "FAILURE", "generation rejected"},
+		{`{"status":"canceled"}`, "FAILURE", "canceled"},
+		{`{"status":"unexpected"}`, "UNKNOWN", "unrecognized status: unexpected"},
+	} {
+		result, err := poller.ParseTaskResult(task, query, []byte(tc.body))
+		require.NoError(t, err)
+		assert.Equal(t, tc.status, result.Status)
+		assert.Equal(t, tc.reason, result.Reason)
+	}
+	result, err := poller.ParseTaskResult(task, query, []byte(`{"status":"completed","usage":{"total_tokens":42000},"content":{"video_url":"https://ignored.invalid/file"}}`))
+	require.NoError(t, err)
+	assert.Empty(t, result.Url)
+	assert.EqualValues(t, 42000, result.UsageFacts["tokens"])
+	assert.Equal(t, 42000, result.TotalTokens)
+}
+
+func TestDoubaoUzoomSubmissionScope(t *testing.T) {
+	const base = "https://api.uzoomtech.com"
+	const fast = "doubao-seedance-2-0-fast-260128"
+	source, err := plugins.Source("doubao")
+	require.NoError(t, err)
+	plugin, err := pluginruntime.NewRegistry().RegisterFactory(source, pluginruntime.Options{Key: "doubao"})
+	require.NoError(t, err)
+	for _, tc := range []struct{ host, model string }{
+		{base + ".invalid", fast}, {base, "doubao-seedance-2-5-260628"}, {"https://ark.cn-beijing.volces.com", fast},
+	} {
+		ctx := map[string]any{"baseUrl": tc.host, "upstreamModel": tc.model, "requestBody": map[string]any{"prompt": "test"}}
+		value, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+		require.NoError(t, err)
+		var request requestDescriptor
+		require.NoError(t, convert(value, &request))
+		assert.Equal(t, tc.host+"/api/v3/contents/generations/tasks", request.URL)
+	}
+	// Existing tasks have no saved UZOOM protocol and must continue using the native endpoint.
+	ctx := map[string]any{"baseUrl": base, "upstreamModel": fast, "taskId": "old_task"}
+	value, err := plugin.Engine.Call(t.Context(), "buildQueryRequest", ctx)
+	require.NoError(t, err)
+	var request requestDescriptor
+	require.NoError(t, convert(value, &request))
+	assert.Equal(t, base+"/api/v3/contents/generations/tasks/old_task", request.URL)
+	for _, invalid := range []map[string]any{
+		{"duration": 3}, {"seconds": 4.5}, {"metadata": map[string]any{"duration": 16}},
+		{"videos": []string{"https://example.invalid/input.mp4"}}, {"metadata": map[string]any{"content": []any{map[string]any{"type": "video_url"}}}},
+	} {
+		invalid["prompt"] = "test"
+		ctx["requestBody"] = invalid
+		_, err := plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+		assert.Error(t, err)
+	}
+	ctx["requestBody"] = map[string]any{"prompt": "test", "duration": 5, "ratio": "9:16", "generate_audio": false, "input_reference": "https://example.invalid/frame.png"}
+	value, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", ctx)
+	require.NoError(t, err)
+	require.NoError(t, convert(value, &request))
+	wire, err := common.Marshal(request.Body)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"model":"doubao-seedance-2-0-fast-260128","prompt":"test","duration":5,"ratio":"9:16","resolution":"720p","generate_audio":false,"images":["https://example.invalid/frame.png"]}`, string(wire))
+}
+
 func TestTaskAdaptorPreservesSoraVideoResponseFields(t *testing.T) {
 	source, err := plugins.Source("sora")
 	require.NoError(t, err)

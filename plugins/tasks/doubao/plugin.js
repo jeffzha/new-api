@@ -7,7 +7,7 @@ export const meta = {
     en: "Volcengine Doubao Seedance video generation (text-to-video, image-to-video, and video-to-video)",
     zh: "火山引擎豆包 Seedance 视频生成（文生视频、图生视频、视频生视频）",
   },
-  version: "1.0.4",
+  version: "1.0.5",
   author: { name: "QuantumNous" },
   // Channel 1000 is also allowed to advertise the shared OpenAI video
   // protocol for the same model names.  After distribution the host swaps
@@ -124,12 +124,24 @@ function normalizeResolution(value) {
   return "480p";
 }
 
-// Dengjia bills omitted resolution at its high tier even for 720p output.
-// Resolve once under the same rules in both the estimate and the wire body.
-function dengjiaResolution(ctx) {
-  if (!/^https:\/\/apihub\.dengjia-ai\.com\/?$/i.test(trimmed(ctx.baseUrl))) return null;
-  const model = ctx.upstreamModel || ctx.model;
-  if (!["doubao-seedance-2-0-260128", "doubao-seedance-2-5-260628", "doubao-seedance-2.0-pro", "doubao-seedance-2.5-pro"].includes(model)) return null;
+const UZOOM_BASE = "https://api.uzoomtech.com";
+
+function isUzoomHost(ctx) {
+  return trimmed(ctx.baseUrl).toLowerCase().replace(/\/$/, "") === UZOOM_BASE;
+}
+
+function isUzoomFast(ctx) {
+  return isUzoomHost(ctx) && (ctx.upstreamModel || ctx.model) === "doubao-seedance-2-0-fast-260128";
+}
+
+// Dengjia bills omitted resolution at its high tier; UZOOM may omit completion usage.
+// Resolve both the estimate and the wire body from the same fields.
+function explicitResolution(ctx) {
+  if (!isUzoomFast(ctx)) {
+    if (!/^https:\/\/apihub\.dengjia-ai\.com\/?$/i.test(trimmed(ctx.baseUrl))) return null;
+    const model = ctx.upstreamModel || ctx.model;
+    if (!["doubao-seedance-2-0-260128", "doubao-seedance-2-5-260628", "doubao-seedance-2.0-pro", "doubao-seedance-2.5-pro"].includes(model)) return null;
+  }
   const req = ctx.requestBody || {};
   const metadata = req.metadata || {};
   for (const value of [metadata.resolution, req.resolution, req.size, metadata.size]) {
@@ -141,6 +153,57 @@ function dengjiaResolution(ctx) {
     throw new Error("invalid video resolution");
   }
   return "720p";
+}
+
+function uzoomDuration(req) {
+  const metadata = req.metadata || {};
+  const seconds = Number(req.seconds ?? req.duration ?? metadata.duration ?? metadata.seconds ?? 4);
+  if (!Number.isInteger(seconds) || seconds < 4 || seconds > 15) throw new Error("duration must be an integer between 4 and 15 seconds");
+  return seconds;
+}
+
+function uzoomVideoBody(ctx) {
+  const req = ctx.requestBody;
+  const metadata = req.metadata || {};
+  if (typeof metadata !== "object" || Array.isArray(metadata)) throw new Error("metadata must be an object");
+  if (req.content && metadata.content) throw new Error("provide content only once");
+  const content = metadata.content ?? req.content ?? [];
+  if (!Array.isArray(content)) throw new Error("content must be an array");
+  const texts = [];
+  const images = [].concat(req.images || [], req.image || [], req.input_reference || [], metadata.images || []);
+  for (const source of [req, metadata]) {
+    if (source.video || source.videos || source.video_url || source.audio || source.audios || source.audio_url || source.frames) {
+      throw new Error("UZOOM requires a duration and does not support video or audio references");
+    }
+  }
+  for (const item of content) {
+    if (item && item.type === "text" && typeof item.text === "string") texts.push(item.text);
+    else if (item && item.type === "image_url" && item.image_url) images.push(item.image_url.url || item.image_url);
+    else throw new Error("unsupported UZOOM reference type");
+  }
+  const prompt = req.prompt || texts.join("\n");
+  if (typeof prompt !== "string" || !prompt.trim()) throw new Error("prompt is required");
+  if (images.length > 9 || images.some((url) => typeof url !== "string" || !url.trim())) throw new Error("expected up to 9 image URLs");
+  const body = { model: ctx.upstreamModel || ctx.model, prompt, duration: uzoomDuration(req), resolution: explicitResolution(ctx) };
+  if (images.length) body.images = images;
+  const ratio = req.ratio ?? req.aspect_ratio ?? metadata.ratio ?? metadata.aspect_ratio;
+  if (ratio != null) {
+    if (!["16:9", "4:3", "1:1", "3:4", "9:16", "21:9", "adaptive"].includes(ratio)) throw new Error("unsupported ratio");
+    body.ratio = ratio;
+  }
+  const audio = req.generate_audio ?? metadata.generate_audio;
+  if (audio != null) {
+    if (![true, false, "true", "false"].includes(audio)) throw new Error("generate_audio must be a boolean");
+    body.generate_audio = audio === true || audio === "true";
+  }
+  return body;
+}
+
+function uzoomTaskURL(ctx, id) {
+  if (!isUzoomHost(ctx) || typeof id !== "string" || !/^[\w-]+$/.test(id)) {
+    throw new Error("invalid UZOOM video endpoint or task ID");
+  }
+  return UZOOM_BASE + "/v1/videos/" + id;
 }
 
 function hasVideo(content) {
@@ -277,9 +340,17 @@ export const native = {
 
 export function buildSubmitRequest(ctx) {
   const req = ctx.requestBody;
+  const headers = { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + ctx.apiKey };
+  if (isUzoomFast(ctx)) {
+    const body = uzoomVideoBody(ctx);
+    return {
+      url: UZOOM_BASE + "/v1/videos", method: "POST", headers, body,
+      action: body.images ? "image_to_video" : "text_to_video", rewriteModel: body.model,
+    };
+  }
   const metadata = req.metadata || {};
   const body = Object.assign({ model: req.model || "", content: [] }, metadata);
-  const resolution = dengjiaResolution(ctx);
+  const resolution = explicitResolution(ctx);
   if (resolution) body.resolution = resolution;
   const imageContent = [];
   const images = Array.isArray(req.images) ? req.images : [];
@@ -295,7 +366,7 @@ export function buildSubmitRequest(ctx) {
   return {
     url: ctx.baseUrl + "/api/v3/contents/generations/tasks",
     method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json", Authorization: "Bearer " + ctx.apiKey },
+    headers,
     body: body,
     action: hasReference ? "image_to_video" : "text_to_video",
     rewriteModel: body.model,
@@ -304,18 +375,23 @@ export function buildSubmitRequest(ctx) {
 
 export function parseSubmitResponse(ctx, resp) {
   if (!resp.body || !resp.body.id) throw new Error("task_id is empty");
+  // Only switch polling and downloads for tasks actually submitted via /v1/videos.
+  if (isUzoomFast(ctx)) {
+    uzoomTaskURL(ctx, resp.body.id);
+    return { taskId: resp.body.id, taskData: resp.body, state: { uzoomVideo: true } };
+  }
   return { taskId: resp.body.id, taskData: resp.body };
 }
 
 export function extractUsage(ctx) {
   const req = ctx.requestBody || {};
   const metadata = req.metadata || {};
-  const selected = dengjiaResolution(ctx);
+  const selected = explicitResolution(ctx);
   if (ctx.usagePurpose === "billing_ratios") {
     const ratio = videoInputRatio(ctx.upstreamModel || ctx.model, selected || metadata.resolution, metadata.content);
     return ratio === 1 ? null : { video_input_ratio: ratio };
   }
-  let seconds = Number(req.seconds || req.duration || metadata.duration || 0);
+  let seconds = isUzoomFast(ctx) ? uzoomDuration(req) : Number(req.seconds || req.duration || metadata.duration || 0);
   if (!Number.isFinite(seconds) || seconds <= 0) {
     const frames = Number(metadata.frames);
     seconds = Number.isFinite(frames) && frames > 0 ? Math.floor(frames / 24) : 15;
@@ -335,17 +411,27 @@ export function extractUsage(ctx) {
 
 export function buildQueryRequest(ctx) {
   return {
-    url: ctx.baseUrl + "/api/v3/contents/generations/tasks/" + ctx.taskId,
+    url: ctx.state && ctx.state.uzoomVideo ? uzoomTaskURL(ctx, ctx.taskId) : ctx.baseUrl + "/api/v3/contents/generations/tasks/" + ctx.taskId,
     method: "GET",
     headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: "Bearer " + ctx.apiKey },
   };
 }
 
 export function parseTaskResult(ctx, body) {
+  const uzoom = ctx.state && ctx.state.uzoomVideo;
+  if (uzoom) {
+    if (body.id && body.id !== ctx.taskId) return { status: "UNKNOWN", reason: "UZOOM task ID mismatch" };
+    if (body.status === "queued" || body.status === "in_progress") {
+      const queued = body.status === "queued";
+      const progress = Number(String(body.progress).replace(/%$/, ""));
+      const percent = Number.isInteger(progress) && progress >= 0 && progress < 100 ? progress : queued ? 10 : 50;
+      return { status: queued ? "QUEUED" : "IN_PROGRESS", progress: percent + "%" };
+    }
+  }
   if (body.status === "pending" || body.status === "queued") return { status: "QUEUED", progress: "10%" };
   if (body.status === "processing" || body.status === "running") return { status: "IN_PROGRESS", progress: "50%" };
-  if (body.status === "succeeded") {
-    const result = { status: "SUCCESS", progress: "100%", url: body.content && body.content.video_url ? body.content.video_url : "" };
+  if (body.status === "succeeded" || (uzoom && body.status === "completed")) {
+    const result = { status: "SUCCESS", progress: "100%", url: !uzoom && body.content && body.content.video_url ? body.content.video_url : "" };
     const usage = body.usage || {};
     const completionTokens = Number(usage.completion_tokens || 0);
     const totalTokens = Number(usage.total_tokens || 0);
@@ -353,7 +439,7 @@ export function parseTaskResult(ctx, body) {
     if (Number.isFinite(totalTokens) && totalTokens > 0) result.totalTokens = totalTokens;
     return result;
   }
-  if (body.status === "failed" || body.status === "expired" || body.status === "cancelled") {
+  if (body.status === "failed" || body.status === "expired" || body.status === "cancelled" || (uzoom && body.status === "canceled")) {
     const reason = body.error && body.error.message ? body.error.message : body.status;
     return { status: "FAILURE", progress: "100%", reason: reason };
   }
@@ -368,6 +454,7 @@ function artifactData(ctx) {
 
 export function listArtifacts(task) {
   if (task.status !== "SUCCESS") return [];
+  if (task.state && task.state.uzoomVideo) return [{ key: "video", type: "video" }];
   const content = artifactData(task).content || {};
   const artifacts = [];
   if (trimmed(content.video_url)) artifacts.push({ key: "video", type: "video" });
@@ -376,6 +463,14 @@ export function listArtifacts(task) {
 }
 
 export function buildContentRequest(ctx) {
+  if (ctx.state && ctx.state.uzoomVideo) {
+    if (ctx.artifactKey !== "video") throw new Error("artifact_not_found");
+    return {
+      url: uzoomTaskURL(ctx, ctx.upstreamTaskId) + "/content",
+      method: ctx.clientRequest.method,
+      headers: { Authorization: "Bearer " + ctx.apiKey },
+    };
+  }
   const content = artifactData(ctx).content || {};
   const urls = { video: content.video_url, last_frame: content.last_frame_url };
   const url = trimmed(urls[ctx.artifactKey]);
@@ -384,7 +479,7 @@ export function buildContentRequest(ctx) {
 }
 
 export function extractUsageOnComplete(task, taskResult, body) {
-  if (!body || body.status !== "succeeded") return {};
+  if (!body || (body.status !== "succeeded" && !(task.state && task.state.uzoomVideo && body.status === "completed"))) return {};
   const facts = {};
   const usage = body.usage || {};
   let tokens = Number(usage.completion_tokens);

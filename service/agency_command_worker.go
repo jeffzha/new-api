@@ -81,14 +81,16 @@ func (e *agencyCommandCancelledError) Unwrap() error {
 	return e.err
 }
 
-// StartAgencyCommandWorker starts one lightweight worker per gateway process.
-// Rows are claimed with a conditional update, so multiple gateway instances
-// can safely run this loop against the same database.
-func StartAgencyCommandWorker(ctx context.Context) {
-	if model.DB == nil {
-		return
+// A standby must not even requeue expired rows. A managed primary holds the
+// existing regional owner lock through the command's final receipt.
+func StartAgencyCommandWorker(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	if model.DB == nil || os.Getenv(agencyCommandModeEnv) == "standby" {
+		close(done)
+		return done
 	}
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(agencyCommandWorkerTick)
 		defer ticker.Stop()
 		for {
@@ -102,12 +104,27 @@ func StartAgencyCommandWorker(ctx context.Context) {
 			}
 		}
 	}()
+	return done
 }
 
 // RunAgencyCommandWorkerOnce is exported for deterministic integration tests
 // and for operators that prefer an externally scheduled worker.
 func RunAgencyCommandWorkerOnce(ctx context.Context, limit int) (AgencyCommandWorkerSummary, error) {
 	var summary AgencyCommandWorkerSummary
+	mode, configured := os.LookupEnv(agencyCommandModeEnv)
+	if mode == "standby" || ctx.Err() != nil {
+		return summary, nil
+	}
+	if configured {
+		if err := ValidateAgencyCommandWorker(); err != nil {
+			return summary, err
+		}
+		release, acquired := common.AcquireBackgroundTask(agencyCommandTask)
+		if !acquired {
+			return summary, nil
+		}
+		defer release()
+	}
 	if model.DB == nil {
 		return summary, errors.New("main database is unavailable")
 	}
@@ -129,6 +146,9 @@ func RunAgencyCommandWorkerOnce(ctx context.Context, limit int) (AgencyCommandWo
 		return summary, err
 	}
 	for _, candidate := range commands {
+		if ctx.Err() != nil || (mode == "owner" && !common.IsBackgroundTaskOwner()) {
+			break
+		}
 		claimed, err := claimAgencyCommand(candidate.ID)
 		if err != nil {
 			return summary, err
@@ -137,7 +157,13 @@ func RunAgencyCommandWorkerOnce(ctx context.Context, limit int) (AgencyCommandWo
 			continue
 		}
 		summary.Claimed++
-		if err := executeAgencyCommand(ctx, candidate); err != nil {
+		// A managed worker may stop taking new work during a handoff, but
+		// cancellation after claim must not turn a valid refund into a failure.
+		commandCtx := ctx
+		if mode == "owner" {
+			commandCtx = context.WithoutCancel(ctx)
+		}
+		if err := executeAgencyCommand(commandCtx, candidate); err != nil {
 			summary.Failed++
 			status, code := agencyCommandFailed, 500
 			var cancelled *agencyCommandCancelledError

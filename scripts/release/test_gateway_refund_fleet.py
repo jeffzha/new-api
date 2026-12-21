@@ -142,6 +142,37 @@ class ProtectedRouting(unittest.TestCase):
         self.reject('rollback')
         self.reject('split', '--green-percent', '100')
 
+    def test_command_role_requires_proc_and_same_read_only_lock_directory(self):
+        proc = self.root / 'proc'
+        directory = self.root / 'gateway-background'
+        directory.mkdir(mode=0o700)
+        (proc / 'root/run').mkdir(parents=True)
+        (proc / 'root/run/gateway-background').symlink_to(directory)
+        (directory / 'owner').write_text('cn-blue\n')
+        lock = directory / 'agency-commands.lock'
+        lock.touch()
+        node = self.nodes['cn-blue']
+        node['Mounts'] = [dict(Destination='/run/gateway-background', Source=str(directory), Type='bind', RW=False)]
+        env = node['Config']['Env']
+        env.extend(['NODE_NAME=cn-blue', 'GATEWAY_BACKGROUND_OWNER_FILE=/run/gateway-background/owner',
+                    'AGENCY_COMMAND_WORKER_MODE=owner'])
+        (proc / 'environ').write_bytes('\0'.join(env).encode())
+        fleet._command_role('blue', node, proc, directory)
+        lock.unlink()
+        lock.symlink_to(directory / 'owner')
+        with self.assertRaises(ValueError):
+            fleet._command_role('blue', node, proc, directory)
+        with self.assertRaises(ValueError):
+            fleet._command_role('fallback', node, proc, directory)
+        env[-1] = 'AGENCY_COMMAND_WORKER_MODE=standby'
+        with self.assertRaises(ValueError):
+            fleet._command_role('fallback', node, proc, directory)
+        (proc / 'environ').write_bytes('\0'.join(env).encode())
+        fleet._command_role('fallback', node, proc, directory)
+        env.append('AGENCY_COMMAND_WORKER_MODE=owner')
+        with self.assertRaises(ValueError):
+            fleet._command_role('fallback', node, proc, directory)
+
     def test_epoch_and_region_are_bound(self):
         self.runtime.return_value = ('epoch', 4, 5, '101')
         self.reject('rollback')

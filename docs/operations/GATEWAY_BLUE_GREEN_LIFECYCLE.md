@@ -48,6 +48,9 @@
 
 #### 国内产品：旧备用网络保留时独立验证新版热备
 
+- 版本专属热备须显式设置 `AGENCY_COMMAND_WORKER_MODE=standby`，两正式槽设 `owner`，均为 `NODE_TYPE=slave`、`OPS_GATEWAY_ID=gateway-production`，`NODE_NAME` 与完整容器名一致。仅限发布人员配置，无页面按钮。待命模式不领取或回扫代理商命令；HTTP 回备不自动赋予此职责。无显式配置的历史普通节点仍逐实例轮询，不得把它们算作已交接。仅版本专属国内备用名缺配置即拒绝启动。
+- 两正式槽只读挂入同一个 `/opt/new-api/deploy/gateway-background` 到 `/run/gateway-background`，`GATEWAY_BACKGROUND_OWNER_FILE=/run/gateway-background/owner`。经共同发布互斥预先准备普通文件 `agency-commands.lock`（与既有锁同权限；不替换、不删），切换期间只按既有流程交接 owner。每轮持锁到原回执完成，逐笔领取前检查 owner 和停领，已领取则完成后释放。`check-refund` 对版本专属槽复核实际进程角色和锁挂载；另验 owner 内容、在途清零、命令终态及冲回事实。超时日志 `agency command drain not confirmed` 表示排空未证实，按原命令查证，不重放、不强停。旧网关、旧 Hub 及其他租约均不受本锁保护，须独立排空。未核准前保留原执行者，禁止直接转移普通后台或财务写权。
+
 - 旧入口仍解析 `new-api-pricing-reserve`，Docker 兼容网络上的别名可能遮蔽私有 DNS。旧入口、旧热备及其已有连接保持原样，不断开兼容网，不在生产 hosts 写死动态地址。此流程只供国内产品发布运维使用，没有前端菜单或按钮。
 - 在受保护的发布进程内，核实正式配置、静态资源、退款版本和真实启动来源；`gateway_refund_fleet.reserve_proposal(source, pin)` 仅对已核验的原配置生成内存候选，限定替换四处独立备用代理地址，两处保留 10 秒主动检查。其余路由、证书、普通上报、财务写权不变；源摘要变化立即重新评审。命名 `cn-gateway-<完整提交的前9位>-reserve`，使用 Docker 实际容器名，和入口只共享国内 edge 网络。先验收热备，在已有蓝绿持续服务的前提下再启动无公开端口的独立候选入口，跨两个健康检查周期实测所有备用路径、旧连接和依赖。先启入口可能缓存热备不可用状态，不能只看 `getent`。
 - 使用新名时，独立审核的 `domestic-refund-fleet.json` 须含 `reserveRoute`（必须等于该热备完整容器名），并按原流程绑定新入口与核准清单摘要。`check-refund`、`split`、`rollback` 均要求原生配置目录为只读挂载且启动文件、运行和自动保存内容一致、明示容器身份及仅有一个正确地址，拒绝静态覆盖或降回旧名。保留旧清单的原检查。入口和控制器须配套交付；配置生成或检查成功不等于登记、核准接流或授权接管。全站依赖、两端实际解析、独立证书管理和公网双协议交接另验，回退必须使用含退款修复的版本。

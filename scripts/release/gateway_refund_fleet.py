@@ -167,6 +167,29 @@ def reserve(doc, edge, node, docker, active):
     require(len(rows) == 1 and rows[0].split()[0] in accepted, 'reserve resolves outside prepared fallback')
 
 
+def _command_role(role, node, proc, directory):
+    """Verify the real process, not just the launch environment. No secrets in errors."""
+    expected = {'NODE_NAME': node['Name'][1:], 'NODE_TYPE': 'slave', 'OPS_GATEWAY_ID': 'gateway-production',
+                'AGENCY_COMMAND_WORKER_MODE': 'standby' if role == 'fallback' else 'owner'}
+    if role != 'fallback':
+        expected['GATEWAY_BACKGROUND_OWNER_FILE'] = '/run/gateway-background/owner'
+    for env in (node['Config']['Env'], (proc / 'environ').read_bytes().decode('utf8', 'surrogateescape').split('\0')):
+        for key, value in expected.items():
+            require([e for e in env if e.startswith(key+'=')] == [key+'='+value], 'wrong command role')
+    if role == 'fallback':
+        return
+    _directory(directory)
+    mount, = [m for m in node['Mounts'] if m['Destination'] == '/run/gateway-background']
+    require(mount['Source'] == str(directory) and mount['Type'] == 'bind' and mount['RW'] is False,
+            'wrong command lock mount')
+    for name in ('owner', 'agency-commands.lock'):
+        file = directory / name
+        info = file.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                and not info.st_mode & 0o022 and file.samefile(proc / 'root/run/gateway-background' / name),
+                'wrong regional command lock')
+
+
 def target(doc, role, node, candidate):
     pin = doc['slots'][role]
     args = json.dumps(node['Args'] or [], separators=(',', ':')).encode()
@@ -190,6 +213,8 @@ def target(doc, role, node, candidate):
             and all(receipt[k] == pin[k] for k in ('containerId', 'imageId', 'revision', 'binarySha256', 'manifest')),
             'incompatible receipts')
     start, _, pid, ticks, *_ = _runtime(node, pin, root)
+    if 'reserveRoute' in doc:
+        _command_role(role, node, Path('/proc', str(pid)), Path('/opt/new-api/deploy/gateway-background'))
     require((start, pid, ticks) == (receipt['startedAt'], receipt['processId'], receipt['processStartTicks']),
             'process changed after verification')
     return pin['address']

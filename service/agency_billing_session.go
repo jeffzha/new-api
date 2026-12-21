@@ -16,10 +16,11 @@ import (
 // legacy asynchronous refund or quota batch queues. Its in-memory flags are
 // conveniences; the database journal and operation receipts decide idempotency.
 type AgencyBillingSession struct {
-	mu       sync.Mutex
-	info     *relaycommon.RelayInfo
-	reserved int
-	closed   bool
+	mu           sync.Mutex
+	info         *relaycommon.RelayInfo
+	reserved     int
+	reservedPaid int64
+	closed       bool
 }
 
 func NewAgencyBillingSession(info *relaycommon.RelayInfo, quota int) (*AgencyBillingSession, *types.NewAPIError) {
@@ -51,6 +52,7 @@ func (s *AgencyBillingSession) reserve(target int) error {
 		return err
 	}
 	s.info.AgencyPaidAllocatedQuota += paid
+	s.reservedPaid = s.info.AgencyPaidAllocatedQuota
 	s.info.AgencyMoneySeq = seq
 	s.reserved = target
 	s.info.FinalPreConsumedQuota = target
@@ -75,7 +77,7 @@ func (s *AgencyBillingSession) Settle(actual int) error {
 	// Use the same business input and receipt as the outer settlement hook.
 	// The durable operation verifies repeats (including a different amount or
 	// an earlier cancellation); an in-memory closed flag is not that proof.
-	if err := RecordAgencyBillingEvent(s.info, int64(actual), "success"); err != nil {
+	if err := recordAgencyBillingEvent(s.info, int64(actual), "success", &s.reservedPaid); err != nil {
 		return err
 	}
 	s.closed = true
@@ -88,7 +90,7 @@ func (s *AgencyBillingSession) Refund(_ *gin.Context) {
 	if s.closed {
 		return
 	}
-	if err := RecordAgencyBillingEvent(s.info, 0, "cancelled"); err != nil {
+	if err := recordAgencyBillingEvent(s.info, 0, "cancelled", &s.reservedPaid); err != nil {
 		common.SysError("agency cancellation remains pending: " + err.Error())
 		return
 	}

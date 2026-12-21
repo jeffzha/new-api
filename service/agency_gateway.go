@@ -537,6 +537,17 @@ func AttachAgencyQuote(relayInfo *relaycommon.RelayInfo, snapshot *agencycontrac
 // call after the HTTP response was sent and on retry because all business keys
 // are unique.
 func RecordAgencyBillingEvent(relayInfo *relaycommon.RelayInfo, actualQuota int64, status string) error {
+	if relayInfo != nil {
+		if session, ok := relayInfo.Billing.(*AgencyBillingSession); ok && session != nil && session.info == relayInfo {
+			session.mu.Lock()
+			defer session.mu.Unlock()
+			return recordAgencyBillingEvent(relayInfo, actualQuota, status, &session.reservedPaid)
+		}
+	}
+	return recordAgencyBillingEvent(relayInfo, actualQuota, status, nil)
+}
+
+func recordAgencyBillingEvent(relayInfo *relaycommon.RelayInfo, actualQuota int64, status string, reservedPaid *int64) error {
 	if relayInfo == nil || relayInfo.AgencyPricing == nil {
 		return nil
 	}
@@ -660,6 +671,12 @@ func RecordAgencyBillingEvent(relayInfo *relaycommon.RelayInfo, actualQuota int6
 			// The wallet recomputes the final split after returning any
 			// surplus. Never treat the entire reservation as a settled sale.
 			paid = paidForEstimate
+			// The durable session and the outer hook verify the same operation.
+			// Its tier splits are hashed before the wallet adjusts the reservation.
+			// Do not feed the committed allocation back into that input on replay.
+			if reservedPaid != nil {
+				paid = min(*reservedPaid, charged)
+			}
 		}
 		splits, splitErr := agencyTierCommissionSplits(snapshot, standard, charged, paid)
 		if splitErr != nil {

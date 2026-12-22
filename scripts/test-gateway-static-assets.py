@@ -159,6 +159,14 @@ suffix backend unchanged
                 self.assertEqual((archive / 'static/js/index.new.js').read_text(), 'new()')
                 (dist / 'static/js/index.new.js').write_text('new()')
                 assets.pack(dist, bundle, 'archive-only')
+                marker = caddyfile.parent / 'releases' / 'gateway-routing-mode.json'
+                marker.parent.mkdir(exist_ok=True)
+                marker.write_text('{"mode":"private-dns"}')
+                commands.reset_mock()
+                with self.assertRaisesRegex(ValueError, 'archive-only'):
+                    assets.publish(args)
+                commands.assert_not_called()
+                self.assertEqual(caddyfile.read_bytes(), before)
                 args.archive_only = True
                 commands.reset_mock()
                 with patch.object(assets, 'verify', side_effect=ValueError('public route missing')):

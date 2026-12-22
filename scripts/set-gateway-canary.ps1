@@ -477,6 +477,12 @@ if ! flock -n 9; then
     exit 1
 fi
 
+marker="`$remote_dir/releases/gateway-routing-mode.json"
+if [ -e "`$marker" ] || [ -L "`$marker" ]; then
+    echo 'Managed gateway entry; use the recorded routing controller instead of reloading Caddy.' >&2
+    exit 1
+fi
+
 actual_hash="`$(sha256sum "`$caddyfile" | awk '{print `$1}')"
 if [ "`$actual_hash" != "`$expected_hash" ]; then
     echo "Caddyfile changed after it was read; refusing to overwrite a concurrent update." >&2

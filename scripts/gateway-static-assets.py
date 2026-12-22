@@ -157,6 +157,9 @@ def publish(args):
     # Same lock used by both blue/green deployment scripts.
     with open(args.caddyfile.parent / '.gateway-blue-green.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        marker = args.caddyfile.parent / 'releases' / 'gateway-routing-mode.json'
+        if not args.archive_only and os.path.lexists(marker):
+            raise ValueError('Managed gateway entry: use --archive-only; legacy Caddyfile reload is disabled')
         original = args.caddyfile.read_bytes()
         with tempfile.TemporaryDirectory(prefix='.gateway-assets-', dir=args.root) as scratch:
             scratch = Path(scratch)

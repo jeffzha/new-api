@@ -134,7 +134,7 @@ func (a *App) applyOpsChildPolicyOverridesTx(tx *gorm.DB, identity *Identity, pa
 // ApplyOpsAgencyPolicy publishes a complete, already-authorized policy from
 // TokenOps. Its command receipt commits atomically with the policy revision.
 func ApplyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Policy, customerSales []OpsCustomerSalesOverride, childPolicies []OpsChildPolicyOverride, commandID string, requiredModels ...string) (int64, bool, error) {
-	return applyOpsAgencyPolicy(db, agencyID, policy, customerSales, childPolicies, commandID, "", requiredModels)
+	return applyOpsAgencyPolicy(db, agencyID, policy, customerSales, childPolicies, commandID, "", requiredModels, nil)
 }
 
 // ApplyOpsAgencyPolicyAtSnapshot refuses to overwrite a concurrent source edit.
@@ -143,10 +143,28 @@ func ApplyOpsAgencyPolicyAtSnapshot(db *gorm.DB, agencyID int64, policy agencyco
 	if len(expectedSnapshot) != 64 {
 		return 0, false, errors.New("source price snapshot is required")
 	}
-	return applyOpsAgencyPolicy(db, agencyID, policy, customerSales, childPolicies, commandID, expectedSnapshot, nil)
+	return applyOpsAgencyPolicy(db, agencyID, policy, customerSales, childPolicies, commandID, expectedSnapshot, nil, nil)
 }
 
-func applyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Policy, customerSales []OpsCustomerSalesOverride, childPolicies []OpsChildPolicyOverride, commandID, expectedSnapshot string, requiredModels []string) (int64, bool, error) {
+// ApplyOpsAgencyPriceCommand returns the exact descendant transitions of this
+// publication, including on replay after a lost delivery acknowledgement.
+func ApplyOpsAgencyPriceCommand(db *gorm.DB, agencyID int64, policy agencycontract.Policy, customerSales []OpsCustomerSalesOverride, childPolicies []OpsChildPolicyOverride, commandID, expectedSnapshot string) (map[string]any, error) {
+	if len(expectedSnapshot) != 64 {
+		return nil, errors.New("source price snapshot is required")
+	}
+	var inherited []inheritedPrice
+	revision, created, err := applyOpsAgencyPolicy(db, agencyID, policy, customerSales, childPolicies, commandID, expectedSnapshot, nil, &inherited)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]any{"revision": revision, "created": created}
+	if len(inherited) != 0 {
+		result["inheritedPrices"] = inherited
+	}
+	return result, nil
+}
+
+func applyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Policy, customerSales []OpsCustomerSalesOverride, childPolicies []OpsChildPolicyOverride, commandID, expectedSnapshot string, requiredModels []string, inherited *[]inheritedPrice) (int64, bool, error) {
 	if db == nil || agencyID <= 0 || commandID == "" {
 		return 0, false, errors.New("invalid Ops agency policy command")
 	}
@@ -176,6 +194,7 @@ func applyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Pol
 	}
 	bodyHash := fmt.Sprintf("%x", sha256.Sum256(body))
 	scopeHash := fmt.Sprintf("%x", sha256.Sum256([]byte("tokenops.policy\n"+commandID)))
+	proofScope := fmt.Sprintf("%x", sha256.Sum256([]byte("tokenops.policy.inherited\n"+commandID)))
 
 	now := time.Now().UnixMilli()
 	var revision int64
@@ -200,6 +219,19 @@ func applyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Pol
 				return errors.New("TokenOps policy command identity conflict")
 			}
 			revision, err = strconv.ParseInt(receipt.ResponseJSON, 10, 64)
+			if err == nil && inherited != nil {
+				var proof model.AgencyIdempotencyRecord
+				err = tx.Where("scope_hash = ?", proofScope).First(&proof).Error
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil // Legacy receipt or a publication without descendant changes.
+				}
+				if err == nil {
+					if proof.BodyHash != bodyHash {
+						return errors.New("TokenOps policy command identity conflict")
+					}
+					return common.UnmarshalJsonStr(proof.ResponseJSON, inherited)
+				}
+			}
 			return err
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
@@ -284,6 +316,23 @@ func applyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Pol
 				return fmt.Errorf("TokenOps model %s requires a confirmed platform price", name)
 			}
 		}
+		var before map[int64]string
+		if inherited != nil {
+			ids, err := agencySubtreeIDsTx(tx, agency.ID)
+			if err != nil {
+				return err
+			}
+			if len(ids) > 1 {
+				var descendants []model.Agency
+				if err := model.AgencyLockForUpdate(tx).Where("id IN ? AND status = ?", ids[1:], AgencyStatusActive).Order("id ASC").Find(&descendants).Error; err != nil {
+					return err
+				}
+				before, err = opsPriceFingerprints(tx, descendants)
+				if err != nil {
+					return err
+				}
+			}
+		}
 		identity := &Identity{ActorType: "tokenops", ActorID: 0}
 		if err := app.syncDirectChildPoliciesTx(tx, nil, identity, agency, policy, "TokenOps command "+commandID, "tokenops"); err != nil {
 			return err
@@ -343,6 +392,25 @@ func applyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Pol
 			"TokenOps command "+commandID, map[string]any{"revision": agency.PriceRevision},
 			map[string]any{"revision": policy.Revision, "policy_version_id": row.ID, "customer_override_count": len(customerSales)}); err != nil {
 			return err
+		}
+		if len(before) != 0 {
+			changes, err := inheritedPriceChanges(tx, before)
+			if err != nil {
+				return err
+			}
+			if len(changes) > 0 {
+				// Keep the legacy numeric command receipt readable on rollback.
+				encoded, err := common.Marshal(changes)
+				if err != nil {
+					return err
+				}
+				if err := tx.Create(&model.AgencyIdempotencyRecord{ScopeHash: proofScope, ActorType: "tokenops",
+					Action: "tokenops.policy.inherited", BodyHash: bodyHash, ResourceID: commandID, ResultCode: 200,
+					ResponseJSON: string(encoded), ExpiresAt: 253402300799, CreatedAt: now / 1000}).Error; err != nil {
+					return err
+				}
+				*inherited = changes
+			}
 		}
 		revision = policy.Revision
 		created = true

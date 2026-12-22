@@ -71,6 +71,8 @@ func TestOpsExtensionsAcrossDatabases(t *testing.T) {
 						ChannelCosts:  []agencycontract.PlatformChannelCost{{ChannelID: channel.Id, PlatformCostBPS: 6000}},
 						AgencyCostBPS: 8500, DefaultSalesBPS: 10000, DirectRetailBPS: 10000}},
 					RootAgencyCosts: []agencycontract.RootAgencyCost{{AgencyID: agency.ID, OriginModelName: "ops-model", SettlementBPS: 8000}}}}
+			initial, err := ReadOpsPriceSnapshot(db, agency.ID)
+			require.NoError(t, err)
 			receipt, err := ApplyOpsPlatformPrice(db, proposal)
 			require.NoError(t, err)
 			saved, err := ReadOpsPlatformPriceSnapshot(db, int64(root.Id))
@@ -78,12 +80,18 @@ func TestOpsExtensionsAcrossDatabases(t *testing.T) {
 			require.Equal(t, 10000, saved.Policy.ModelPrices[0].DirectRetailBPS)
 			fresh, err := ReadOpsPriceSnapshot(db, agency.ID)
 			require.NoError(t, err)
+			require.Equal(t, []inheritedPrice{{agency.ID, initial.Fingerprint, fresh.Fingerprint}}, receipt["inheritedPrices"])
 			quote, err := agencycontract.Resolve(fresh.Policy, "ops-model")
 			require.NoError(t, err)
 			assert.Equal(t, 8000, quote.SettlementBPS)
 			replay, err := ApplyOpsPlatformPrice(db, proposal)
 			require.NoError(t, err)
 			assert.EqualValues(t, receipt["revision"], replay["revision"])
+			first, err := common.Marshal(receipt)
+			require.NoError(t, err)
+			again, err := common.Marshal(replay)
+			require.NoError(t, err)
+			require.JSONEq(t, string(first), string(again))
 			stale := proposal
 			stale.CommandID = "tenant-price-stale"
 			_, err = ApplyOpsPlatformPrice(db, stale)
@@ -122,6 +130,30 @@ func TestOpsExtensionsAcrossDatabases(t *testing.T) {
 			quote, err = agencycontract.Resolve(fresh.Policy, "ops-model")
 			require.NoError(t, err)
 			assert.Equal(t, 8100, quote.SettlementBPS)
+			childPolicy := agencycontract.Policy{DefaultSettlementBPS: 8600, SettlementSource: agencycontract.PriceSourceInherited,
+				DefaultChildCostBPS: 9800, DefaultSalesBPS: 10500, MinSpreadBPS: 500, SalesCapBPS: 30000}
+			child, _, _, err := app.createAgency(int64(root.Id), "Child partner", "ops-child", childPolicy, "", deliveryBinding{}, &agency.ID, ActorTypeRoot)
+			require.NoError(t, err)
+			start, err := ReadOpsPriceSnapshot(db, child.ID)
+			require.NoError(t, err)
+			parent, err := ReadOpsPriceSnapshot(db, agency.ID)
+			require.NoError(t, err)
+			changed := parent.Policy
+			changed.DefaultChildCostBPS, changed.ChildCostSource = 9000, agencycontract.PriceSourceManual
+			apply := func() map[string]any {
+				t.Helper()
+				result, err := ApplyOpsAgencyPriceCommand(db, agency.ID, changed, nil, nil, "ops-price-parent", parent.Fingerprint)
+				require.NoError(t, err)
+				return result
+			}
+			applied := apply()
+			updated, err := ReadOpsPriceSnapshot(db, child.ID)
+			require.NoError(t, err)
+			require.Equal(t, 9000, updated.Policy.DefaultSettlementBPS)
+			require.Equal(t, []inheritedPrice{{child.ID, start.Fingerprint, updated.Fingerprint}}, applied["inheritedPrices"])
+			retried := apply()
+			require.Equal(t, false, retried["created"])
+			require.Equal(t, applied["inheritedPrices"], retried["inheritedPrices"])
 			runOpsWithdrawalLifecycle(t, app, int64(root.Id), agency.ID)
 			runRetainedOpsWithdrawalLifecycle(t, app, int64(root.Id), agency.ID)
 			runOpsIdentityLifecycle(t, app, int64(root.Id), agency.ID)

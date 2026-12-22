@@ -103,6 +103,16 @@ func ApplyOpsPlatformPrice(db *gorm.DB, input OpsPlatformPriceCommand) (map[stri
 				return errors.New("direct pricing user unavailable on this gateway")
 			}
 		}
+		active := make([]model.Agency, 0, len(agencies))
+		for _, a := range agencies {
+			if a.Status == AgencyStatusActive {
+				active = append(active, a)
+			}
+		}
+		before, err := opsPriceFingerprints(tx, active)
+		if err != nil {
+			return err
+		}
 		app := &App{db: tx}
 		revision, err := app.publishPlatformPolicy(nil, &Identity{ActorType: ActorTypeRoot, ActorID: input.RootID},
 			snapshot.Revision, input.Policy, "TokenOps "+input.CommandID)
@@ -110,6 +120,13 @@ func ApplyOpsPlatformPrice(db *gorm.DB, input OpsPlatformPriceCommand) (map[stri
 			return err
 		}
 		result = map[string]any{"revision": revision}
+		changes, err := inheritedPriceChanges(tx, before)
+		if err != nil {
+			return err
+		}
+		if len(changes) != 0 {
+			result["inheritedPrices"] = changes
+		}
 		encoded, err := common.Marshal(result)
 		if err != nil {
 			return err

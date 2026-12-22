@@ -219,11 +219,8 @@ func run() error {
 		if len(input.CommandID) < 8 || len(input.CommandID) > 160 {
 			return fmt.Errorf("invalid command identity")
 		}
-		var revision int64
-		var created bool
-		revision, created, err = agencyhub.ApplyOpsAgencyPolicyAtSnapshot(model.DB.WithContext(ctx), input.AgencyID,
+		result, err = agencyhub.ApplyOpsAgencyPriceCommand(model.DB.WithContext(ctx), input.AgencyID,
 			input.Policy, input.Customers, input.Children, input.CommandID, input.ExpectedSnapshot)
-		result = map[string]any{"revision": revision, "created": created}
 	}
 	if err != nil {
 		return err

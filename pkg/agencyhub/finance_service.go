@@ -500,7 +500,11 @@ func (a *App) processCommissionJobTx(tx *gorm.DB, job *model.AgencyCommissionJob
 			return err
 		}
 	}
-	if event.EventType == "agency.billing_finalized" && amount > 0 && event.AgencyID != nil && os.Getenv("OPS_GATEWAY_ID") == "gateway-production" {
+	if event.EventType == "agency.billing_finalized" && amount > 0 && useTierDailyStats(event) {
+		if err := a.recordTierDailyStats(tx, event, false, false); err != nil {
+			return err
+		}
+	} else if event.EventType == "agency.billing_finalized" && amount > 0 && event.AgencyID != nil && os.Getenv("OPS_GATEWAY_ID") == "gateway-production" {
 		// The facts pass counted the call and usage, but had no commission.
 		key, err := agencycontract.ModelKey(event.OriginModelName)
 		if err != nil {
@@ -733,7 +737,7 @@ func (a *App) projectCommissionSplits(tx *gorm.DB, event agencycontract.BillingE
 		if event.EventType == "agency.billing_reversed" {
 			entryType = "reversal"
 			amount = -split.ReversedCommissionAmountMicros
-			if amount == 0 {
+			if amount == 0 && (event.SchemaVersion != agencycontract.ComponentSchemaVersion || split.CommissionQuota == 0) {
 				continue
 			}
 			// The prior key was shared across the chain. It may exist for a
@@ -748,21 +752,25 @@ func (a *App) projectCommissionSplits(tx *gorm.DB, event agencycontract.BillingE
 				return 0, errors.New("tiered commission original entry mismatch")
 			}
 			original := originals[0]
+			if original.BindingID != valueOrZero(event.BindingID) || original.QuotaPerUnit != event.QuotaPerUnit || original.ExchangeRate != event.ExchangeRate {
+				return 0, errors.New("tiered commission original binding or exchange rate mismatch")
+			}
 			if split.ReversedCommissionAmountMicros < 0 || split.ReversedCommissionAmountMicros > original.AmountMicros {
 				return 0, errors.New("tiered commission reversal exceeds original entry")
 			}
-			var alreadyReversed int64
+			var reversed struct{ Micros, Quota int64 }
 			if err := tx.Model(&model.AgencyCommissionLedger{}).
 				Where("original_entry_id = ? AND entry_type = ?", original.ID, "reversal").
-				Select("COALESCE(SUM(-amount_micros),0)").Scan(&alreadyReversed).Error; err != nil {
+				Select("COALESCE(SUM(-amount_micros),0) AS micros, COALESCE(SUM(commission_quota),0) AS quota").Scan(&reversed).Error; err != nil {
 				return 0, err
 			}
-			if alreadyReversed < 0 || alreadyReversed > original.AmountMicros-split.ReversedCommissionAmountMicros {
+			if split.ReversedCommissionAmountMicros < 0 || reversed.Micros < 0 || reversed.Micros > original.AmountMicros-split.ReversedCommissionAmountMicros ||
+				(event.SchemaVersion == agencycontract.ComponentSchemaVersion && (split.CommissionQuota < 0 || reversed.Quota < 0 || reversed.Quota > original.CommissionQuota-split.CommissionQuota)) {
 				return 0, errors.New("tiered commission cumulative reversal exceeds original entry")
 			}
 			originalID = &original.ID
 		}
-		if amount == 0 {
+		if amount == 0 && split.CommissionQuota == 0 {
 			continue
 		}
 		entry := &model.AgencyCommissionLedger{EventID: event.EventID, ComponentID: componentID, EntryType: entryType, OriginalEntryID: originalID, AgencyID: split.AgencyID, ParentAgencyID: split.ParentAgencyID, HierarchyDepth: split.Depth, BindingID: valueOrZero(event.BindingID), UserID: event.UserID, OriginModelName: event.OriginModelName, StandardQuota: event.StandardQuota, SettlementCostQuota: 0, TheoreticalCommissionQuota: split.TheoreticalQuota, PaidAllocatedQuota: split.PaidAllocatedQuota, CommissionQuota: split.CommissionQuota, AmountMicros: amount, CurrencyCode: event.CurrencyCode, QuotaPerUnit: event.QuotaPerUnit, ExchangeRate: event.ExchangeRate, OccurredAtMS: now}
@@ -1024,7 +1032,41 @@ func holdUnpaidWithdrawals(tx *gorm.DB, agencyID int64, currencyCode, eventID st
 	return nil
 }
 
+// Older non-component receipts attributed the whole sale and its reversal to
+// the leaf. Keep that contract for delayed and replayed events. New receipts
+// carry an exact usage basis or itemized funding, frozen on the original sale.
+func useTierDailyStats(event agencycontract.BillingEvent) bool {
+	return len(event.CommissionSplits) > 0 && (event.StandardQuotaExact != "" || event.SchemaVersion == agencycontract.ComponentSchemaVersion)
+}
+
 func (a *App) recordDailyStat(tx *gorm.DB, event agencycontract.BillingEvent, amount int64, reversal bool) error {
+	if amount != 0 && useTierDailyStats(event) {
+		return a.recordTierDailyStats(tx, event, reversal, !reversal)
+	}
+	return a.recordAgencyStat(tx, event, amount, reversal, !reversal)
+}
+
+// The leaf owns the usage. Each agency owns only its own earnings and reversals.
+// Deferred commission processing must not count the original call again.
+func (a *App) recordTierDailyStats(tx *gorm.DB, event agencycontract.BillingEvent, reversal, countUsage bool) error {
+	for _, split := range event.CommissionSplits {
+		attributed := event
+		attributed.AgencyID = &split.AgencyID
+		amount := split.CommissionAmountMicros
+		if reversal {
+			amount = -split.ReversedCommissionAmountMicros
+		}
+		count := countUsage && split.AgencyID == valueOrZero(event.AgencyID)
+		if amount == 0 && !count {
+			continue
+		}
+		if err := a.recordAgencyStat(tx, attributed, amount, reversal, count); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (a *App) recordAgencyStat(tx *gorm.DB, event agencycontract.BillingEvent, amount int64, reversal, countUsage bool) error {
 	if event.AgencyID == nil {
 		return nil
 	}
@@ -1051,14 +1093,16 @@ func (a *App) recordDailyStat(tx *gorm.DB, event agencycontract.BillingEvent, am
 			return err
 		}
 	} else {
-		if stat.Calls, err = checkedAdd(stat.Calls, 1); err != nil {
-			return err
-		}
-		if stat.UsageQuota, err = checkedAdd(stat.UsageQuota, event.ChargedTotalQuota); err != nil {
-			return err
-		}
-		if stat.ChargedQuota, err = checkedAdd(stat.ChargedQuota, event.ChargedTotalQuota); err != nil {
-			return err
+		if countUsage {
+			if stat.Calls, err = checkedAdd(stat.Calls, 1); err != nil {
+				return err
+			}
+			if stat.UsageQuota, err = checkedAdd(stat.UsageQuota, event.ChargedTotalQuota); err != nil {
+				return err
+			}
+			if stat.ChargedQuota, err = checkedAdd(stat.ChargedQuota, event.ChargedTotalQuota); err != nil {
+				return err
+			}
 		}
 		if stat.CommissionMicros, err = checkedAdd(stat.CommissionMicros, amount); err != nil {
 			return err

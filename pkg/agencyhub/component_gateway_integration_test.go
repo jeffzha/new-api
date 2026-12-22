@@ -720,3 +720,119 @@ func TestComponentReadinessRejectsMissingFinancialUniqueness(t *testing.T) {
 	assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	assert.Contains(t, response.Body.String(), "agency-billing-v2")
 }
+
+func TestTieredGatewaySettlementRefundAndDailyStats(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := reconciliationConcurrentDB(t, dialect)
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.SystemTask{}))
+			prior, redis := model.DB, common.RedisEnabled
+			main, log := common.MainDatabaseType(), common.LogDatabaseType()
+			common.SetDatabaseTypes(common.DatabaseType(dialect), common.DatabaseType(dialect))
+			t.Cleanup(func() { model.DB, common.RedisEnabled = prior, redis; common.SetDatabaseTypes(main, log) })
+			t.Setenv("AGENCY_COMPONENT_BILLING_ENABLED", "true")
+			for _, paid := range []int64{100, 60, 0} {
+				t.Run(fmt.Sprintf("paid-%d", paid), func(t *testing.T) {
+					tx := db.Begin()
+					require.NoError(t, tx.Error)
+					defer tx.Rollback()
+					model.DB, common.RedisEnabled = tx, false
+					app := New(tx, tx, Config{InstanceID: "tiered-integration"})
+					ref := "tier-" + common.GetUUID()[:10]
+					user := model.User{Username: ref, AffCode: ref, Status: common.UserStatusEnabled, BillingMode: model.AgencyDurableBillingMode, FundingVersion: 1, Quota: 100}
+					require.NoError(t, tx.Create(&user).Error)
+					token := model.Token{UserId: user.Id, Key: ref, RemainQuota: 100, Status: common.TokenStatusEnabled}
+					require.NoError(t, tx.Create(&token).Error)
+					uid := int64(user.Id)
+					require.NoError(t, tx.Create(&model.AgencyFundingAccount{UserID: uid, Version: 1}).Error)
+					require.NoError(t, model.RecordAgencyTopup(tx, uid, "payment", ref+"-topup", "payment_callback", paid, 100-paid))
+					parent, child, sales := int64(581), int64(582), 9000
+					snapshot := &agencycontract.PricingSnapshot{AgencyID: child, BindingID: 1, CommissionEligible: true, OriginModelName: "tier-test", SettlementBPS: 8000, SalesBPS: sales, CurrencyCode: "CNY", QuotaPerUnit: "500000", ExchangeRate: "1", PlatformCostBPS: 5000, Hierarchy: []agencycontract.PricingTierNode{{AgencyID: parent, Depth: 1, CostBPS: 6000}, {AgencyID: child, Depth: 2, CostBPS: 8000, ParentAgencyID: &parent, SalesBPS: &sales}}}
+					_, _, err := model.TryReserveAgencyWalletAndTokenWithSequence(user.Id, token.Id, 20, token.Key, ref, 20, false, snapshot)
+					require.NoError(t, err)
+					input := agencycontract.BillingEvent{FinancialChargeID: ref, UserID: uid, StandardQuota: 100, BusinessStatus: "success", ChargedTotalQuota: 100, CommissionableQuota: 90, NoncommissionableQuota: 10, SettlementCostQuota: 80, TheoreticalCommissionQuota: 10, Components: []agencycontract.BillingComponent{
+						{ComponentID: "model", StandardQuota: 100, ChargedTotalQuota: 90, CommissionableQuota: 90, SettlementCostQuota: 80, TheoreticalCommissionQuota: 10, CommissionEligible: true},
+						{ComponentID: "fee", ChargedTotalQuota: 10, NoncommissionableQuota: 10}}}
+					// The gateway restarts after the upstream succeeded and the final funding transaction failed.
+					input.TokenID, input.OriginModelName, input.CurrencyCode = &snapshot.TokenID, snapshot.OriginModelName, snapshot.CurrencyCode
+					input.Endpoint, input.OccurredAtMS = "/v1/chat/completions", time.Now().UnixMilli()
+					require.NoError(t, model.DeferAgencyChatSettlement(input))
+					require.NoError(t, model.DeferAgencyChatSettlement(input))
+					conflict := input
+					conflict.ChargedTotalQuota--
+					require.ErrorIs(t, model.DeferAgencyChatSettlement(conflict), model.ErrAgencyChargeConflict)
+					_, err = model.AgencyCommitWalletCharge(conflict, token.Key)
+					require.ErrorIs(t, err, model.ErrAgencyChargeConflict)
+					model.DB = tx.Session(&gorm.Session{NewDB: true})
+					for range 2 {
+						require.NoError(t, model.RecoverAgencyChatSettlements(10))
+					}
+					var finalOps int64
+					require.NoError(t, tx.Model(&model.AgencyBillingOperation{}).Where("charge_id = ? AND operation = ?", ref, "finalize").Count(&finalOps).Error)
+					require.EqualValues(t, 1, finalOps)
+					var messages int64
+					require.NoError(t, tx.Model(&model.SystemTask{}).Where("type = ?", model.AgencySettlementReceiptTask).Count(&messages).Error)
+					require.EqualValues(t, 1, messages)
+					original, err := model.AgencyCommitWalletCharge(input, token.Key)
+					require.NoError(t, err)
+					require.Equal(t, paid, original.PaidAllocatedQuota)
+					require.Equal(t, 100-paid, original.NonpaidAllocatedQuota)
+					require.EqualValues(t, paid*3/10, original.CommissionQuota)
+					require.Len(t, original.CommissionSplits, 2)
+					again, err := model.AgencyCommitWalletCharge(input, token.Key)
+					require.NoError(t, err)
+					require.Equal(t, original.EventID, again.EventID)
+					input.ChargedTotalQuota++
+					_, err = model.AgencyCommitWalletCharge(input, token.Key)
+					require.ErrorIs(t, err, model.ErrAgencyChargeConflict)
+					for i, cumulative := range []int64{1, 37, 100} {
+						cmd := model.AgencyComponentRefundInput{UserID: uid, ChargeID: ref, RefundID: fmt.Sprintf("%s-%d", ref, i), CumulativeQuota: cumulative, Reason: "model_after_sale"}
+						result, err := model.AgencyRefundWalletCharge(cmd, token.Key)
+						require.NoError(t, err)
+						replay, err := model.AgencyRefundWalletCharge(cmd, token.Key)
+						require.NoError(t, err)
+						require.Equal(t, result.EventID, replay.EventID)
+						cmd.CumulativeQuota++
+						_, err = model.AgencyRefundWalletCharge(cmd, token.Key)
+						require.ErrorIs(t, err, model.ErrAgencyChargeConflict)
+						require.NoError(t, tx.First(&user, user.Id).Error)
+						require.NoError(t, tx.First(&token, token.Id).Error)
+						require.EqualValues(t, cumulative, user.Quota)
+						require.EqualValues(t, cumulative, token.RemainQuota)
+					}
+					verifyComponentFundingEvidence(t, app, ref)
+					for range 2 {
+						require.NoError(t, app.RunConsumerOnce(t.Context(), 32))
+					}
+					var pending int64
+					require.NoError(t, tx.Model(&model.AgencyEventDelivery{}).Where("status <> ?", "done").Count(&pending).Error)
+					require.Zero(t, pending)
+					for _, id := range []int64{parent, child} {
+						earned, calls := paid*4/10, int64(0)
+						if id == child {
+							earned, calls = paid*2/10, 1
+						}
+						var stats []model.AgencyDailyStat
+						require.NoError(t, tx.Where("agency_id = ?", id).Find(&stats).Error)
+						var sum model.AgencyDailyStat
+						for _, row := range stats {
+							sum.Calls += row.Calls
+							sum.CommissionMicros += row.CommissionMicros
+							sum.ReversalMicros += row.ReversalMicros
+							sum.ChargedQuota += row.ChargedQuota
+						}
+						assert.Equal(t, calls, sum.Calls)
+						assert.Equal(t, calls*100, sum.ChargedQuota)
+						assert.Equal(t, earned, sum.CommissionMicros)
+						assert.Equal(t, earned, sum.ReversalMicros)
+						var balance model.AgencyCommissionBalance
+						require.NoError(t, tx.Where("agency_id = ?", id).Find(&balance).Error)
+						assert.Equal(t, earned, balance.EarnedMicros)
+						assert.Equal(t, earned, balance.ReversedMicros)
+						assert.Zero(t, balance.AvailableMicros)
+					}
+				})
+			}
+		})
+	}
+}

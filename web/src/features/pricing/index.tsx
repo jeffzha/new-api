@@ -133,11 +133,11 @@ export function Pricing() {
   const selectedModel = useMemo(
     () =>
       selectedModelName
-        ? publicModels.find(
+        ? filteredModels.find(
             (model) => model.model_name === selectedModelName
           ) || null
         : null,
-    [publicModels, selectedModelName]
+    [filteredModels, selectedModelName]
   )
 
   const handleClearAll = useCallback(() => {

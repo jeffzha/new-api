@@ -143,16 +143,22 @@ func writeAgencyJournalEventTx(tx *gorm.DB, journal *AgencyBillingJournal, event
 	if err != nil {
 		return err
 	}
-	result := tx.Model(&AgencyBillingJournal{}).Where("id = ? AND version = ?", journal.ID, journal.Version).
-		Updates(map[string]any{
-			"status": journal.Status, "business_status": event.BusinessStatus, "billing_basis": journal.BillingBasis,
-			"reserve_quota": journal.ReserveQuota, "charged_total_quota": journal.ChargedTotalQuota,
-			"commissionable_quota": journal.CommissionableQuota, "settlement_cost_quota": journal.SettlementCostQuota,
-			"theoretical_commission_quota": journal.TheoreticalCommissionQuota, "paid_allocated_quota": journal.PaidAllocatedQuota,
-			"commission_quota": journal.CommissionQuota, "commission_amount_micros": journal.CommissionAmountMicros,
-			"reversed_quota": journal.ReversedQuota, "reversed_commission_quota": journal.ReversedCommissionQuota,
-			"revision": event.JournalRevision, "version": journal.Version + 1, "updated_at_ms": event.OccurredAtMS,
-		})
+	values := map[string]any{
+		"status": journal.Status, "business_status": event.BusinessStatus, "billing_basis": journal.BillingBasis,
+		"reserve_quota": journal.ReserveQuota, "charged_total_quota": journal.ChargedTotalQuota,
+		"commissionable_quota": journal.CommissionableQuota, "settlement_cost_quota": journal.SettlementCostQuota,
+		"theoretical_commission_quota": journal.TheoreticalCommissionQuota, "paid_allocated_quota": journal.PaidAllocatedQuota,
+		"commission_quota": journal.CommissionQuota, "commission_amount_micros": journal.CommissionAmountMicros,
+		"reversed_quota": journal.ReversedQuota, "reversed_commission_quota": journal.ReversedCommissionQuota,
+		"revision": event.JournalRevision, "version": journal.Version + 1, "updated_at_ms": event.OccurredAtMS,
+	}
+	if operation == "finalize" && strings.HasPrefix(journal.LastError, chatSettlementPending) {
+		values["last_error"] = ""
+		if err := queueSettlementReceipt(tx, event.OperationID, journal.ChargeID); err != nil {
+			return err
+		}
+	}
+	result := tx.Model(&AgencyBillingJournal{}).Where("id = ? AND version = ?", journal.ID, journal.Version).Updates(values)
 	if result.Error != nil {
 		return result.Error
 	}
@@ -206,8 +212,21 @@ func recordAgencyReservationTx(tx *gorm.DB, journal *AgencyBillingJournal, snaps
 // financial facts atomically. A successful HTTP delivery is intentionally not
 // inferred here: callers provide the actual business outcome in event.
 func AgencyCommitWalletCharge(input agencycontract.BillingEvent, tokenKey string) (agencycontract.BillingEvent, error) {
+	return commitAgencyWalletCharge(input, tokenKey, nil)
+}
+
+func commitAgencyWalletCharge(input agencycontract.BillingEvent, tokenKey string, pending *AgencyBillingJournal) (agencycontract.BillingEvent, error) {
 	var result agencycontract.BillingEvent
 	err := runAgencyFundingTransaction(func(tx *gorm.DB) error {
+		if pending != nil && common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			// SQLite has no SELECT FOR UPDATE. Take the writer slot before
+			// reading balances so a second recovery cannot upgrade a stale
+			// snapshot. The claim rolls back with the settlement on failure.
+			claim := tx.Model(&AgencyBillingJournal{}).Where("id = ? AND version = ? AND status = ? AND last_error = ?", pending.ID, pending.Version, "reconcile_required", pending.LastError).UpdateColumn("updated_at_ms", time.Now().UnixMilli())
+			if claim.Error != nil || claim.RowsAffected == 0 {
+				return claim.Error
+			}
+		}
 		var err error
 		result, err = AgencyCommitWalletChargeTx(tx, input, tokenKey)
 		return err
@@ -245,7 +264,7 @@ func AgencyCommitWalletChargeTx(tx *gorm.DB, input agencycontract.BillingEvent, 
 	if err != nil {
 		return agencycontract.BillingEvent{}, err
 	}
-	result := input
+	var result agencycontract.BillingEvent
 	err = tx.Transaction(func(tx *gorm.DB) error {
 		var user User
 		if err := AgencyLockForUpdate(tx).Select("id, quota, billing_mode").First(&user, input.UserID).Error; err != nil {
@@ -282,6 +301,20 @@ func AgencyCommitWalletChargeTx(tx *gorm.DB, input agencycontract.BillingEvent, 
 		if err := common.UnmarshalJsonStr(journal.PricingSnapshot, &snapshot); err != nil {
 			return err
 		}
+		var deferred deferredChatCharge
+		recovering := journal.Status == "reconcile_required" && strings.HasPrefix(journal.LastError, chatSettlementPending)
+		if recovering {
+			snapshotHash, err := agencycontract.CanonicalHash(snapshot)
+			if err != nil || journal.LastError != chatSettlementPending+inputHash || common.UnmarshalJsonStr(journal.BillingBasis, &deferred) != nil || deferred.SnapshotHash != snapshotHash {
+				return ErrAgencyChargeConflict
+			}
+			// Replay the original occurrence and envelope, never dates or identifiers supplied by a retry.
+			frozenHash, err := agencyOperationInputHash(deferred.Input)
+			if err != nil || frozenHash != inputHash {
+				return ErrAgencyChargeConflict
+			}
+			input = deferred.Input
+		}
 		allocated, err := agencyFundingAllocatedTx(tx, int64(user.Id), journal.ChargeID)
 		if err != nil {
 			return err
@@ -298,6 +331,7 @@ func AgencyCommitWalletChargeTx(tx *gorm.DB, input agencycontract.BillingEvent, 
 			}
 		}
 		result = input
+		result.CommissionSplits = nil // only the accepted hierarchy and final funding are authoritative
 		result.AgencyID, result.BindingID = &snapshot.AgencyID, &snapshot.BindingID
 		result.TokenID = journal.TokenID
 		result.OriginModelName = snapshot.OriginModelName
@@ -311,7 +345,9 @@ func AgencyCommitWalletChargeTx(tx *gorm.DB, input agencycontract.BillingEvent, 
 		var taskBasis struct {
 			Basis AgencyTaskChargeBasis `json:"frozen_task_basis"`
 		}
-		if input.BillingBasis != "" {
+		if recovering {
+			componentBilling = deferred.Components
+		} else if input.BillingBasis != "" {
 			if err := common.UnmarshalJsonStr(input.BillingBasis, &taskBasis); err == nil && taskBasis.Basis.Version == AgencyTaskChargeBasisVersion {
 				componentBilling = taskBasis.Basis.ComponentBilling
 				if len(input.Components) > 0 && !componentBilling {
@@ -395,34 +431,25 @@ func agencyTieredCommissionSplits(event agencycontract.BillingEvent, snapshot ag
 	if len(snapshot.Hierarchy) <= 1 || event.StandardQuota < 0 || event.ChargedTotalQuota < 0 || event.PaidAllocatedQuota < 0 || event.PaidAllocatedQuota > event.CommissionableQuota {
 		return nil, 0, 0, 0, errors.New("invalid tiered commission settlement input")
 	}
-	nodes := make([]agencycontract.TierNode, len(snapshot.Hierarchy))
-	for i, node := range snapshot.Hierarchy {
-		nodes[i] = agencycontract.TierNode{AgencyID: node.AgencyID, CostBPS: node.CostBPS, MinSpreadBPS: node.MinSpreadBPS, SalesBPS: node.SalesBPS}
-	}
-	result, err := agencycontract.SettleTieredCommission(event.StandardQuota, nodes, snapshot.PlatformCostBPS, snapshot.MinSpreadBPS, event.PaidAllocatedQuota, event.ChargedTotalQuota)
+	result, err := agencycontract.CalculateSnapshotCommission(event, snapshot)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}
-	if result.CustomerChargedQuota != event.ChargedTotalQuota {
-		return nil, 0, 0, 0, errors.New("tiered commission charge mismatch")
-	}
+	// Convert the whole commission once, then take differences of cumulative
+	// currency amounts. Independently rounded tiers can otherwise differ by a micro.
 	splits := make([]agencycontract.CommissionSplit, 0, len(result.Segments))
-	var theoretical, commission, micros int64
+	var commission, micros int64
 	for i, segment := range result.Segments {
-		amount, amountErr := agencyFrozenCommissionMicros(segment.CommissionQuota, snapshot)
-		if amountErr != nil {
-			return nil, 0, 0, 0, amountErr
+		commission += segment.CommissionQuota
+		cumulative, err := agencyFrozenCommissionMicros(commission, snapshot)
+		if err != nil {
+			return nil, 0, 0, 0, err
 		}
 		node := snapshot.Hierarchy[i]
-		splits = append(splits, agencycontract.CommissionSplit{AgencyID: segment.AgencyID, ParentAgencyID: node.ParentAgencyID, Depth: node.Depth, CostBPS: node.CostBPS, SalesBPS: node.SalesBPS, TheoreticalQuota: segment.TheoreticalQuota, PaidAllocatedQuota: segment.PaidAllocatedQuota, CommissionQuota: segment.CommissionQuota, CommissionAmountMicros: amount})
-		if theoretical > math.MaxInt64-segment.TheoreticalQuota || commission > math.MaxInt64-segment.CommissionQuota || micros > math.MaxInt64-amount {
-			return nil, 0, 0, 0, errors.New("tiered commission overflow")
-		}
-		theoretical += segment.TheoreticalQuota
-		commission += segment.CommissionQuota
-		micros += amount
+		splits = append(splits, agencycontract.CommissionSplit{AgencyID: segment.AgencyID, ParentAgencyID: node.ParentAgencyID, Depth: node.Depth, CostBPS: node.CostBPS, SalesBPS: node.SalesBPS, TheoreticalQuota: segment.TheoreticalQuota, PaidAllocatedQuota: segment.PaidAllocatedQuota, CommissionQuota: segment.CommissionQuota, CommissionAmountMicros: cumulative - micros})
+		micros = cumulative
 	}
-	return splits, theoretical, commission, micros, nil
+	return splits, result.TotalCommissionQuota, commission, micros, nil
 }
 
 func agencyAdjustAcceptedTokenTx(tx *gorm.DB, tokenID int64, tokenKey string, delta int64) error {

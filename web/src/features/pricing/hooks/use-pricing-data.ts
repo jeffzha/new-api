@@ -101,6 +101,11 @@ export function usePricingData(enabled = true, preferListPrices = false) {
         vendor_description: vendor?.description,
         enable_groups: local.enable_groups,
         sales_bps: listPricing && !agencyPricing ? undefined : local.sales_bps,
+        retail_bps: listPricing && !canCompare ? local.retail_bps : undefined,
+        retail_group_ratio:
+          listPricing && !canCompare && local.retail_bps != null
+            ? effectiveData.retail_group_ratio
+            : undefined,
         group_ratio: groupRatio,
       }
     })
@@ -110,6 +115,7 @@ export function usePricingData(enabled = true, preferListPrices = false) {
     groupRatio,
     listPricing,
     agencyPricing,
+    canCompare,
     usdExchangeRate,
   ])
 

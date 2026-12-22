@@ -351,6 +351,13 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
 
       <div className='mt-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-sm sm:mt-3'>
         {priceSummary}
+        {dynamicSummary?.providerCount && (
+          <span className='text-muted-foreground basis-full text-xs'>
+            {t('{{count}} providers', { count: dynamicSummary.providerCount })}
+            {dynamicSummary.hasUnconfiguredProviders &&
+              ` · ${t('Not configured for some providers')}`}
+          </span>
+        )}
       </div>
 
       {catalogMetadata && (

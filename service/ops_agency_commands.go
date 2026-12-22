@@ -175,7 +175,11 @@ func executeOpsAgencyPolicy(ctx context.Context, command opsbridge.OpsAgencyComm
 	if effectiveDate == "<nil>" {
 		effectiveDate = strings.TrimSpace(fmt.Sprint(version["effectiveFrom"]))
 	}
-	if _, err := time.Parse("2006-01-02", effectiveDate); err != nil || effectiveDate > time.Now().UTC().Format("2006-01-02") {
+	layout := time.RFC3339
+	if len(effectiveDate) == len(time.DateOnly) {
+		layout = time.DateOnly
+	}
+	if effective, err := time.Parse(layout, effectiveDate); err != nil || effective.After(time.Now()) {
 		return nil, errors.New("TokenOps pricing version is not yet effective")
 	}
 	rawRules, ok := version["rules"].([]any)
@@ -185,6 +189,20 @@ func executeOpsAgencyPolicy(ctx context.Context, command opsbridge.OpsAgencyComm
 	policy, customers, children, err := mapOpsAgencyPolicy(rawRules)
 	if err != nil {
 		return nil, err
+	}
+	var requiredModels []string
+	if raw := version["required_models"]; raw != nil {
+		names, ok := raw.([]any)
+		if !ok {
+			return nil, errors.New("invalid TokenOps required models")
+		}
+		for _, value := range names {
+			name, ok := value.(string)
+			if !ok || strings.TrimSpace(name) == "" {
+				return nil, errors.New("invalid TokenOps required model")
+			}
+			requiredModels = append(requiredModels, name)
+		}
 	}
 	var revision int64
 	var created bool
@@ -197,7 +215,7 @@ func executeOpsAgencyPolicy(ctx context.Context, command opsbridge.OpsAgencyComm
 			return errors.New("TokenOps pricing requires the Ops single-writer mode")
 		}
 		var applyErr error
-		revision, created, applyErr = agencyhub.ApplyOpsAgencyPolicy(tx, agencyID, policy, customers, children, command.ID)
+		revision, created, applyErr = agencyhub.ApplyOpsAgencyPolicy(tx, agencyID, policy, customers, children, command.ID, requiredModels...)
 		return applyErr
 	})
 	if err != nil {

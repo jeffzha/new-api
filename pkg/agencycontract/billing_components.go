@@ -34,6 +34,9 @@ type BillingComponent struct {
 // the original event ID plus ComponentID.
 func ComponentEvent(event BillingEvent, component BillingComponent) BillingEvent {
 	event.Components = nil
+	if !component.CommissionEligible {
+		event.CommissionSplits = nil
+	}
 	event.StandardQuota = component.StandardQuota
 	event.ChargedTotalQuota = component.ChargedTotalQuota
 	event.CommissionableQuota = component.CommissionableQuota

@@ -205,6 +205,9 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	}
 	modelName := service.CovertMjpActionToModelName(constant.MjActionSwapFace)
 
+	if err := service.FreezeDirectRetail(info, false); err != nil {
+		return &dto.MidjourneyResponse{Code: 4, Description: "retail price unavailable"}
+	}
 	priceData, err := helper.ModelPriceHelperPerCall(c, info)
 	if err != nil {
 		return &dto.MidjourneyResponse{
@@ -533,6 +536,9 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 
 	modelName := service.CovertMjpActionToModelName(midjRequest.Action)
 
+	if err := service.FreezeDirectRetail(relayInfo, false); err != nil {
+		return &dto.MidjourneyResponse{Code: 4, Description: "retail price unavailable"}
+	}
 	priceData, err := helper.ModelPriceHelperPerCall(c, relayInfo)
 	if err != nil {
 		return &dto.MidjourneyResponse{

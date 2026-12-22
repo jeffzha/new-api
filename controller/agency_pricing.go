@@ -47,6 +47,11 @@ func resolveAgencyPrice(
 		if model.IsAgencyDurableUser(info.UserId) {
 			return hosttypes.PriceData{}, fmt.Errorf("agency pricing unavailable for durable user: %w", err)
 		}
+		if errors.Is(err, service.ErrDirectCustomer) {
+			if err := service.FreezeDirectRetail(info, true); err != nil {
+				return hosttypes.PriceData{}, err
+			}
+		}
 		return calculate()
 	}
 	if agencySchemaUnavailable(err) {

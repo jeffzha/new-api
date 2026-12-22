@@ -86,6 +86,23 @@ func ApplyOpsPlatformPrice(db *gorm.DB, input OpsPlatformPriceCommand) (map[stri
 				return errors.New("source price target is not an active root agency")
 			}
 		}
+		if len(input.Policy.DirectCustomers) > 0 {
+			users := map[int]bool{}
+			for _, p := range input.Policy.DirectCustomers {
+				users[p.UserID] = true
+			}
+			ids := make([]int, 0, len(users))
+			for id := range users {
+				ids = append(ids, id)
+			}
+			var count int64
+			if err := tx.Model(&model.User{}).Where("id IN ? AND status = ?", ids, common.UserStatusEnabled).Count(&count).Error; err != nil {
+				return err
+			}
+			if count != int64(len(ids)) {
+				return errors.New("direct pricing user unavailable on this gateway")
+			}
+		}
 		app := &App{db: tx}
 		revision, err := app.publishPlatformPolicy(nil, &Identity{ActorType: ActorTypeRoot, ActorID: input.RootID},
 			snapshot.Revision, input.Policy, "TokenOps "+input.CommandID)

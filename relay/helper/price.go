@@ -79,6 +79,10 @@ func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hostty
 		groupRatioInfo.GroupRatio = ratio_setting.GetGroupRatio(relayInfo.UsingGroup)
 	}
 
+	if relayInfo.DirectRetailBPS > 0 && !groupRatioInfo.HasSpecialRatio && groupRatioInfo.GroupRatio > 0 {
+		ratio := float64(relayInfo.DirectRetailBPS) / 10000
+		groupRatioInfo = hosttypes.GroupRatioInfo{GroupRatio: ratio, GroupSpecialRatio: ratio, HasSpecialRatio: true}
+	}
 	if relayInfo.AgencyPricing != nil {
 		ratio := float64(relayInfo.AgencyPricing.SalesBPS) / 10000
 		groupRatioInfo.GroupRatio = ratio

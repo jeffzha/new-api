@@ -87,11 +87,11 @@ func TestAgencyCoreLifecycleFromInvitationToAuthenticatedCommissionReport(t *tes
 			channel := model.Channel{Name: "local-usage-fixture", Type: 1, Status: common.ChannelStatusEnabled}
 			require.NoError(t, db.Create(&channel).Error)
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions?trace=local", nil)
 			info := &relaycommon.RelayInfo{UserId: customer.Id, TokenId: token.Id, TokenKey: token.Key,
 				TokenUnlimited: token.UnlimitedQuota, UserGroup: "default", UsingGroup: "different-route",
 				UserSetting:     dto.UserSetting{BillingPreference: "wallet_only"},
-				OriginModelName: "agency-public-model", RequestId: "core-financial-charge", RequestURLPath: "/v1/chat/completions",
+				OriginModelName: "agency-public-model", RequestId: "core-financial-charge", RequestURLPath: ctx.Request.URL.String(),
 				ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id, ChannelType: 1}, StartTime: time.Now(), FirstResponseTime: time.Now()}
 			price, err := resolveAgencyPrice(ctx, info, func() (hosttypes.PriceData, error) {
 				return helper.ModelPriceHelper(ctx, info, 100, &relaytypes.TokenCountMeta{})
@@ -141,6 +141,10 @@ func TestAgencyCoreLifecycleFromInvitationToAuthenticatedCommissionReport(t *tes
 				assert.Equal(t, envelope.MoneySeq, event.MoneySeq, "every real money operation must occupy the same sequence in its immutable payload")
 				assert.Equal(t, envelope.EventID, event.EventID)
 				assert.Equal(t, envelope.OperationID, event.OperationID)
+				if event.EventType == "agency.billing_finalized" {
+					assert.True(t, event.HadEndpointQuery, "a query-bearing request cannot enroll as an exact-path commission pilot")
+					assert.Equal(t, "/v1/chat/completions", event.Endpoint, "settlement must identify the chat route without client parameters")
+				}
 			}
 
 			require.NoError(t, app.RunConsumerOnce(context.Background(), 20))
@@ -356,4 +360,87 @@ func TestAgencyCoreTextSettlementUsesUnroundedModelBasis(t *testing.T) {
 			assert.Equal(t, 100-testCase.charged, customer.Quota)
 		})
 	}
+}
+
+func TestDirectRetailReservesAndSettlesOneFrozenPrice(t *testing.T) {
+	db, _ := setupAgencyInviteControllerTest(t)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Log{}))
+	t.Setenv("OPS_WALLET_RESERVATIONS", "false")
+	oldModel, oldCompletion, oldGroup, oldSpecial := ratio_setting.ModelRatio2JSONString(), ratio_setting.CompletionRatio2JSONString(), ratio_setting.GroupRatio2JSONString(), ratio_setting.GroupGroupRatio2JSONString()
+	oldPre, oldBatch := common.PreConsumedQuota, common.BatchUpdateEnabled
+	t.Cleanup(func() {
+		common.PreConsumedQuota, common.BatchUpdateEnabled = oldPre, oldBatch
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldModel))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(oldCompletion))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroup))
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(oldSpecial))
+	})
+	common.PreConsumedQuota, common.BatchUpdateEnabled = 100, false
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"retail":1,"legacy":1}`))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"retail":2}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":0.5,"alternate":0.6}`))
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"special":{"default":0.95}}`))
+	seedControllerPlatformPricing(t, db, agencycontract.PlatformModelPrice{OriginModelName: "retail", AgencyCostBPS: 8400, DefaultSalesBPS: 8800, DirectRetailBPS: 8800}, agencycontract.PlatformModelPrice{OriginModelName: "legacy", DefaultSalesBPS: 7500})
+	user := model.User{Username: "direct", AffCode: "retail", Quota: 1000, Status: common.UserStatusEnabled, Role: common.RoleCommonUser, Group: "default"}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Name: "local-retail", Key: "local-retail", RemainQuota: 1000, Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&token).Error)
+	channel := model.Channel{Name: "local-retail", Type: 1, Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(&channel).Error)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	price := func(name, userGroup string) *relaycommon.RelayInfo {
+		t.Helper()
+		info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, UserGroup: userGroup, UsingGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, OriginModelName: name, RequestId: "local-retail-call", RequestURLPath: "/v1/chat/completions", ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id, ChannelType: 1}, StartTime: time.Now(), FirstResponseTime: time.Now()}
+		_, err := resolveAgencyPrice(ctx, info, func() (hosttypes.PriceData, error) {
+			return helper.ModelPriceHelper(ctx, info, 100, &relaytypes.TokenCountMeta{})
+		})
+		require.NoError(t, err)
+		require.Nil(t, info.AgencyPricing)
+		return info
+	}
+	require.Equal(t, 50, price("legacy", "default").PriceData.QuotaToPreConsume)
+	require.Equal(t, 95, price("retail", "special").PriceData.QuotaToPreConsume)
+	info := price("retail", "default")
+	require.Equal(t, 88, info.PriceData.QuotaToPreConsume)
+	require.Nil(t, service.PreConsumeBilling(ctx, 88, info))
+	next := agencycontract.PlatformPolicy{Revision: 2, DirectCustomers: []agencycontract.DirectCustomerPrice{{UserID: user.Id, Model: "retail", BPS: 9300}}, ModelPrices: []agencycontract.PlatformModelPrice{{OriginModelName: "retail", AgencyCostBPS: 8400, DefaultSalesBPS: 9000, DirectRetailBPS: 9000}}}
+	raw, err := common.Marshal(next)
+	require.NoError(t, err)
+	version := model.AgencyPlatformPriceVersion{Revision: 2, PolicyJSON: string(raw), PolicyHash: "second-retail-version"}
+	require.NoError(t, db.Create(&version).Error)
+	require.NoError(t, db.Model(&model.AgencyPlatformPriceState{}).Where("id = 1").Updates(map[string]any{"revision": 2, "current_version_id": version.ID}).Error)
+	require.Equal(t, 93, price("retail", "default").PriceData.QuotaToPreConsume)
+	ordinary, err := service.DirectRetailPrices(user.Id+1, "retail")
+	require.NoError(t, err)
+	require.Equal(t, 9000, ordinary["retail"])
+	// A rollback removes only the new public price. Existing agreements and
+	// charges already in progress must survive the transition independently.
+	next.Revision = 3
+	next.ModelPrices[0].DirectRetailBPS = 0
+	require.NoError(t, agencycontract.ValidatePlatformPolicy(next))
+	raw, err = common.Marshal(next)
+	require.NoError(t, err)
+	version = model.AgencyPlatformPriceVersion{Revision: 3, PolicyJSON: string(raw), PolicyHash: "rolled-back-retail-version"}
+	require.NoError(t, db.Create(&version).Error)
+	require.NoError(t, db.Model(&model.AgencyPlatformPriceState{}).Where("id = 1").Updates(map[string]any{"revision": 3, "current_version_id": version.ID}).Error)
+	require.Equal(t, 93, price("retail", "default").PriceData.QuotaToPreConsume)
+	ordinary, err = service.DirectRetailPrices(user.Id+1, "retail")
+	require.NoError(t, err)
+	require.NotContains(t, ordinary, "retail")
+	pending := false
+	next.ModelPrices[0].PricingConfirmed = &pending
+	require.Error(t, agencycontract.ValidatePlatformPolicy(next))
+	next.ModelPrices[0].PricingConfirmed = nil
+	next.DirectCustomers = append(next.DirectCustomers, next.DirectCustomers[0])
+	require.Error(t, agencycontract.ValidatePlatformPolicy(next))
+	info.UsingGroup = "alternate"
+	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(ctx, info)
+	require.Equal(t, 0.88, info.PriceData.GroupRatioInfo.GroupRatio)
+	service.PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: 100, CompletionTokens: 25, TotalTokens: 125}, nil)
+	require.NoError(t, db.First(&user, user.Id).Error)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	require.Equal(t, 868, user.Quota)
+	require.Equal(t, 868, token.RemainQuota)
+	require.Equal(t, 132, token.UsedQuota)
 }

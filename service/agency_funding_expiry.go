@@ -35,6 +35,9 @@ func expireAgencyRedemptionBatches(now int64) {
 		return
 	}
 	defer release()
+	if err := model.RecoverAgencyChatSettlements(20); err != nil {
+		common.SysError("agency chat settlement recovery: " + err.Error())
+	}
 	for {
 		users, quota, err := model.ExpireAgencyRedemptionLots(now, agencyRedemptionExpiryBatch)
 		if err != nil {

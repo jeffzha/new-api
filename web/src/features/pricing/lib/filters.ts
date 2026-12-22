@@ -74,7 +74,9 @@ export function filterByGroup(
   group: string
 ): PricingModel[] {
   if (group === FILTER_ALL) return models
-  return models.filter((m) => m.enable_groups?.includes(group))
+  return models
+    .filter((m) => m.enable_groups?.includes(group))
+    .map((m) => (m.retail_group_ratio ? { ...m, retail_group: group } : m))
 }
 
 /**

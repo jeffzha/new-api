@@ -18,6 +18,7 @@ import { ModelCard } from '../components/model-card'
 import { ModelDetailsContent } from '../components/model-details'
 import { PricingTable } from '../components/pricing-table'
 import { usePricingData } from '../hooks/use-pricing-data'
+import { filterByGroup } from '../lib/filters'
 import type { PricingData } from '../types'
 
 vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
@@ -258,6 +259,50 @@ describe('viewer-scoped customer price loading', () => {
       hook.unmount()
     }
   )
+
+  it('shows a published retail price without labeling a direct customer as an agency customer', () => {
+    const client = new QueryClient()
+    clients.push(client)
+    const response = pricingResponse()
+    response.data[0].retail_bps = 8800
+    response.data[0].enable_groups = ['default', 'partner', 'trial']
+    response.retail_group_ratio = { partner: 0.95, trial: 0 }
+    response.list_price_data = [
+      {
+        ...response.data[0],
+        list_price: {
+          source: 'ops',
+          comparison: 'review',
+          local: response.data[0],
+          display_rows: [{ when: {}, prices: { input_per_million: '73' } }],
+        },
+      },
+    ]
+    useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role: 1 })
+    client.setQueryData(['pricing', 1], response)
+    client.setQueryData(['status'], { price: 1, usd_exchange_rate: 7.3 })
+    const hook = renderHook(() => usePricingData(false, true), {
+      wrapper: pricingHookWrapper,
+    })
+    expect(hook.result.current.agencyPricing).toBe(false)
+    for (const [group, expected] of [
+      ['default', '$8.8'],
+      ['partner', '$9.5'],
+      ['trial', '$0'],
+    ]) {
+      const table = render(
+        <PricingTable
+          models={filterByGroup(hook.result.current.models, group)}
+          selectedGroup={group}
+          usdExchangeRate={7.3}
+        />,
+        { wrapper: pricingHookWrapper }
+      )
+      expect(within(table.container).getByText(expected)).toBeVisible()
+      table.unmount()
+    }
+    hook.unmount()
+  })
 
   it('matches OPS prices to the customer by model, preserving local fallback and editor prices', async () => {
     const client = new QueryClient({

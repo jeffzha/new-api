@@ -205,6 +205,8 @@ func AgencyRefundWalletChargeTx(tx *gorm.DB, input AgencyComponentRefundInput, t
 	}
 	var debtRestoration agencyComponentDebtRestoration
 	event := original
+	event.CommissionSplits = nil
+	event.NonpaidAllocatedQuota, event.DebtAllocatedQuota = nonpaidDelta, debtDelta
 	event.EventID, event.OperationID = "", ""
 	event.EventType, event.OriginalEventID = "agency.billing_reversed", original.EventID
 	event.BusinessStatus = input.Reason
@@ -231,6 +233,15 @@ func AgencyRefundWalletChargeTx(tx *gorm.DB, input AgencyComponentRefundInput, t
 			CommissionSkipReason: originalPart.CommissionSkipReason}
 		if part.CommissionEligible {
 			part.CommissionableQuota = part.ChargedTotalQuota
+			if len(original.CommissionSplits) > 0 {
+				if len(event.CommissionSplits) > 0 {
+					return agencycontract.BillingEvent{}, ErrAgencyComponentRefundProvenance
+				}
+				event.CommissionSplits, err = AgencyTierRefundSplits(original, component.ReversedCommissionQuota, commission, component.ReversedCommissionMicros, micros)
+				if err != nil {
+					return agencycontract.BillingEvent{}, err
+				}
+			}
 		} else {
 			part.NoncommissionableQuota = part.ChargedTotalQuota
 		}
@@ -302,6 +313,35 @@ func AgencyRefundWalletChargeTx(tx *gorm.DB, input AgencyComponentRefundInput, t
 		return agencycontract.BillingEvent{}, err
 	}
 	return event, nil
+}
+
+// AgencyTierRefundSplits uses cumulative commission watermarks, not the
+// asynchronous ledger. A delayed consumer cannot change a later refund.
+func AgencyTierRefundSplits(original agencycontract.BillingEvent, fromQuota, toQuota, fromMicros, toMicros int64) ([]agencycontract.CommissionSplit, error) {
+	if err := agencycontract.ValidateCommissionSplits(original); err != nil {
+		return nil, err
+	}
+	if fromQuota < 0 || fromQuota > toQuota || toQuota > original.CommissionQuota || fromMicros < 0 || fromMicros > toMicros || toMicros > original.CommissionAmountMicros {
+		return nil, ErrAgencyComponentRefundProvenance
+	}
+	remainingQuota, remainingMicros := original.CommissionQuota, original.CommissionAmountMicros
+	splits := append([]agencycontract.CommissionSplit(nil), original.CommissionSplits...)
+	for i := range splits {
+		split := &splits[i]
+		q0, q1 := agencyRefundProportion(fromQuota, split.CommissionQuota, remainingQuota), agencyRefundProportion(toQuota, split.CommissionQuota, remainingQuota)
+		m0, m1 := agencyRefundProportion(fromMicros, split.CommissionAmountMicros, remainingMicros), agencyRefundProportion(toMicros, split.CommissionAmountMicros, remainingMicros)
+		remainingQuota -= split.CommissionQuota
+		remainingMicros -= split.CommissionAmountMicros
+		fromQuota -= q0
+		toQuota -= q1
+		fromMicros -= m0
+		toMicros -= m1
+		split.CommissionQuota = q1 - q0
+		split.PaidAllocatedQuota = split.CommissionQuota
+		split.CommissionAmountMicros = 0
+		split.ReversedCommissionAmountMicros = m1 - m0
+	}
+	return splits, nil
 }
 
 // agencyRefundProportion computes an exact cumulative commission watermark.

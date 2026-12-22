@@ -203,6 +203,7 @@ type TaskBillingContext struct {
 	PerCallBilling           bool                            `json:"per_call_billing,omitempty"`  // 按次计费：跳过轮询阶段的差额结算
 	TieredSnapshot           *billingexpr.BillingSnapshot    `json:"tiered_snapshot,omitempty"`
 	ProviderBilling          *TaskProviderBillingSnapshot    `json:"provider_billing,omitempty"`
+	DirectRetailBPS          int                             `json:"direct_retail_bps,omitempty"`
 	AgencyPricing            *agencycontract.PricingSnapshot `json:"agency_pricing,omitempty"`
 	AgencyStandardQuota      int64                           `json:"agency_standard_quota,omitempty"`
 	AgencyPaidAllocatedQuota int64                           `json:"agency_paid_allocated_quota,omitempty"`

@@ -127,6 +127,8 @@ func settleAgencyComponentsTx(tx *gorm.DB, journal *AgencyBillingJournal, event 
 	}
 	event.CommissionableQuota, event.NoncommissionableQuota = 0, 0
 	event.TheoreticalCommissionQuota, event.PaidAllocatedQuota = 0, totals[0]
+	event.NonpaidAllocatedQuota, event.DebtAllocatedQuota = totals[1], totals[2]
+	event.SettlementCostQuota = 0
 	event.CommissionQuota, event.CommissionAmountMicros, event.ReversedCommissionAmountMicros = 0, 0, 0
 	event.CommissionEligible = false
 	for i := range parts {
@@ -140,6 +142,21 @@ func settleAgencyComponentsTx(tx *gorm.DB, journal *AgencyBillingJournal, event 
 			if part.CommissionSkipReason == "" {
 				part.CommissionSkipReason = "commission_ineligible"
 			}
+		} else if len(snapshot.Hierarchy) > 1 {
+			// The envelope describes a single model component. Additional fees
+			// cannot earn its splits or replay them a second time.
+			if len(event.CommissionSplits) != 0 {
+				return errors.New("multiple commissionable tier components")
+			}
+			funded := agencycontract.ComponentEvent(*event, *part)
+			splits, theoretical, commission, micros, splitErr := agencyTieredCommissionSplits(funded, snapshot)
+			if splitErr != nil {
+				return splitErr
+			}
+			event.CommissionSplits = splits
+			part.SettlementCostQuota = part.CommissionableQuota - theoretical
+			part.TheoreticalCommissionQuota = theoretical
+			part.CommissionQuota, part.CommissionAmountMicros = commission, micros
 		} else {
 			part.CommissionQuota, err = agencycontract.CommissionForPaid(part.TheoreticalCommissionQuota, part.PaidAllocatedQuota, part.CommissionableQuota, true)
 			if err != nil {
@@ -150,6 +167,7 @@ func settleAgencyComponentsTx(tx *gorm.DB, journal *AgencyBillingJournal, event 
 				return err
 			}
 		}
+		event.SettlementCostQuota += part.SettlementCostQuota
 		event.CommissionableQuota += part.CommissionableQuota
 		event.NoncommissionableQuota += part.NoncommissionableQuota
 		event.TheoreticalCommissionQuota += part.TheoreticalCommissionQuota

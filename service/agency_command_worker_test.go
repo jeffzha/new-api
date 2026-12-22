@@ -185,9 +185,37 @@ func TestOpsAgencyPolicyRequiresSingleWriter(t *testing.T) {
 	require.NoError(t, db.Create(&old).Error)
 	require.NoError(t, db.Create(&model.Agency{ID: 7, Code: "ops-writer", InviteCode: "OPSW",
 		Status: agencyhub.AgencyStatusActive, PriceRevision: 1, CurrentPolicyVersionID: old.ID}).Error)
+	version := command.Payload["version"].(map[string]any)
+	for _, start := range []string{"invalid", time.Now().Add(time.Hour).UTC().Format(time.RFC3339)} {
+		version["effective_from"] = start
+		_, err = (OpsAgencyCommandExecutor{}).ExecuteOpsAgencyCommand(t.Context(), command)
+		require.ErrorContains(t, err, "not yet effective")
+	}
+	version["effective_from"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	version["required_models"] = []any{"pending-model"}
+	_, err = (OpsAgencyCommandExecutor{}).ExecuteOpsAgencyCommand(t.Context(), command)
+	require.ErrorContains(t, err, "confirmed platform price")
+	platform := agencycontract.PlatformPolicy{Revision: 1, ModelPrices: []agencycontract.PlatformModelPrice{
+		{OriginModelName: "pending-model", AgencyCostBPS: 7500, DefaultSalesBPS: 9000},
+	}}
+	raw, err := common.Marshal(platform)
+	require.NoError(t, err)
+	confirmed := model.AgencyPlatformPriceVersion{Revision: 1, PolicyJSON: string(raw), PolicyHash: "confirmed"}
+	require.NoError(t, db.Create(&confirmed).Error)
+	require.NoError(t, db.Create(&model.AgencyPlatformPriceState{ID: 1, Revision: 1, CurrentVersionID: confirmed.ID}).Error)
 	result, err := (OpsAgencyCommandExecutor{}).ExecuteOpsAgencyCommand(t.Context(), command)
 	require.NoError(t, err)
 	assert.Equal(t, true, result["published"])
+	removed := model.AgencyPlatformPriceVersion{Revision: 2, PolicyJSON: `{"revision":2,"model_prices":[]}`, PolicyHash: "removed"}
+	require.NoError(t, db.Create(&removed).Error)
+	require.NoError(t, db.Model(&model.AgencyPlatformPriceState{}).Where("id = ?", 1).Updates(map[string]any{"revision": 2, "current_version_id": removed.ID}).Error)
+	replay, err := (OpsAgencyCommandExecutor{}).ExecuteOpsAgencyCommand(t.Context(), command)
+	require.NoError(t, err)
+	assert.Equal(t, false, replay["published"])
+	assert.Equal(t, result["revision"], replay["revision"])
+	delete(version, "required_models")
+	_, err = (OpsAgencyCommandExecutor{}).ExecuteOpsAgencyCommand(t.Context(), command)
+	require.ErrorContains(t, err, "identity conflict")
 	var agency model.Agency
 	require.NoError(t, db.First(&agency, 7).Error)
 	assert.EqualValues(t, 2, agency.PriceRevision)

@@ -60,7 +60,7 @@ function getPricingGroupMultiplier(
   model: PricingModel,
   fallback: number | undefined
 ): number {
-  return model.sales_bps == null
+  return model.sales_bps == null && model.retail_bps == null
     ? (fallback ?? 1)
     : getDisplayGroupRatio(model)
 }

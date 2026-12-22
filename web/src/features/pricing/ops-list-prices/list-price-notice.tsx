@@ -144,6 +144,7 @@ function AdminListPriceNotice(props: ListPriceNoticeProps) {
                 }
                 const standard = {
                   sales_bps: undefined,
+                  retail_bps: undefined,
                   group_ratio: Object.fromEntries(
                     model.enable_groups.map((group) => [group, 1])
                   ),

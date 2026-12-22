@@ -70,3 +70,43 @@ func TestTierSettlementRoundedUsageBoundaries(t *testing.T) {
 	require.EqualValues(t, 25, result.PlatformCostQuota+result.PlatformMarginQuota+result.TotalCommissionQuota)
 	require.Zero(t, result.Segments[0].CommissionQuota+result.Segments[1].CommissionQuota)
 }
+
+func TestTieredCommissionUsesActualPaymentAndRoundedPriceBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		base             int64
+		sale             int
+		paid, root, leaf int64
+	}{
+		{10000, 10886, 10886, 672, 1814}, {10004, 9526, 9530, 673, 454}, {200, 10886, 218, 13, 37}, {10000, 9526, 4763, 336, 227}, {10000, 10886, 0, 0, 0},
+	} {
+		tiers := []TierNode{{AgencyID: 1, CostBPS: 8400}, {AgencyID: 2, CostBPS: 9072, SalesBPS: &tc.sale}}
+		result, err := CalculateTieredCommission(tc.base, tiers, 8000, 0, tc.paid, true)
+		require.NoError(t, err)
+		require.Equal(t, tc.root, result.Segments[0].CommissionQuota)
+		require.Equal(t, tc.leaf, result.Segments[1].CommissionQuota)
+		_, err = CalculateTieredCommission(tc.base, tiers, 8000, 0, result.CustomerChargedQuota+1, true)
+		require.Error(t, err)
+	}
+}
+
+func TestFrozenTierPricesAndCustomerAtCost(t *testing.T) {
+	sale := 10886
+	snap := PricingSnapshot{MinSpreadBPS: 200, PlatformCostBPS: 8000, Hierarchy: []PricingTierNode{{AgencyID: 1, CostBPS: 8400}, {AgencyID: 2, CostBPS: 9072, SalesBPS: &sale}}}
+	event := BillingEvent{StandardQuota: 5006, StandardQuotaExact: "5005.5", ChargedTotalQuota: 5449, PaidAllocatedQuota: 5449}
+	result, err := CalculateSnapshotCommission(event, snap)
+	require.NoError(t, err)
+	require.EqualValues(t, 336, result.Segments[0].CommissionQuota)
+	require.EqualValues(t, 908, result.Segments[1].CommissionQuota)
+	event.StandardQuotaExact = "5006.5"
+	_, err = CalculateSnapshotCommission(event, snap)
+	require.Error(t, err)
+	event = BillingEvent{StandardQuota: 10000, ChargedTotalQuota: 9072, PaidAllocatedQuota: 9072}
+	sale = 9072
+	_, err = CalculateSnapshotCommission(event, snap)
+	require.Error(t, err)
+	snap.CustomerSalesOverrideBPS = &sale
+	result, err = CalculateSnapshotCommission(event, snap)
+	require.NoError(t, err)
+	require.EqualValues(t, 672, result.Segments[0].CommissionQuota)
+	require.Zero(t, result.Segments[1].CommissionQuota)
+}

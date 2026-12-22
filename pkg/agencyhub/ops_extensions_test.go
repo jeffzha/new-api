@@ -69,10 +69,13 @@ func TestOpsExtensionsAcrossDatabases(t *testing.T) {
 				Policy: agencycontract.PlatformPolicy{Revision: before.Revision, TenantPolicy: &tenantPolicy,
 					ModelPrices: []agencycontract.PlatformModelPrice{{OriginModelName: "ops-model",
 						ChannelCosts:  []agencycontract.PlatformChannelCost{{ChannelID: channel.Id, PlatformCostBPS: 6000}},
-						AgencyCostBPS: 8500, DefaultSalesBPS: 10000}},
+						AgencyCostBPS: 8500, DefaultSalesBPS: 10000, DirectRetailBPS: 10000}},
 					RootAgencyCosts: []agencycontract.RootAgencyCost{{AgencyID: agency.ID, OriginModelName: "ops-model", SettlementBPS: 8000}}}}
 			receipt, err := ApplyOpsPlatformPrice(db, proposal)
 			require.NoError(t, err)
+			saved, err := ReadOpsPlatformPriceSnapshot(db, int64(root.Id))
+			require.NoError(t, err)
+			require.Equal(t, 10000, saved.Policy.ModelPrices[0].DirectRetailBPS)
 			fresh, err := ReadOpsPriceSnapshot(db, agency.ID)
 			require.NoError(t, err)
 			quote, err := agencycontract.Resolve(fresh.Policy, "ops-model")

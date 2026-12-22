@@ -743,7 +743,11 @@ function PriceSection(props: {
     return (
       <section>
         <SectionTitle>
-          {t(props.model.sales_bps == null ? 'Base Price' : 'Your price')}
+          {t(
+            props.model.sales_bps == null && props.model.retail_bps == null
+              ? 'Base Price'
+              : 'Your price'
+          )}
         </SectionTitle>
         <VideoTokenMatrixPricing
           pricing={providerVideoPricing}
@@ -798,7 +802,11 @@ function PriceSection(props: {
       return (
         <section>
           <SectionTitle>
-            {t(props.model.sales_bps == null ? 'Base Price' : 'Your price')}
+            {t(
+              props.model.sales_bps == null && props.model.retail_bps == null
+                ? 'Base Price'
+                : 'Your price'
+            )}
           </SectionTitle>
           {priceNote ? (
             <div className='rounded-lg border border-amber-200/70 bg-amber-50/70 p-3 text-sm text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-200'>
@@ -829,7 +837,11 @@ function PriceSection(props: {
     return (
       <section>
         <SectionTitle>
-          {t(props.model.sales_bps == null ? 'Base Price' : 'Your price')}
+          {t(
+            props.model.sales_bps == null && props.model.retail_bps == null
+              ? 'Base Price'
+              : 'Your price'
+          )}
         </SectionTitle>
         {dynamicSummary.providerCount && (
           <p className='text-muted-foreground mb-2 text-xs'>
@@ -920,7 +932,11 @@ function PriceSection(props: {
     return (
       <section>
         <SectionTitle>
-          {t(props.model.sales_bps == null ? 'Base Price' : 'Your price')}
+          {t(
+            props.model.sales_bps == null && props.model.retail_bps == null
+              ? 'Base Price'
+              : 'Your price'
+          )}
         </SectionTitle>
         <UnconfiguredTaskPricingNotice model={props.model} />
       </section>
@@ -931,7 +947,11 @@ function PriceSection(props: {
     return (
       <section>
         <SectionTitle>
-          {t(props.model.sales_bps == null ? 'Base Price' : 'Your price')}
+          {t(
+            props.model.sales_bps == null && props.model.retail_bps == null
+              ? 'Base Price'
+              : 'Your price'
+          )}
         </SectionTitle>
         <div className='flex items-baseline justify-between'>
           <span className='text-muted-foreground text-sm'>
@@ -974,7 +994,11 @@ function PriceSection(props: {
   return (
     <section>
       <SectionTitle>
-        {t(props.model.sales_bps == null ? 'Base Price' : 'Your price')}
+        {t(
+          props.model.sales_bps == null && props.model.retail_bps == null
+            ? 'Base Price'
+            : 'Your price'
+        )}
       </SectionTitle>
       <div className='grid grid-cols-2 gap-2'>
         {primaryPriceTypes.map((item) => (

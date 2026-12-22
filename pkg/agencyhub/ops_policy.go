@@ -133,8 +133,8 @@ func (a *App) applyOpsChildPolicyOverridesTx(tx *gorm.DB, identity *Identity, pa
 
 // ApplyOpsAgencyPolicy publishes a complete, already-authorized policy from
 // TokenOps. Its command receipt commits atomically with the policy revision.
-func ApplyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Policy, customerSales []OpsCustomerSalesOverride, childPolicies []OpsChildPolicyOverride, commandID string) (int64, bool, error) {
-	return applyOpsAgencyPolicy(db, agencyID, policy, customerSales, childPolicies, commandID, "")
+func ApplyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Policy, customerSales []OpsCustomerSalesOverride, childPolicies []OpsChildPolicyOverride, commandID string, requiredModels ...string) (int64, bool, error) {
+	return applyOpsAgencyPolicy(db, agencyID, policy, customerSales, childPolicies, commandID, "", requiredModels)
 }
 
 // ApplyOpsAgencyPolicyAtSnapshot refuses to overwrite a concurrent source edit.
@@ -143,10 +143,10 @@ func ApplyOpsAgencyPolicyAtSnapshot(db *gorm.DB, agencyID int64, policy agencyco
 	if len(expectedSnapshot) != 64 {
 		return 0, false, errors.New("source price snapshot is required")
 	}
-	return applyOpsAgencyPolicy(db, agencyID, policy, customerSales, childPolicies, commandID, expectedSnapshot)
+	return applyOpsAgencyPolicy(db, agencyID, policy, customerSales, childPolicies, commandID, expectedSnapshot, nil)
 }
 
-func applyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Policy, customerSales []OpsCustomerSalesOverride, childPolicies []OpsChildPolicyOverride, commandID, expectedSnapshot string) (int64, bool, error) {
+func applyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Policy, customerSales []OpsCustomerSalesOverride, childPolicies []OpsChildPolicyOverride, commandID, expectedSnapshot string, requiredModels []string) (int64, bool, error) {
 	if db == nil || agencyID <= 0 || commandID == "" {
 		return 0, false, errors.New("invalid Ops agency policy command")
 	}
@@ -164,6 +164,9 @@ func applyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Pol
 		return 0, false, err
 	}
 	bodyValues := map[string]any{"agency_id": agencyID, "policy": policy, "customers": customerSales, "children": childPolicies}
+	if len(requiredModels) > 0 {
+		bodyValues["required_models"] = requiredModels
+	}
 	if expectedSnapshot != "" {
 		bodyValues["expected_snapshot"] = expectedSnapshot
 	}
@@ -273,6 +276,13 @@ func applyOpsAgencyPolicy(db *gorm.DB, agencyID int64, policy agencycontract.Pol
 		_, previousPolicies, previousPlatform, err := loadPricingBillingPathsTx(tx)
 		if err != nil {
 			return err
+		}
+		// Check the catalog only for a new publication. A lost receipt must
+		// remain replayable after a model is removed or marked pending.
+		for _, name := range requiredModels {
+			if !agencycontract.ModelPricingConfirmed(previousPlatform, name) {
+				return fmt.Errorf("TokenOps model %s requires a confirmed platform price", name)
+			}
 		}
 		identity := &Identity{ActorType: "tokenops", ActorID: 0}
 		if err := app.syncDirectChildPoliciesTx(tx, nil, identity, agency, policy, "TokenOps command "+commandID, "tokenops"); err != nil {

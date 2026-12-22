@@ -423,8 +423,28 @@ func (a *App) publishPlatformPricing(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "database_error", "读取当前平台价格策略失败", nil)
 		return
 	}
+	// Native editors cannot turn a suggested price into a direct charge, or
+	// silently remove a price managed by OPS when editing another model.
+	managed := make(map[string]int)
+	for _, price := range previous.ModelPrices {
+		if price.DirectRetailBPS != 0 {
+			managed[price.OriginModelName] = price.DirectRetailBPS
+		}
+	}
+	for i := range request.ModelPrices {
+		row := &request.ModelPrices[i]
+		row.DirectRetailBPS = managed[row.OriginModelName]
+		if row.DirectRetailBPS != 0 && (row.DefaultSalesBPS != row.DirectRetailBPS || !row.IsPricingConfirmed()) {
+			continue
+		}
+		delete(managed, row.OriginModelName)
+	}
+	if len(managed) > 0 {
+		respondError(c, http.StatusConflict, "retail_strategy_managed", "该模型已由运营平台管理零售价，请先在定价策略中调整。", nil)
+		return
+	}
 	// Native publications replace global defaults but retain negotiated costs.
-	policy := agencycontract.PlatformPolicy{ModelPrices: request.ModelPrices, RootAgencyCosts: previous.RootAgencyCosts}
+	policy := agencycontract.PlatformPolicy{ModelPrices: request.ModelPrices, RootAgencyCosts: previous.RootAgencyCosts, DirectCustomers: previous.DirectCustomers}
 	revision, err := a.publishPlatformPolicy(c, currentIdentity(c), request.ExpectedRevision, policy, request.Reason)
 	if err != nil {
 		var validation *platformPricingValidationError

@@ -61,7 +61,7 @@ export function getDisplayGroupRatio(
   model: PricingModel,
   selectedGroup?: string
 ): number {
-  const salesRatio = getCustomerSalesRatio(model)
+  const salesRatio = getCustomerSalesRatio(model, selectedGroup)
   // Agency customers receive the sales coefficient as their complete
   // effective multiplier. The normal group ratio is the base-user price and
   // must not be stacked a second time on customer-facing pricing.
@@ -100,17 +100,35 @@ export function getDisplayGroupRatio(
 }
 
 /** A zero sales coefficient is an intentional free customer price. */
-export function getCustomerSalesRatio(model: PricingModel): number | undefined {
-  if (model.sales_bps == null) return undefined
-  return model.sales_bps / 10000
+export function getCustomerSalesRatio(
+  model: PricingModel,
+  group?: string
+): number | undefined {
+  if (model.sales_bps != null) return model.sales_bps / 10000
+  if (model.retail_bps == null) return undefined
+  const retail = model.retail_bps / 10000
+  const overrides = model.retail_group_ratio
+  if (!overrides) return retail
+  const groups = model.enable_groups ?? []
+  const selected = group && groups.includes(group) ? group : model.retail_group
+  if (selected && groups.includes(selected)) {
+    return overrides[selected] ?? retail
+  }
+  let lowest = Number.POSITIVE_INFINITY
+  for (const name of groups) {
+    if (!EXCLUDED_GROUPS.includes(name)) {
+      lowest = Math.min(lowest, overrides[name] ?? retail)
+    }
+  }
+  return Number.isFinite(lowest) ? lowest : retail
 }
 
 /** Compare identical billing rules at 100%, without a group multiplier or OPS quote. */
 export function getDiscountBaseline(
   model: PricingModel
 ): PricingModel | undefined {
-  const bps = model.sales_bps
-  if (bps == null || !Number.isInteger(bps) || bps < 0 || bps >= 10000) {
+  const ratio = getCustomerSalesRatio(model)
+  if (ratio == null || !Number.isFinite(ratio) || ratio < 0 || ratio >= 1) {
     return undefined
   }
   return { ...model, sales_bps: 10000 }
@@ -123,7 +141,8 @@ export function getEffectiveGroupRatio(
   group: string
 ): number {
   return (
-    getCustomerSalesRatio(model) ?? getConfiguredGroupRatio(groupRatio, group)
+    getCustomerSalesRatio(model, group) ??
+    getConfiguredGroupRatio(groupRatio, group)
   )
 }
 

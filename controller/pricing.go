@@ -91,6 +91,7 @@ func GetPricing(c *gin.Context) {
 	pricing = filterPricingByUsableGroups(pricing, usableGroup)
 	var pricingData any = pricing
 	pricingScope := "standard"
+	var retailGroupRatios map[string]float64
 	if exists {
 		modelNames := make([]string, len(pricing))
 		for i, item := range pricing {
@@ -113,6 +114,32 @@ func GetPricing(c *gin.Context) {
 				customerPrices[i] = customerPricing{Pricing: item, SalesBPS: sales[item.ModelName]}
 			}
 			pricingData, pricingScope = customerPrices, "agency"
+		} else if retail, err := service.DirectRetailPrices(c.GetInt("id"), ""); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "pricing is unavailable"})
+			return
+		} else if len(retail) > 0 {
+			// Like HandleGroupRatio, retain special agreements and free groups.
+			// All other groups use the published retail rate, without stacking.
+			retailGroupRatios = make(map[string]float64)
+			for name := range usableGroup {
+				if ratio_setting.IsInternalGroup(name) {
+					continue
+				}
+				if ratio, special := ratio_setting.GetGroupGroupRatio(group, name); special {
+					retailGroupRatios[name] = ratio
+				} else if ratio, ok := groupRatio[name]; ok && ratio == 0 {
+					retailGroupRatios[name] = 0
+				}
+			}
+			type retailPricing struct {
+				model.Pricing
+				RetailBPS int `json:"retail_bps,omitempty"`
+			}
+			visible := make([]retailPricing, len(pricing))
+			for i, item := range pricing {
+				visible[i] = retailPricing{Pricing: item, RetailBPS: retail[item.ModelName]}
+			}
+			pricingData = visible
 		}
 	}
 	// check groupRatio contains usableGroup
@@ -132,6 +159,9 @@ func GetPricing(c *gin.Context) {
 		"supported_endpoint": model.GetSupportedEndpointMap(),
 		"auto_groups":        service.GetUserAutoGroup(group),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
+	}
+	if len(retailGroupRatios) > 0 {
+		response["retail_group_ratio"] = retailGroupRatios
 	}
 	if reader := opspricing.Default; reader != nil {
 		// A separate display projection keeps existing API consumers (including

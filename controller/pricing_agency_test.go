@@ -169,6 +169,48 @@ func requestAgencyPricingCatalog(t *testing.T, userID int) (*httptest.ResponseRe
 	return recorder, response
 }
 
+func TestRetailCatalogProtectsGroupPricesAndCustomerIsolation(t *testing.T) {
+	db := agencyPricingCatalogFixture(t)
+	t.Setenv("OPS_WALLET_RESERVATIONS", "false")
+	bindAgencyPricingCustomer(t, db)
+	previous := ratio_setting.GroupGroupRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(previous)) })
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","trial":"Trial"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":2,"trial":0}`))
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"default":{"default":0.95,"hidden":0.5}}`))
+	policy := agencycontract.PlatformPolicy{Revision: 2, DirectCustomers: []agencycontract.DirectCustomerPrice{{UserID: 2, Model: "hy3", BPS: 9300}}, ModelPrices: []agencycontract.PlatformModelPrice{
+		{OriginModelName: "hy3", DefaultSalesBPS: 8800, DirectRetailBPS: 8800},
+		{OriginModelName: "Hy3", DefaultSalesBPS: 8800},
+	}}
+	encoded, err := common.Marshal(policy)
+	require.NoError(t, err)
+	version := model.AgencyPlatformPriceVersion{Revision: 2, PolicyJSON: string(encoded), PolicyHash: "direct-catalog"}
+	require.NoError(t, db.Create(&version).Error)
+	require.NoError(t, db.Model(&model.AgencyPlatformPriceState{}).Where("id = 1").Updates(map[string]any{"revision": 2, "current_version_id": version.ID}).Error)
+	for _, id := range []int{0, 1, 2} {
+		recorder, response := requestAgencyPricingCatalog(t, id)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		if id != 2 {
+			assert.NotContains(t, recorder.Body.String(), "retail_bps")
+			assert.NotContains(t, response, "retail_group_ratio")
+			continue
+		}
+		require.Equal(t, map[string]any{"default": 0.95, "trial": float64(0)}, response["retail_group_ratio"])
+		var found bool
+		for _, item := range response["data"].([]any) {
+			row := item.(map[string]any)
+			if row["model_name"] == "hy3" {
+				found = true
+				assert.Equal(t, float64(9300), row["retail_bps"])
+				assert.NotContains(t, recorder.Body.String(), "direct_customer_prices")
+			} else {
+				assert.NotContains(t, row, "retail_bps")
+			}
+		}
+		require.True(t, found)
+	}
+}
+
 func TestGetPricingUsesCustomerSalesWithoutMutatingStandardCatalog(t *testing.T) {
 	db := agencyPricingCatalogFixture(t)
 	bindAgencyPricingCustomer(t, db)

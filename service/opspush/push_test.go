@@ -96,7 +96,7 @@ func pusherFixture(t *testing.T, stub *opsStub) (*Pusher, *gorm.DB) {
 	require.NoError(t, err)
 	pool.SetMaxOpenConns(1)
 	t.Cleanup(func() { require.NoError(t, pool.Close()) })
-	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.Channel{}))
+	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.Channel{}, &model.SystemTask{}))
 	require.NoError(t, db.Create(&model.Log{Type: model.LogTypeConsume, UserId: 1, ModelName: "before", CreatedAt: 100, RequestId: "r0"}).Error)
 	server := httptest.NewServer(stub)
 	t.Cleanup(server.Close)
@@ -446,5 +446,17 @@ func TestImageReferenceFactsSurvivePushAndLogBackfill(t *testing.T) {
 				assert.Equal(t, stored["usage_facts"], v11["usage_facts"], "v1.1 must preserve reference counts even with a large expression")
 			})
 		}
+	}
+}
+
+func TestGatewayUnsettledUsageSurvivesExtraTruncation(t *testing.T) {
+	log := &model.Log{Id: 9, Type: model.LogTypeConsume, UserId: 12, RequestId: "unsettled-9", ModelName: "deepseek-chat", Quota: 10886, Other: `{"gateway_settlement_pending":true,"usage_facts":{"detail":"` + strings.Repeat("x", 9000) + `"}}`}
+	for _, event := range []map[string]any{Event(log, "route"), EventV11(log, "route", nil, CurrentConversion())} {
+		require.Equal(t, "success", event["status"])
+		require.NotContains(t, event, "gatewayQuota")
+		extra, err := common.Marshal(event["extra"])
+		require.NoError(t, err)
+		require.JSONEq(t, `true`, string(object(extra)[model.GatewaySettlementPending]))
+		require.Less(t, len(extra), maxExtra)
 	}
 }

@@ -464,6 +464,9 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		finalGroupRatio = groupRatio
 	}
 
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.DirectRetailBPS > 0 {
+		finalGroupRatio = bc.GroupRatio
+	}
 	// 计算 OtherRatios 乘积（视频折扣、时长等）
 	otherMultiplier := 1.0
 	if priceData := taskBillingContextPriceData(task.PrivateData.BillingContext); priceData != nil {

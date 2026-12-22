@@ -96,13 +96,14 @@ type Config struct {
 }
 
 type Pusher struct {
-	DB, LogDB     *gorm.DB
-	Config        Config
-	Client        *http.Client
-	Owner         string
-	Now           func() time.Time
-	fastMu        sync.Mutex
-	fastDelivered map[int]time.Time
+	DB, LogDB           *gorm.DB
+	Config              Config
+	Client              *http.Client
+	Owner               string
+	Now                 func() time.Time
+	fastMu              sync.Mutex
+	fastDelivered       map[int]time.Time
+	nextSettlementCheck time.Time
 }
 
 // StartConfigured starts the pusher when OPS_PUSH_URL is set.
@@ -216,6 +217,12 @@ func (p *Pusher) Step() time.Duration {
 	state, ok := p.lease()
 	if !ok {
 		return leaseSeconds * time.Second / 2
+	}
+	if !p.Now().Before(p.nextSettlementCheck) {
+		p.nextSettlementCheck = p.Now().Add(15 * time.Second)
+		if err := p.deliverSettlementReceipt(state.Cursor); err != nil {
+			common.SysError("OPS settlement receipt pending: " + err.Error())
+		}
 	}
 	if state.BatchId == "" {
 		built, err := p.build(state)
@@ -556,7 +563,7 @@ func Event(log *model.Log, channelName string) map[string]any {
 	if log.ChannelId > 0 {
 		event["channelId"] = strconv.Itoa(log.ChannelId)
 	}
-	if log.Quota >= 0 && int64(log.Quota) <= maxQuota {
+	if log.Quota >= 0 && int64(log.Quota) <= maxQuota && (log.Type != model.LogTypeConsume || string(other[model.GatewaySettlementPending]) != "true") {
 		event["gatewayQuota"] = log.Quota
 	}
 	if log.UseTime >= 0 && int64(log.UseTime)*1000 <= maxCount {
@@ -696,7 +703,7 @@ func logAttributes(other, facts map[string]json.RawMessage) map[string]any {
 // billingKeys are the `other` keys OPS shows in its usage detail and needs to price a task (its usage facts, billed or
 // estimated tokens, length, resolution, video input, the upstream's own charge and which settlement step the log is);
 // used when the whole object is over 4 KB.
-var billingKeys = []string{"model_ratio", "group_ratio", "completion_ratio", "cache_ratio", "model_price", "user_group_ratio",
+var billingKeys = []string{model.GatewaySettlementPending, "input_tokens_total", "model_ratio", "group_ratio", "completion_ratio", "cache_ratio", "model_price", "user_group_ratio",
 	"matched_tier", "tier_evaluated_at", "billing_mode", "billing_source", "request_path", "cache_tokens", "cache_creation_tokens", "image_count", "frt",
 	"task_id", "usage_facts", "billed_tokens", "estimated_tokens", "seconds", "resolution", "has_video_input", "upstream_amount",
 	"settlement_stage", "pre_consumed_quota", "actual_quota", "upstream_alert"}
@@ -731,6 +738,13 @@ func extraWithin(other map[string]json.RawMessage, keys []string, limit int) map
 		delete(subset, "expr_b64")
 	}
 	if raw, err := common.Marshal(subset); err != nil || len(subset) == 0 || len(raw) > limit {
+		if string(other[model.GatewaySettlementPending]) == "true" {
+			pending := map[string]json.RawMessage{model.GatewaySettlementPending: other[model.GatewaySettlementPending]}
+			if total, ok := integer(other["input_tokens_total"]); ok && total <= maxCount {
+				pending["input_tokens_total"] = other["input_tokens_total"]
+			}
+			return pending
+		}
 		return nil
 	}
 	return subset
@@ -897,7 +911,7 @@ func EventV11(log *model.Log, channelName string, topup *model.TopUp, conversion
 	}
 	optionalText(event, "model", log.ModelName)
 	optionalText(event, "username", log.Username)
-	if log.Quota >= 0 && int64(log.Quota) <= maxQuota {
+	if log.Quota >= 0 && int64(log.Quota) <= maxQuota && (log.Type != model.LogTypeConsume || string(other[model.GatewaySettlementPending]) != "true") {
 		event["gatewayQuota"] = log.Quota
 	}
 	if !wallet {
@@ -956,6 +970,9 @@ func EventV11(log *model.Log, channelName string, topup *model.TopUp, conversion
 		if topup != nil && kind == "topup" {
 			added["topup"] = topupFacts(topup, log, recorded, conversion.TopupPrice)
 		}
+	}
+	if kind == "usage" && string(other[model.GatewaySettlementPending]) == "true" {
+		added[model.GatewaySettlementPending] = true
 	}
 	reserved, _ := common.Marshal(added)
 	extra := map[string]any{}

@@ -152,10 +152,14 @@ type RelayInfo struct {
 	// SubscriptionPlanId / SubscriptionPlanTitle are used for logging/UI display.
 	SubscriptionPlanId    int
 	SubscriptionPlanTitle string
+	// Frozen per request. A retail customer never acquires an agency binding.
+	DirectRetailBPS    int
+	RetailPriceChecked bool
 	// AgencyPricing is a gateway-owned immutable quote snapshot. It is nil for
 	// legacy/non-managed users, keeping the existing billing path unchanged.
 	AgencyPricing                *agencycontract.PricingSnapshot
 	AgencyStandardQuota          int64
+	AgencyStandardQuotaExact     string
 	AgencyPaidAllocatedQuota     int64
 	AgencyCommissionAmountMicros int64
 	AgencyCurrencyCode           string

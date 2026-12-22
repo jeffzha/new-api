@@ -105,7 +105,7 @@ func DomesticCommissionChatScope() string {
 // the representation of a frozen quote; the outbox trigger decides ownership.
 func domesticCommissionChatComponentsTx(tx *gorm.DB, journal *AgencyBillingJournal, snapshot agencycontract.PricingSnapshot, input agencycontract.BillingEvent) (bool, error) {
 	scope := DomesticCommissionChatScope()
-	if scope == "" || input.Endpoint != "/v1/chat/completions" || input.EventType != "agency.billing_finalized" ||
+	if scope == "" || input.HadEndpointQuery || input.Endpoint != "/v1/chat/completions" || input.EventType != "agency.billing_finalized" ||
 		input.BusinessStatus != "success" || input.ChargedTotalQuota <= 0 || input.CommissionableQuota != input.ChargedTotalQuota ||
 		input.NoncommissionableQuota != 0 || input.TheoreticalCommissionQuota <= 0 || len(input.CommissionSplits) != 0 ||
 		journal.Status != "reserved" || journal.CurrencyCode != "CNY" || journal.ChargeID != input.FinancialChargeID ||

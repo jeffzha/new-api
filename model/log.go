@@ -441,10 +441,18 @@ type RecordConsumeLogParams struct {
 	Other            *LogOther `json:"other"`
 }
 
+const GatewaySettlementPending = "gateway_settlement_pending"
+
 func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) {
 	journal, financial := c.Get(OPSReservationLogKey)
 	if !common.LogConsumeEnabled && !financial {
 		return
+	}
+	if !financial && c.GetBool(GatewaySettlementPending) {
+		if params.Other == nil {
+			params.Other = NewLogOther()
+		}
+		params.Other.SetPublic(GatewaySettlementPending, true)
 	}
 	if billing, ok := businessapi.BillingFromContext(c); ok {
 		if params.Other == nil {

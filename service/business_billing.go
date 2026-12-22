@@ -14,6 +14,13 @@ func recordBusinessSettlement(c *gin.Context, info *relaycommon.RelayInfo, actua
 	if c == nil {
 		return
 	}
+	// A successful relay is not proof that the local wallet committed.
+	if info != nil {
+		switch info.Billing.(type) {
+		case *AgencyBillingSession, *cnDirectRelaySession, *cnDirectRealtimeSession, *BillingSession:
+			c.Set(model.GatewaySettlementPending, *settleErr != nil)
+		}
+	}
 	value, tracked := c.Get(businessapi.ConversionKey)
 	if !tracked {
 		return

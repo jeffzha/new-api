@@ -359,6 +359,11 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 			http.StatusServiceUnavailable,
 		)
 	}
+	if errors.Is(agencyErr, service.ErrDirectCustomer) {
+		if err := service.FreezeDirectRetail(info, true); err != nil {
+			return nil, service.TaskErrorWrapperLocal(err, "retail_price_unavailable", http.StatusInternalServerError)
+		}
+	}
 	managed := snapshot != nil
 	pluginKey := c.GetString("task_plugin_key")
 	var pinnedPlugin pluginruntime.PinnedPlugin

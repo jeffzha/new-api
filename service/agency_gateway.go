@@ -274,6 +274,9 @@ func agencyRealtimeUsageDigest(usage, cumulative *dto.RealtimeUsage) (string, []
 	return hex.EncodeToString(digest[:]), cumulativePayload, nil
 }
 
+// ErrDirectCustomer distinguishes an unbound customer from a broken binding.
+var ErrDirectCustomer = fmt.Errorf("no active distributor: %w", gorm.ErrRecordNotFound)
+
 // AgencyQuoteForUser resolves an agency policy inside the gateway. It is a
 // narrow local read: no HTTP call to agency-hub is made on the model path.
 // Callers must persist the returned snapshot together with their billing
@@ -284,6 +287,9 @@ func AgencyQuoteForUser(userID, tokenID int, originModelName string, acceptedAtM
 	}
 	var active model.AgencyActiveUserBinding
 	if err := model.DB.Where("user_id = ?", userID).First(&active).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrDirectCustomer
+		}
 		if agencySchemaUnavailable(err) {
 			return nil, gorm.ErrRecordNotFound
 		}
@@ -654,7 +660,13 @@ func recordAgencyBillingEvent(relayInfo *relaycommon.RelayInfo, actualQuota int6
 			"rounding_policy_id":   "gateway-v1",
 		})
 	}
-	event := agencycontract.BillingEvent{SchemaVersion: agencycontract.SchemaVersion, EventID: eventID, EventType: "agency.billing_finalized", FinancialChargeID: chargeID, OperationID: operationID, SegmentNo: 0, JournalRevision: 1, MoneySeq: moneySeq, EventIndex: 0, EventCount: 1, OccurredAtMS: time.Now().UnixMilli(), UserID: int64(relayInfo.UserId), TokenID: int64Ptr(int64(relayInfo.TokenId)), AgencyID: &snapshot.AgencyID, BindingID: &snapshot.BindingID, OriginModelName: snapshot.OriginModelName, Endpoint: relayInfo.RequestURLPath, BusinessStatus: status, BillingStatus: "finalized", CurrencyCode: snapshot.CurrencyCode, QuotaPerUnit: snapshot.QuotaPerUnit, ExchangeRate: snapshot.ExchangeRate, SettlementBPS: snapshot.SettlementBPS, SalesBPS: snapshot.SalesBPS, CommissionEligible: commissionEligible, CommissionSkipReason: skipReason, BillingBasis: billingBasis, InputTokens: relayInfo.AgencyInputTokens, OutputTokens: relayInfo.AgencyOutputTokens, CacheReadTokens: relayInfo.AgencyCacheReadTokens, CacheWriteTokens: relayInfo.AgencyCacheWriteTokens, StandardQuota: standard, ChargedTotalQuota: charged, CommissionableQuota: commissionableQuota, NoncommissionableQuota: noncommissionableQuota, SettlementCostQuota: settlement, TheoreticalCommissionQuota: theoretical, PaidAllocatedQuota: relayInfo.AgencyPaidAllocatedQuota, CommissionQuota: commissionQuota, FinancialFinal: true}
+	// Strip query values from billing evidence, but preserve the presence of a
+	// query: the separate domestic commission pilot accepts the exact path only.
+	endpoint := relayInfo.RequestURLPath
+	if route, _, hasQuery := strings.Cut(endpoint, "?"); hasQuery && route == "/v1/chat/completions" {
+		endpoint = route
+	}
+	event := agencycontract.BillingEvent{SchemaVersion: agencycontract.SchemaVersion, EventID: eventID, EventType: "agency.billing_finalized", FinancialChargeID: chargeID, OperationID: operationID, SegmentNo: 0, JournalRevision: 1, MoneySeq: moneySeq, EventIndex: 0, EventCount: 1, OccurredAtMS: time.Now().UnixMilli(), UserID: int64(relayInfo.UserId), TokenID: int64Ptr(int64(relayInfo.TokenId)), AgencyID: &snapshot.AgencyID, BindingID: &snapshot.BindingID, OriginModelName: snapshot.OriginModelName, Endpoint: endpoint, HadEndpointQuery: endpoint != relayInfo.RequestURLPath, BusinessStatus: status, BillingStatus: "finalized", CurrencyCode: snapshot.CurrencyCode, QuotaPerUnit: snapshot.QuotaPerUnit, ExchangeRate: snapshot.ExchangeRate, SettlementBPS: snapshot.SettlementBPS, SalesBPS: snapshot.SalesBPS, CommissionEligible: commissionEligible, CommissionSkipReason: skipReason, BillingBasis: billingBasis, InputTokens: relayInfo.AgencyInputTokens, OutputTokens: relayInfo.AgencyOutputTokens, CacheReadTokens: relayInfo.AgencyCacheReadTokens, CacheWriteTokens: relayInfo.AgencyCacheWriteTokens, StandardQuota: standard, ChargedTotalQuota: charged, CommissionableQuota: commissionableQuota, NoncommissionableQuota: noncommissionableQuota, SettlementCostQuota: settlement, TheoreticalCommissionQuota: theoretical, PaidAllocatedQuota: relayInfo.AgencyPaidAllocatedQuota, CommissionQuota: commissionQuota, FinancialFinal: true}
 	if commission == 0 {
 		commission, err = agencyCommissionMicros(commissionQuota, snapshot)
 		if err != nil {
@@ -662,6 +674,9 @@ func recordAgencyBillingEvent(relayInfo *relaycommon.RelayInfo, actualQuota int6
 		}
 	}
 	event.CommissionAmountMicros = commission
+	if commissionEligible {
+		event.StandardQuotaExact = relayInfo.AgencyStandardQuotaExact
+	}
 	// A one-node hierarchy is the legacy single-agency shape. Keep its
 	// historical commission formula; tier splits are only emitted when an
 	// actual parent/child chain exists.
@@ -678,7 +693,7 @@ func recordAgencyBillingEvent(relayInfo *relaycommon.RelayInfo, actualQuota int6
 				paid = min(*reservedPaid, charged)
 			}
 		}
-		splits, splitErr := agencyTierCommissionSplits(snapshot, standard, charged, paid)
+		splits, splitErr := agencyTierCommissionSplits(snapshot, event, paid)
 		if splitErr != nil {
 			return splitErr
 		}
@@ -699,6 +714,11 @@ func recordAgencyBillingEvent(relayInfo *relaycommon.RelayInfo, actualQuota int6
 	if snapshot.FinancialChargeID != "" {
 		committed, commitErr := model.AgencyCommitWalletCharge(event, relayInfo.TokenKey)
 		if commitErr != nil {
+			if event.Endpoint == "/v1/chat/completions" && status == "success" && event.CurrencyCode == "CNY" && event.TokenID != nil && *event.TokenID > 0 && !errors.Is(commitErr, model.ErrAgencyChargeConflict) {
+				if saveErr := model.DeferAgencyChatSettlement(event); saveErr != nil {
+					return errors.Join(commitErr, fmt.Errorf("agency chat settlement requires manual reconciliation: %w", saveErr))
+				}
+			}
 			return commitErr
 		}
 		relayInfo.AgencyPaidAllocatedQuota = committed.PaidAllocatedQuota
@@ -768,29 +788,23 @@ func recordAgencyBillingEvent(relayInfo *relaycommon.RelayInfo, actualQuota int6
 	})
 }
 
-func agencyTierCommissionSplits(snapshot agencycontract.PricingSnapshot, standard, charged, paidAllocated int64) ([]agencycontract.CommissionSplit, error) {
-	if len(snapshot.Hierarchy) == 0 || standard < 0 || charged < 0 || paidAllocated < 0 || paidAllocated > charged {
-		return nil, errors.New("invalid tier commission snapshot")
-	}
-	nodes := make([]agencycontract.TierNode, len(snapshot.Hierarchy))
-	for i, node := range snapshot.Hierarchy {
-		nodes[i] = agencycontract.TierNode{AgencyID: node.AgencyID, CostBPS: node.CostBPS, MinSpreadBPS: node.MinSpreadBPS, SalesBPS: node.SalesBPS}
-	}
-	result, err := agencycontract.SettleTieredCommission(standard, nodes, snapshot.PlatformCostBPS, snapshot.MinSpreadBPS, paidAllocated, charged)
+func agencyTierCommissionSplits(snapshot agencycontract.PricingSnapshot, event agencycontract.BillingEvent, paidAllocated int64) ([]agencycontract.CommissionSplit, error) {
+	event.PaidAllocatedQuota = paidAllocated
+	result, err := agencycontract.CalculateSnapshotCommission(event, snapshot)
 	if err != nil {
 		return nil, err
 	}
-	if result.CustomerChargedQuota != charged {
-		return nil, errors.New("tier commission customer charge mismatch")
-	}
+	var cumulative, prior int64
 	splits := make([]agencycontract.CommissionSplit, 0, len(snapshot.Hierarchy))
 	for i, segment := range result.Segments {
 		node := snapshot.Hierarchy[i]
-		amount, err := agencyCommissionMicros(segment.CommissionQuota, snapshot)
+		cumulative += segment.CommissionQuota
+		amount, err := agencyCommissionMicros(cumulative, snapshot)
 		if err != nil {
 			return nil, err
 		}
-		splits = append(splits, agencycontract.CommissionSplit{AgencyID: segment.AgencyID, ParentAgencyID: node.ParentAgencyID, Depth: node.Depth, CostBPS: node.CostBPS, SalesBPS: node.SalesBPS, TheoreticalQuota: segment.TheoreticalQuota, PaidAllocatedQuota: segment.PaidAllocatedQuota, CommissionQuota: segment.CommissionQuota, CommissionAmountMicros: amount})
+		splits = append(splits, agencycontract.CommissionSplit{AgencyID: segment.AgencyID, ParentAgencyID: node.ParentAgencyID, Depth: node.Depth, CostBPS: node.CostBPS, SalesBPS: node.SalesBPS, TheoreticalQuota: segment.TheoreticalQuota, PaidAllocatedQuota: segment.PaidAllocatedQuota, CommissionQuota: segment.CommissionQuota, CommissionAmountMicros: amount - prior})
+		prior = amount
 	}
 	return splits, nil
 }
@@ -918,7 +932,7 @@ func recordAgencyProportionalRefundEventTx(tx *gorm.DB, originalEventID, chargeI
 	if err != nil {
 		return err
 	}
-	if original.SchemaVersion == agencycontract.ComponentSchemaVersion && len(original.CommissionSplits) == 0 {
+	if original.SchemaVersion == agencycontract.ComponentSchemaVersion {
 		// A v2 charge can mix model fees and noncommissionable components.
 		// The old aggregate callback cannot identify which original allocation
 		// was reversed and must never restore funds or guess its commission.

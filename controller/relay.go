@@ -849,6 +849,7 @@ func executeTaskSubmissionWith(
 		PerCallBilling:           common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
 		TieredSnapshot:           relayInfo.TieredBillingSnapshot,
 		ProviderBilling:          result.ProviderBilling,
+		DirectRetailBPS:          relayInfo.DirectRetailBPS,
 		AgencyPricing:            relayInfo.AgencyPricing,
 		AgencyStandardQuota:      relayInfo.AgencyStandardQuota,
 		AgencyPaidAllocatedQuota: relayInfo.AgencyPaidAllocatedQuota,

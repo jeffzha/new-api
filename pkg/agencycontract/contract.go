@@ -106,6 +106,9 @@ type PlatformModelPrice struct {
 	AgencyCostBPS   int                   `json:"agency_cost_bps"`
 	ChildCostBPS    int                   `json:"child_cost_bps"`
 	DefaultSalesBPS int                   `json:"default_sales_bps"`
+	// Only an explicitly published OPS retail strategy prices direct traffic.
+	// Historical suggested prices never opt customers into a discount.
+	DirectRetailBPS int `json:"direct_retail_bps,omitempty"`
 	// nil is compatible with historical published snapshots and means the
 	// price was confirmed. false is an explicit pending/unpublished row.
 	PricingConfirmed    *bool `json:"pricing_confirmed,omitempty"`
@@ -139,11 +142,20 @@ func ConfirmedModelPolicy(policy Policy, platform PlatformPolicy) Policy {
 	return result
 }
 
+// DirectCustomerPrice is part of the immutable, administrator-only policy,
+// never a field on an exported model catalog or an agency quotation.
+type DirectCustomerPrice struct {
+	UserID int    `json:"user_id"`
+	Model  string `json:"model"`
+	BPS    int    `json:"bps"`
+}
+
 type PlatformPolicy struct {
-	Revision        int64                `json:"revision"`
-	ModelPrices     []PlatformModelPrice `json:"model_prices"`
-	TenantPolicy    *Policy              `json:"tenant_policy,omitempty"`
-	RootAgencyCosts []RootAgencyCost     `json:"root_agency_costs,omitempty"`
+	DirectCustomers []DirectCustomerPrice `json:"direct_customer_prices,omitempty"`
+	Revision        int64                 `json:"revision"`
+	ModelPrices     []PlatformModelPrice  `json:"model_prices"`
+	TenantPolicy    *Policy               `json:"tenant_policy,omitempty"`
+	RootAgencyCosts []RootAgencyCost      `json:"root_agency_costs,omitempty"`
 }
 
 // RootAgencyCost is platform-owned, never editable by the receiving agency.
@@ -226,6 +238,9 @@ func ValidatePlatformPolicy(policy PlatformPolicy) error {
 				}
 			}
 		}
+		if price.DirectRetailBPS != 0 && (!price.IsPricingConfirmed() || price.DirectRetailBPS < 1 || price.DirectRetailBPS > MaxCoefficientBPS || price.DirectRetailBPS != price.DefaultSalesBPS) {
+			return fmt.Errorf("model %s has an invalid direct retail price", price.OriginModelName)
+		}
 		if !price.IsPricingConfirmed() {
 			continue
 		}
@@ -234,6 +249,32 @@ func ValidatePlatformPolicy(policy PlatformPolicy) error {
 		}
 		if childCost != 0 && childCost < price.AgencyCostBPS {
 			return fmt.Errorf("model %s child cost coefficient must cover agency cost", price.OriginModelName)
+		}
+	}
+	if len(policy.DirectCustomers) > 5000 {
+		return ErrInvalidPolicy
+	}
+	if len(policy.DirectCustomers) > 0 {
+		confirmed := map[string]bool{}
+		for _, price := range policy.ModelPrices {
+			// Account agreements can outlive a model-wide retail price.
+			if price.IsPricingConfirmed() {
+				confirmed[price.OriginModelName] = true
+			}
+		}
+		customers := map[struct {
+			user  int
+			model string
+		}]bool{}
+		for _, p := range policy.DirectCustomers {
+			key := struct {
+				user  int
+				model string
+			}{p.UserID, p.Model}
+			if p.UserID <= 0 || p.BPS <= 0 || p.BPS > MaxCoefficientBPS || !confirmed[p.Model] || customers[key] {
+				return ErrInvalidPolicy
+			}
+			customers[key] = true
 		}
 	}
 	for _, rule := range policy.RootAgencyCosts {
@@ -607,6 +648,7 @@ type BillingEvent struct {
 	BindingID            *int64 `json:"binding_id,omitempty"`
 	OriginModelName      string `json:"origin_model_name"`
 	Endpoint             string `json:"endpoint,omitempty"`
+	HadEndpointQuery     bool   `json:"had_endpoint_query,omitempty"`
 	BusinessStatus       string `json:"business_status"`
 	BillingStatus        string `json:"billing_status"`
 	CurrencyCode         string `json:"currency_code"`
@@ -624,6 +666,7 @@ type BillingEvent struct {
 	OutputTokens                   int64  `json:"output_tokens,omitempty"`
 	CacheReadTokens                int64  `json:"cache_read_tokens,omitempty"`
 	CacheWriteTokens               int64  `json:"cache_write_tokens,omitempty"`
+	StandardQuotaExact             string `json:"standard_quota_exact,omitempty"`
 	StandardQuota                  int64  `json:"standard_quota"`
 	ChargedTotalQuota              int64  `json:"charged_total_quota"`
 	CommissionableQuota            int64  `json:"commissionable_charged_quota"`

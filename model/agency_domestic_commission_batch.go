@@ -165,7 +165,7 @@ func checkReviewedTimeline(tx *gorm.DB, charges []reviewedCharge, rows []AgencyB
 			operation = "reserve"
 		case revision > 1 && earned == 0 && e.EventType == "agency.billing_finalized" && e.EventID == claim.EventID && row.PayloadHash == claim.SourceHash &&
 			e.SchemaVersion == agencycontract.ComponentSchemaVersion && e.OriginalEventID == "" && e.FinancialFinal && e.BusinessStatus == "success" &&
-			e.BillingStatus == "finalized" && e.Endpoint == "/v1/chat/completions" && e.CommissionEligible && e.CommissionAmountMicros > 0 &&
+			e.BillingStatus == "finalized" && !e.HadEndpointQuery && e.Endpoint == "/v1/chat/completions" && e.CommissionEligible && e.CommissionAmountMicros > 0 &&
 			e.CommissionAmountMicros == journal.CommissionAmountMicros && e.PaidAllocatedQuota > 0 && e.PaidAllocatedQuota == journal.PaidAllocatedQuota &&
 			e.OccurredAtMS >= plan.EffectiveAtMS && e.OccurredAtMS < plan.ExpiresAtMS:
 			operation, charge.earned = "finalize", e.CommissionAmountMicros

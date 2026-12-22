@@ -107,9 +107,13 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 			return err
 		}
 		upstreamevent.EmitBillingDelta(ctx, relayInfo, "settle", delta, preConsumed, actualQuota, nil)
-		if err := RecordAgencyBillingEvent(relayInfo, int64(actualQuota), "success"); err != nil {
-			common.SysError("agency billing event persistence failed: " + err.Error())
-			return err
+		// AgencyBillingSession.Settle already commits the wallet, journal and
+		// outbox atomically. A second finalize would use the new funding result.
+		if _, durable := relayInfo.Billing.(*AgencyBillingSession); !durable {
+			if err := RecordAgencyBillingEvent(relayInfo, int64(actualQuota), "success"); err != nil {
+				common.SysError("agency billing event persistence failed: " + err.Error())
+				return err
+			}
 		}
 
 		// 发送额度通知（订阅计费使用订阅剩余额度）

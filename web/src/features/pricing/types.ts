@@ -109,6 +109,10 @@ export type PricingModel = {
   group_ratio?: Record<string, number>
   /** Authenticated customer's sales coefficient; replaces all group ratios. */
   sales_bps?: number
+  /** Explicit OPS retail price for an unbound customer. */
+  retail_bps?: number
+  retail_group_ratio?: Record<string, number>
+  retail_group?: string
   /** Billing mode (e.g. "tiered_expr") used to flag dynamic pricing */
   billing_mode?: string
   /** Raw expression describing dynamic / tiered billing */
@@ -163,6 +167,7 @@ export type PricingData = {
   supported_endpoint: Record<string, string>
   auto_groups: string[]
   pricing_scope?: 'standard' | 'agency'
+  retail_group_ratio?: Record<string, number>
   list_price_data?: PricingModel[]
   list_price_status?: import('./ops-list-prices/types').ListPriceStatus
 }

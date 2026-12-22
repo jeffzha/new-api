@@ -240,6 +240,9 @@ func PreConsumeCNRealtimeResponse(ctx *gin.Context, info *relaycommon.RelayInfo,
 		if special, ok := ratio_setting.GetGroupGroupRatio(info.UserGroup, group); ok {
 			groupRatio = special
 		}
+		if info.DirectRetailBPS > 0 {
+			groupRatio = info.PriceData.GroupRatioInfo.GroupRatio
+		}
 		modelRatio, _, _ := ratio_setting.GetModelRatio(info.OriginModelName)
 		quota, clamp := calculateAudioQuota(QuotaInfo{InputDetails: TokenDetails{TextTokens: current.InputTokenDetails.TextTokens, AudioTokens: current.InputTokenDetails.AudioTokens}, OutputDetails: TokenDetails{TextTokens: current.OutputTokenDetails.TextTokens, AudioTokens: current.OutputTokenDetails.AudioTokens}, ModelName: info.OriginModelName, ModelRatio: modelRatio, GroupRatio: groupRatio})
 		if clamp != nil {

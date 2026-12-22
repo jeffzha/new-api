@@ -64,6 +64,7 @@ type textQuotaSummary struct {
 	CacheCreationRatio5m   float64
 	CacheCreationRatio1h   float64
 	Quota                  int
+	exactQuota             decimal.Decimal
 	IsClaudeUsageSemantic  bool
 	UsageSemantic          string
 	AudioInputPrice        float64
@@ -388,6 +389,7 @@ func calculateTextQuotaSummaryWithGroupRatio(ctx *gin.Context, relayInfo *relayc
 		if !ratio.IsZero() && quotaCalculateDecimal.LessThanOrEqual(decimal.Zero) {
 			quotaCalculateDecimal = decimal.NewFromInt(1)
 		}
+		summary.exactQuota = quotaCalculateDecimal
 		quota, clamp := common.QuotaFromDecimalChecked(quotaCalculateDecimal)
 		summary.Quota = quota
 		noteQuotaClamp(relayInfo, clamp)
@@ -396,6 +398,7 @@ func calculateTextQuotaSummaryWithGroupRatio(ctx *gin.Context, relayInfo *relayc
 		quotaCalculateDecimal = quotaCalculateDecimal.Add(audioInputQuota)
 		quotaCalculateDecimal = relayInfo.PriceData.ApplyOtherRatiosToDecimal(quotaCalculateDecimal)
 		quotaCalculateDecimal = quotaCalculateDecimal.Add(summary.ToolCallSurchargeQuota)
+		summary.exactQuota = quotaCalculateDecimal
 		quota, clamp := common.QuotaFromDecimalChecked(quotaCalculateDecimal)
 		summary.Quota = quota
 		noteQuotaClamp(relayInfo, clamp)
@@ -497,6 +500,16 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 			settlementQuota = int64(cost)
 		} else {
 			relayInfo.AgencyStandardQuota = int64(standardSummary.Quota)
+		}
+		if len(relayInfo.AgencyPricing.Hierarchy) > 1 {
+			exact := standardSummary.exactQuota
+			if tieredBillingApplied && tieredResult != nil {
+				exact = decimal.NewFromFloat(tieredResult.ActualQuotaBeforeGroup).Add(standardSummary.ToolCallSurchargeQuota)
+			}
+			relayInfo.AgencyStandardQuotaExact = ""
+			if summary.hasBillableUsage() && exact.IsPositive() && !exact.IsInteger() {
+				relayInfo.AgencyStandardQuotaExact = exact.String()
+			}
 		}
 		relayInfo.AgencySettlementCostQuota = &settlementQuota
 		inputTokens := summary.PromptTokens

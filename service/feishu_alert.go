@@ -167,6 +167,10 @@ func classifyAlert(code, message string, info *relaycommon.RelayInfo) (owner, ev
 	}
 	lower := strings.ToLower(message)
 	switch {
+	case code == "invalid_request" && info == nil && strings.HasPrefix(lower, "response_format.json_schema.schema must be a json object"):
+		owner, evidence, action = "客户端请求参数", "结构化输出缺少有效的 schema 对象，平台已在计费和请求上游前拒绝", `请将 response_format.json_schema.schema 设置为对象；只需普通 JSON 时可改用 response_format={"type":"json_object"}`
+	case code == "invalid_parameter_error" && strings.Contains(lower, "response_format.json_schema.schema") && strings.Contains(lower, "schema 'false' cannot accept any value"):
+		owner, evidence, action = "结构化输出参数", "上游解析 JSON Schema 时遇到无法匹配任何值的 false 规则", "请核对 response_format.json_schema.schema 的根对象及子规则，保留合法的 additionalProperties: false"
 	case code == "invalid_request" && strings.Contains(lower, "audio transcription model; use post /v1/audio/transcriptions"):
 		owner, evidence, action = "客户端调用方式", "语音识别模型误用了文本接口，平台已在计费和请求上游前拒绝", "请使用 POST /v1/audio/transcriptions，提交 multipart/form-data 的 model 和 file 字段"
 	case code == "invalid_request" && strings.Contains(lower, "video generation model; use post /v1/videos"):

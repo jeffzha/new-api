@@ -501,6 +501,15 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 		if len(textRequest.Messages) == 0 && textRequest.Prefix == nil && textRequest.Suffix == nil {
 			return nil, errors.New("field messages is required")
 		}
+		if format := textRequest.ResponseFormat; format != nil && format.Type == "json_schema" {
+			// Check only the schema root. Nested boolean schemas and strict:false are valid.
+			var envelope struct {
+				Schema json.RawMessage `json:"schema"`
+			}
+			if err := common.Unmarshal(format.JsonSchema, &envelope); err != nil || common.GetJsonType(envelope.Schema) != "object" {
+				return nil, errors.New(`response_format.json_schema.schema must be a JSON object; provide a schema object or use response_format={"type":"json_object"} for plain JSON`)
+			}
+		}
 	case relayconstant.RelayModeEmbeddings:
 	case relayconstant.RelayModeModerations:
 		if textRequest.Input == nil || textRequest.Input == "" {

@@ -52,6 +52,55 @@ func TestRelayRejectsVideoOnTextEndpointBeforeBilling(t *testing.T) {
 	}
 }
 
+func TestRelayChatResponseSchemaBeforeBilling(t *testing.T) {
+	t.Setenv("FEISHU_ALERT_WEBHOOK_URL", "")
+	const prefix = `{"model":"qwen3.8-flash","stream":true,"messages":[{"role":"user","content":"private prompt"}],"response_format":`
+	for _, tc := range []struct {
+		name   string
+		format string
+		valid  bool
+	}{
+		{"false root", `{"type":"json_schema","json_schema":{"name":"answer","schema":false}}`, false},
+		{"missing schema", `{"type":"json_schema","json_schema":{"name":"answer"}}`, false},
+		{"null root", `{"type":"json_schema","json_schema":{"schema":null}}`, false},
+		{"wrong envelope", `{"type":"json_schema","json_schema":false}`, false},
+		{"string root", `{"type":"json_schema","json_schema":{"schema":"private schema"}}`, false},
+		{"nested booleans", `{"type":"json_schema","json_schema":{"name":"answer","strict":false,"schema":{"type":"object","properties":{"enabled":{"type":"boolean","default":false}},"additionalProperties":false}}}`, true},
+		{"plain JSON", `{"type":"json_object"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(prefix+tc.format+`}`))
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			defer common.CleanupBodyStorage(ctx)
+			if tc.valid {
+				req, err := helper.GetAndValidateRequest(ctx, types.RelayFormatOpenAI)
+				require.NoError(t, err)
+				body, err := common.Marshal(req)
+				require.NoError(t, err)
+				var result struct {
+					Format common.RawMessage `json:"response_format"`
+				}
+				require.NoError(t, common.Unmarshal(body, &result))
+				assert.JSONEq(t, tc.format, string(result.Format))
+				return
+			}
+
+			Relay(ctx, types.RelayFormatOpenAI)
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			var response struct {
+				Error types.OpenAIError `json:"error"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			assert.Equal(t, "invalid_request", response.Error.Code)
+			assert.Contains(t, response.Error.Message, "response_format.json_schema.schema must be a JSON object")
+			assert.Contains(t, response.Error.Message, "json_object")
+			assert.NotContains(t, recorder.Body.String(), "private")
+		})
+	}
+}
+
 func TestRelayRejectsDeepSeekAudioBeforeBilling(t *testing.T) {
 	t.Setenv("FEISHU_ALERT_WEBHOOK_URL", "")
 	const audio = `{"type":"input_audio","input_audio":{"data":"AQID","format":"wav"}}`

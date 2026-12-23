@@ -178,6 +178,18 @@ func TestUpstreamBalanceFailureFromTerminalTask(t *testing.T) {
 	assert.Nil(t, alert["balance"])
 }
 
+func TestChatResponseSchemaAlertDistinguishesUpstreamRejection(t *testing.T) {
+	owner, evidence, action, _, _ := classifyAlert("invalid_request", "response_format.json_schema.schema must be a JSON object", nil)
+	assert.Equal(t, "客户端请求参数", owner)
+	assert.Contains(t, evidence, "计费和请求上游前拒绝")
+	assert.Contains(t, action, "json_object")
+
+	owner, evidence, action, _, _ = classifyAlert("invalid_parameter_error", "Format error : 'response_format.json_schema.schema'. Schema 'false' cannot accept any value .", nil)
+	assert.Equal(t, "结构化输出参数", owner)
+	assert.Contains(t, evidence, "上游解析")
+	assert.Contains(t, action, "additionalProperties: false")
+}
+
 func TestVideoEndpointAlertExplainsClientAction(t *testing.T) {
 	text := formatRelayAlert("req-video", "/v1/chat/completions", 208, 0,
 		"doubao-seedance-2-0-fast-260128", "openai", http.StatusBadRequest, "invalid_request", "new_api_error",

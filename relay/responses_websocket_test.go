@@ -58,6 +58,25 @@ func TestNormalizeResponsesWSMaxOutputTokens(t *testing.T) {
 	}
 }
 
+func TestResponsesWSRejectsMappedVideoBeforeBilling(t *testing.T) {
+	database := setupRelayChannelDB(t)
+	channel := &model.Channel{Name: "fixture", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI,
+		ModelMapping: common.GetPointer(`{"clip":"MiniMax-H3"}`)}
+	channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	require.NoError(t, database.Create(channel).Error)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{ChannelId: channel.Id, Source: appdto.PinSourceToken, Rank: appdto.PinRankToken})
+	var session responsesWSSession
+	var create responsesWSCreateRequest
+	create.Request.Model = "clip"
+	apiErr := session.runCall(c, &responsesWSCallState{}, create)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Contains(t, apiErr.Error(), "POST /v1/videos")
+	assert.NotContains(t, apiErr.Error(), "MiniMax-H3")
+}
+
 func TestSelectResponsesWSChannelHonorsPinsAndFilters(t *testing.T) {
 	database := setupRelayChannelDB(t)
 	enabled := &model.Channel{Name: "enabled", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI}

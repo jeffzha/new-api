@@ -167,6 +167,8 @@ func classifyAlert(code, message string, info *relaycommon.RelayInfo) (owner, ev
 	}
 	lower := strings.ToLower(message)
 	switch {
+	case code == "model_endpoint_mismatch":
+		owner, evidence, action = "客户端调用方式", "模型与请求接口不匹配，平台已在计费和请求上游前拒绝", "请按摘要中的 POST 路径和对应接口格式重新提交"
 	case code == "invalid_request" && info == nil && strings.HasPrefix(lower, "response_format.json_schema.schema must be a json object"):
 		owner, evidence, action = "客户端请求参数", "结构化输出缺少有效的 schema 对象，平台已在计费和请求上游前拒绝", `请将 response_format.json_schema.schema 设置为对象；只需普通 JSON 时可改用 response_format={"type":"json_object"}`
 	case code == "invalid_parameter_error" && strings.Contains(lower, "response_format.json_schema.schema") && strings.Contains(lower, "schema 'false' cannot accept any value"):

@@ -244,6 +244,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if apiErr = s.restoreConnectionContext(c, modelName); apiErr != nil {
 			return apiErr
 		}
+		if err := helper.ValidateTextModelEndpoint(c, modelName); err != nil {
+			return newResponsesWSInvalidRequestError(err)
+		}
 		info = relaycommon.GenRelayInfoResponses(c, &create.Request)
 		info.IsStream = true
 		common.SetContextKey(c, appconstant.ContextKeyIsStream, true)
@@ -270,6 +273,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			channel, apiErr = selectResponsesWSChannel(c, modelName, retry)
 			if apiErr != nil {
 				return apiErr
+			}
+			if err := helper.ValidateTextModelEndpoint(c, modelName); err != nil {
+				return newResponsesWSInvalidRequestError(err)
 			}
 			addResponsesWSUsedChannel(c, channel.Id)
 			if info == nil {
@@ -912,6 +918,9 @@ func selectResponsesWSChannel(c *gin.Context, modelName string, retryParam *serv
 		return nil, types.NewError(fmt.Errorf("获取分组 %s 下模型 %s 的可用渠道失败（retry）: %s", selectGroup, modelName, err.Error()), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	if channel == nil {
+		if _, err := helper.ValidateModelEndpoint(modelName, modelName, "/v1/responses", 0); err != nil {
+			return nil, newResponsesWSInvalidRequestError(err)
+		}
 		return nil, types.NewError(fmt.Errorf("分组 %s 下模型 %s 的可用渠道不存在（retry）", selectGroup, modelName), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	if ok, kind := appmodel.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {

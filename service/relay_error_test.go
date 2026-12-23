@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -198,6 +199,16 @@ func TestVideoEndpointAlertExplainsClientAction(t *testing.T) {
 	assert.Contains(t, text, "计费和请求上游前拒绝")
 	assert.Contains(t, text, "POST /v1/videos")
 	assert.NotContains(t, text, "待核实")
+}
+
+func TestModelEndpointMismatchAlertWithSelectedChannel(t *testing.T) {
+	const message = "图片生成模型不支持 /v1/chat/completions，请改用 POST /v1/images/generations"
+	text := formatRelayAlert("req-image", "/v1/chat/completions", 208, 16,
+		"doubao-seedream-5.0-flash", "openai", http.StatusBadRequest, "model_endpoint_mismatch", "new_api_error",
+		message, &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 16}}, message)
+	assert.Contains(t, text, "责任归属: 客户端调用方式")
+	assert.Contains(t, text, "计费和请求上游前拒绝")
+	assert.Contains(t, text, "POST /v1/images/generations")
 }
 
 func TestAudioTranscriptionEndpointAlertExplainsClientAction(t *testing.T) {

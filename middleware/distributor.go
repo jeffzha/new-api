@@ -16,10 +16,13 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/opsmonitor"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
@@ -117,6 +120,9 @@ func Distribute() func(c *gin.Context) {
 				return
 			}
 			if ok, kind := model.ChannelSatisfiesFilters(channel, modelRequest.Model, constraints.Filters); !ok {
+				if rejectWrongModelEndpoint(c, channel, modelRequest.Model) {
+					return
+				}
 				if kind == taskdto.FilterTaskPluginIdentity {
 					logTaskPluginChannelDecision(c, channel, modelRequest.Model, "channel_rejected", "identity_mismatch")
 					if detail := rejectedTaskPluginDetail(c, channel); detail != "" {
@@ -234,6 +240,9 @@ func Distribute() func(c *gin.Context) {
 						return
 					}
 					if channel == nil {
+						if rejectWrongModelEndpoint(c, nil, modelRequest.Model) {
+							return
+						}
 						if detail := rejectedAvailableTaskPluginDetail(c, usingGroup, modelRequest.Model); detail != "" {
 							abortWithOpenAiMessage(c, http.StatusBadRequest, detail, types.ErrorCode("plugin_request_invalid"))
 							return
@@ -253,6 +262,9 @@ func Distribute() func(c *gin.Context) {
 				return
 			}
 		}
+		if shouldSelectChannel && rejectWrongModelEndpoint(c, channel, modelRequest.Model) {
+			return
+		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
 		c.Next()
@@ -260,6 +272,51 @@ func Distribute() func(c *gin.Context) {
 			service.RecordChannelAffinity(c, channel.Id)
 		}
 	}
+}
+
+// Check after access checks and route selection, but before key rotation,
+// billing or retries. A plugin that claimed this protocol owns its validation.
+func rejectWrongModelEndpoint(c *gin.Context, channel *model.Channel, name string) bool {
+	if c.Request.Method != http.MethodPost || name == "" || c.GetString("expected_task_plugin_key") != "" {
+		return false
+	}
+	upstream, channelType := name, 0
+	if channel != nil {
+		channelType = channel.Type
+		if mapped, err := helper.ResolveMappedModel(name, channel.GetModelMapping()); err == nil {
+			upstream = mapped
+		}
+	}
+	format, err := helper.ValidateModelEndpoint(name, upstream, c.Request.URL.Path, channelType)
+	if err == nil {
+		// The body parser also validates direct calls outside Distribute.
+		// Avoid decoding the same channel mapping again for this request.
+		c.Set("endpoint_validated_model", name)
+		return false
+	}
+	info := &relaycommon.RelayInfo{
+		OriginModelName: name, RelayFormat: format,
+		UserId:     common.GetContextKeyInt(c, constant.ContextKeyUserId),
+		TokenId:    common.GetContextKeyInt(c, constant.ContextKeyTokenId),
+		UsingGroup: common.GetContextKeyString(c, constant.ContextKeyUsingGroup),
+	}
+	if channel != nil {
+		info.ChannelMeta = &relaycommon.ChannelMeta{ChannelId: channel.Id, ChannelType: channelType, UpstreamModelName: upstream, ChannelMultiKeyIndex: model.OpsConcurrencyAllKeys}
+	}
+	const code types.ErrorCode = "model_endpoint_mismatch"
+	apiErr := types.NewErrorWithStatusCode(err, code, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	opsmonitor.ObserveRelay(c, info)
+	opsmonitor.ObserveGatewayRejection(c, http.StatusBadRequest, string(apiErr.GetErrorType()), string(code), apiErr.MaskSensitiveError())
+	if channel != nil {
+		service.NotifyFeishuRelayError(c, info, format, apiErr)
+	}
+	if format == types.RelayFormatClaude {
+		apiErr.SetMessage(common.MessageWithRequestId(apiErr.Error(), c.GetString(common.RequestIdKey)))
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"type": "error", "error": apiErr.ToClaudeError()})
+	} else {
+		abortWithOpenAiMessage(c, http.StatusBadRequest, apiErr.MaskSensitiveError(), code)
+	}
+	return true
 }
 
 func assetAffinityChannelEnabledForGroup(c *gin.Context, channelID int, modelName string) bool {

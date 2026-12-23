@@ -7,16 +7,121 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDistributeModelEndpointGuard(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupOriginTaskDB(t)
+	t.Setenv("FEISHU_ALERT_WEBHOOK_URL", "")
+	channel := &model.Channel{Name: "fixture", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled,
+		ModelMapping: common.GetPointer(`{"draw":"internal-alias","internal-alias":"doubao-seedream-5.0-flash"}`)}
+	require.NoError(t, model.DB.Create(channel).Error)
+	for _, tc := range []struct{ model, path, want string }{
+		{"doubao-seedream-5.0-flash", "/v1/chat/completions", "/v1/images/generations"},
+		{"draw", "/v1/chat/completions", "/v1/images/generations"},
+		{"doubao-seedream-5-0-260128", "/v1/messages", "/v1/images/generations"},
+		{"qwen-image-2.0", "/v1/videos", "/v1/images/generations"},
+		{"happywan-prime", "/v1/responses", "/v1/videos"},
+		{"HappyHorse1.1", "/v1/chat/completions", "/v1/videos"},
+		{"MiniMax-H3", "/v1/images/generations", "/v1/videos"},
+		{"doubao-seedance-2.0", "/v1/embeddings", "/v1/videos"},
+		{"deepseek-v4.1-flash", "/v1/video/generations", "/v1/chat/completions"},
+		{"text-embedding-3-small", "/v1/chat/completions", "/v1/embeddings"},
+		{"qwen3-rerank", "/v1/chat/completions", "/v1/rerank"},
+		{"tts-1", "/v1/chat/completions", "/v1/audio/speech"},
+		{"fun-asr-flash-2026-06-15", "/v1/chat/completions", "/v1/audio/transcriptions"},
+		{"doubao-seedance-2.0", "/v1/videos", ""},
+		{"doubao-seedance-2.0", "/v1/video/generations", ""},
+		{"doubao-seedance-2.0", "/v1/videos/task-fixture/remix", ""},
+		{"draw", "/v1/images/generations", ""},
+		{"gpt-image-1", "/v1/images/edits", ""},
+		{"qwen-image-3.0", "/v1/chat/completions", ""},
+		{"gemini-3-pro-image-preview", "/v1/chat/completions", ""},
+		{"qwen3-vl-plus", "/v1/chat/completions", ""},
+		{"video-understanding", "/v1/chat/completions", ""},
+		{"custom-model", "/v1/videos", ""},
+		{"text-embedding-3-small", "/v1/embeddings", ""},
+		{"qwen3-rerank", "/v1/rerank", ""},
+		{"whisper-1", "/v1/audio/translations", ""},
+		{"fun-asr-flash", "/v1/audio/translations", "/v1/audio/transcriptions"},
+		{"jina-embeddings-v3", "/v1/embeddings", ""},
+	} {
+		t.Run(tc.model+tc.path, func(t *testing.T) {
+			engine := gin.New()
+			called := false
+			engine.POST(tc.path, func(c *gin.Context) {
+				service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{ChannelId: channel.Id, Source: taskdto.PinSourceToken, Rank: taskdto.PinRankToken})
+			}, Distribute(), func(c *gin.Context) { called = true })
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(fmt.Sprintf(`{"model":%q,"prompt":"not-for-errors"}`, tc.model)))
+			req.Header.Set("Content-Type", "application/json")
+			engine.ServeHTTP(w, req)
+			if tc.want == "" {
+				require.True(t, called, w.Body.String())
+				return
+			}
+			require.False(t, called)
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			var reply struct {
+				Error struct{ Code, Message string }
+			}
+			require.NoError(t, common.Unmarshal(w.Body.Bytes(), &reply))
+			assert.Contains(t, reply.Error.Message, tc.model)
+			assert.Contains(t, reply.Error.Message, tc.path)
+			assert.Contains(t, reply.Error.Message, "POST "+tc.want)
+			assert.NotContains(t, reply.Error.Message, "not-for-errors")
+			if tc.model == "draw" {
+				assert.NotContains(t, reply.Error.Message, "seedream")
+			}
+			if tc.path != "/v1/messages" {
+				assert.Equal(t, "model_endpoint_mismatch", reply.Error.Code)
+			}
+		})
+	}
+}
+
+func TestEndpointGuardRespectsExplicitRoutesAndMissingChannels(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupOriginTaskDB(t)
+	t.Setenv("FEISHU_ALERT_WEBHOOK_URL", "")
+	previousCache := common.MemoryCacheEnabled
+	t.Cleanup(func() { common.MemoryCacheEnabled = previousCache })
+	const name = "doubao-seedream-5.0-flash"
+	const path = "/v1/chat/completions"
+	channel := &model.Channel{Name: "custom", Type: constant.ChannelTypeAdvancedCustom, Status: common.ChannelStatusEnabled}
+	channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: path, Models: []string{name}}}}})
+	require.NoError(t, model.DB.Create(channel).Error)
+	for _, pinned := range []bool{false, true} {
+		common.MemoryCacheEnabled = !pinned
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "missing-route-fixture")
+		c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"`+name+`"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		if pinned {
+			service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{ChannelId: channel.Id, Source: taskdto.PinSourceToken, Rank: taskdto.PinRankToken})
+		}
+		Distribute()(c)
+		if pinned {
+			assert.False(t, c.IsAborted(), w.Body.String())
+		} else {
+			assert.Equal(t, http.StatusBadRequest, w.Code)
+			assert.Contains(t, w.Body.String(), "model_endpoint_mismatch")
+		}
+	}
+}
 
 func TestChannelMatchesExpectedTaskPluginUsesGenericChannelSetting(t *testing.T) {
 	channel := &model.Channel{Type: constant.ChannelTypeTaskPlugin}

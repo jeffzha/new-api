@@ -12,12 +12,24 @@ import (
 )
 
 func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.Request) error {
+	return applyModelMapping(c.GetString("model_mapping"), info, request)
+}
+
+// ResolveMappedModel checks the same alias chain without modifying the request.
+func ResolveMappedModel(name, mapping string) (string, error) {
+	if mapping == "" || mapping == "{}" {
+		return name, nil
+	}
+	info := &relaycommon.RelayInfo{OriginModelName: name, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: name}}
+	err := applyModelMapping(mapping, info, nil)
+	return info.UpstreamModelName, err
+}
+
+func applyModelMapping(modelMapping string, info *relaycommon.RelayInfo, request dto.Request) error {
 	if info.ChannelMeta == nil {
 		info.ChannelMeta = &relaycommon.ChannelMeta{}
 	}
 
-	// map model name
-	modelMapping := c.GetString("model_mapping")
 	if modelMapping != "" && modelMapping != "{}" {
 		modelMap := make(map[string]string)
 		err := rootcommon.Unmarshal([]byte(modelMapping), &modelMap)

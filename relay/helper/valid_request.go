@@ -234,19 +234,6 @@ func ExceedsMaxTokensLimit(values ...*uint) bool {
 	return false
 }
 
-func validateTextModelEndpoint(modelName, path string) error {
-	if IsFunASRModel(modelName) {
-		return fmt.Errorf("model %s is an audio transcription model; use POST /v1/audio/transcriptions with multipart/form-data (model and file) instead of %s (语音识别模型请使用音频转写接口 /v1/audio/transcriptions，上传 file 音频文件)", modelName, path)
-	}
-	if isSeedreamLiteModel(modelName) {
-		return fmt.Errorf("model %s is an image generation model; use POST /v1/images/generations instead of %s (图片模型请使用图片接口 /v1/images/generations，size 使用 2K、3K、4K 或 WIDTHxHEIGHT)", modelName, path)
-	}
-	if common.IsVideoGenerationModel(modelName) {
-		return fmt.Errorf("model %s is a video generation model; use POST /v1/videos instead of %s (视频模型请使用视频接口 /v1/videos)", modelName, path)
-	}
-	return nil
-}
-
 func isSeedreamLiteModel(name string) bool {
 	name = strings.ToLower(name)
 	return name == "doubao-seedream-5-0-lite" || name == "doubao-seedream-5.0-lite"
@@ -261,7 +248,7 @@ func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest
 	if request.Model == "" {
 		return nil, errors.New("model is required")
 	}
-	if err := validateTextModelEndpoint(request.Model, c.Request.URL.Path); err != nil {
+	if err := ValidateTextModelEndpoint(c, request.Model); err != nil {
 		return nil, err
 	}
 	if request.Input == nil {
@@ -434,7 +421,7 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	if textRequest.Model == "" {
 		return nil, errors.New("field model is required")
 	}
-	if err := validateTextModelEndpoint(textRequest.Model, c.Request.URL.Path); err != nil {
+	if err := ValidateTextModelEndpoint(c, textRequest.Model); err != nil {
 		return nil, err
 	}
 	if ExceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) {
@@ -455,7 +442,7 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 		return nil, err
 	}
 	if relayMode == relayconstant.RelayModeChatCompletions || relayMode == relayconstant.RelayModeCompletions {
-		if err := validateTextModelEndpoint(textRequest.Model, c.Request.URL.Path); err != nil {
+		if err := ValidateTextModelEndpoint(c, textRequest.Model); err != nil {
 			return nil, err
 		}
 	}

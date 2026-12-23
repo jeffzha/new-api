@@ -34,6 +34,31 @@ class TierProducerReview(unittest.TestCase):
             binary.write_bytes(b'reviewed')
             reviewed = hashlib.sha256(binary.read_bytes()).hexdigest()
 
+            hub = repo / 'agency-hub'
+            hub.write_bytes(b'paired consumer')
+            sources = {name: git('rev-parse', contract + ':' + name)
+                       for name in ('service/agency_gateway.go', 'pkg/agencycontract')}
+            later = commit(repo / 'notes', b'after pricing')
+            slots = {role: (contract, binary, reviewed) for role in recovery.ROLES}
+            with patch.multiple(recovery, FIX=fix, PRICING=contract, PRICING_BINARY=reviewed,
+                                PRICING_SOURCES=sources, PRICING_HUB=hashlib.sha256(hub.read_bytes()).hexdigest()):
+                flags = recovery.refund_fleet_ldflag(repo, slots, pricing_hub=hub)
+                self.assertEqual(flags.count(contract + ':' + reviewed), 3)
+                with self.assertRaises(ValueError):
+                    recovery.refund_fleet_ldflag(repo, slots)
+                with self.assertRaises(ValueError):
+                    recovery.refund_fleet_ldflag(repo, dict(slots, standby=(fix, binary, reviewed)), pricing_hub=hub)
+                with self.assertRaises(ValueError):
+                    recovery.refund_fleet_ldflag(repo, dict(slots, green=(contract, binary, '0' * 64)), pricing_hub=hub)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    recovery.refund_fleet_ldflag(repo, {k: (later, binary, reviewed) for k in slots})
+                with patch.dict(sources, {'pkg/agencycontract': 'f' * 40}), self.assertRaises(ValueError):
+                    recovery.refund_fleet_ldflag(repo, slots, pricing_hub=hub)
+                with self.assertRaises(ValueError):
+                    recovery.refund_fleet_ldflag(repo, dict(slots, blue=(contract, hub, reviewed)), pricing_hub=hub)
+                with self.assertRaises(ValueError):
+                    recovery.refund_fleet_ldflag(repo, slots, pricing_hub=binary)
+
             def build(revision, expected=reviewed):
                 slots = {role: (revision, binary, expected) for role in recovery.ROLES}
                 return recovery.refund_fleet_ldflag(repo, slots)

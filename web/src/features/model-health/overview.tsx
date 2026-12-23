@@ -178,6 +178,10 @@ export function HealthOverview(props: {
   const detail =
     row?.details.find((e) => e.name === selected?.endpoint.name) ??
     selected?.endpoint
+  const evidence = [
+    ...(detail?.recent ?? []),
+    ...(detail?.recent_chat_failures ?? []),
+  ].sort((a, b) => b.at - a.at)
   const options = [
     [
       'type',
@@ -459,11 +463,23 @@ export function HealthOverview(props: {
                             ['failed', 'uncertain'].includes(s.state)
                           )
                           .sort((a, b) => b.at - a.at)[0]
+                        const image = r.details.find((ep) => ep.chat_failures)
                         return (
-                          <div className='max-w-44 text-xs break-words whitespace-normal'>
-                            {fault
-                              ? `${fault.status_code || ''} ${t(fault.reason || fault.stage)}`.trim()
-                              : '\u2014'}
+                          <div className='grid max-w-44 gap-1 text-xs break-words whitespace-normal'>
+                            {fault &&
+                              `${fault.status_code || ''} ${t(fault.reason || fault.stage)}`.trim()}
+                            {image && (
+                              <>
+                                <Badge variant='warning'>
+                                  {t('Chat')} · {t('Failures')}:{' '}
+                                  {image.chat_failures}
+                                </Badge>
+                                <code className='text-muted-foreground'>
+                                  /v1/chat/completions
+                                </code>
+                              </>
+                            )}
+                            {!fault && !image && '\u2014'}
                           </div>
                         )
                       },
@@ -619,10 +635,25 @@ export function HealthOverview(props: {
               </div>
               <div className='space-y-2 border-t pt-3'>
                 <h3 className='font-semibold'>{t('Recent evidence')}</h3>
-                {detail.recent.length === 0 && (
+                {Boolean(detail.chat_failures) && (
+                  <div className='border-warning/50 space-y-1 border-l-2 pl-3 text-xs break-words'>
+                    <Badge variant='warning'>
+                      {t('Chat')} · {t('Failures')}: {detail.chat_failures} ·{' '}
+                      {t('excluded')}
+                    </Badge>
+                    <div>
+                      {t('Chat')}: <code>/v1/chat/completions</code>
+                    </div>
+                    <div>
+                      {t('Image generation')}:{' '}
+                      <code>POST /v1/images/generations</code>
+                    </div>
+                  </div>
+                )}
+                {evidence.length === 0 && (
                   <p className='text-muted-foreground'>{t('No Data')}</p>
                 )}
-                {detail.recent.map((sample) => (
+                {evidence.map((sample) => (
                   <div
                     key={`${sample.source}-${sample.evidence_id ?? sample.run_id}`}
                     className='grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 border-b py-2'

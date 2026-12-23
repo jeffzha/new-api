@@ -223,25 +223,27 @@ type Sample struct {
 }
 
 type Endpoint struct {
-	Name            string                `json:"name"`
-	State           string                `json:"state"`
-	Stale           bool                  `json:"stale"`
-	Configured      bool                  `json:"configured"`
-	TemplateState   string                `json:"template_state"`
-	NextAt          int64                 `json:"next_at"`
-	CoveredByUserAt int64                 `json:"covered_by_user_at,omitempty"`
-	CoverageSeconds int64                 `json:"coverage_seconds,omitempty"`
-	Run             *model.ModelHealthRun `json:"run,omitempty"`
-	LastUser        int64                 `json:"last_user"`
-	LastProbe       int64                 `json:"last_probe"`
-	LastProbeSource string                `json:"last_probe_source"`
-	UserCount       int                   `json:"user_count"`
-	UserOK          int                   `json:"user_ok"`
-	ProbeCount      int                   `json:"probe_count"`
-	ProbeOK         int                   `json:"probe_ok"`
-	Excluded        int                   `json:"excluded"`
-	Recent          []Sample              `json:"recent"`
-	schedule        *Rule
+	Name               string                `json:"name"`
+	State              string                `json:"state"`
+	Stale              bool                  `json:"stale"`
+	Configured         bool                  `json:"configured"`
+	TemplateState      string                `json:"template_state"`
+	NextAt             int64                 `json:"next_at"`
+	CoveredByUserAt    int64                 `json:"covered_by_user_at,omitempty"`
+	CoverageSeconds    int64                 `json:"coverage_seconds,omitempty"`
+	Run                *model.ModelHealthRun `json:"run,omitempty"`
+	LastUser           int64                 `json:"last_user"`
+	LastProbe          int64                 `json:"last_probe"`
+	LastProbeSource    string                `json:"last_probe_source"`
+	UserCount          int                   `json:"user_count"`
+	UserOK             int                   `json:"user_ok"`
+	ProbeCount         int                   `json:"probe_count"`
+	ProbeOK            int                   `json:"probe_ok"`
+	Excluded           int                   `json:"excluded"`
+	Recent             []Sample              `json:"recent"`
+	ChatFailures       int                   `json:"chat_failures,omitempty"`
+	RecentChatFailures []Sample              `json:"recent_chat_failures,omitempty"`
+	schedule           *Rule
 }
 
 type Row struct {
@@ -298,6 +300,20 @@ func eventFilter(db *gorm.DB, t Target, endpoint string) *gorm.DB {
 	return q.Where("path = ? AND method = ?", path, "POST")
 }
 
+func userRequestSample(e model.OpsRequestEvent) Sample {
+	s := Sample{Source: "user", State: "failed", Stage: "request", At: e.CompletedAtMs / 1000, Duration: e.DurationMs, HTTP: e.StatusCode, KeyIndex: e.ChannelKeyIndex, EvidenceID: e.ID}
+	if identifier.MatchString(e.RequestID) {
+		s.RequestID = e.RequestID
+	}
+	if identifier.MatchString(e.ErrorCode) {
+		s.Reason = e.ErrorCode
+	}
+	if e.UpstreamStatusCode != 0 {
+		s.HTTP = e.UpstreamStatusCode
+	}
+	return s
+}
+
 func samples(db *gorm.DB, t Target, endpoint string, from, to int64) ([]Sample, error) {
 	var events []model.OpsRequestEvent
 	var err error
@@ -312,16 +328,7 @@ func samples(db *gorm.DB, t Target, endpoint string, from, to int64) ([]Sample, 
 	}
 	rows := make([]Sample, 0, len(events)+30)
 	for _, e := range events {
-		s := Sample{Source: "user", State: "failed", Stage: "request", At: e.CompletedAtMs / 1000, Duration: e.DurationMs, HTTP: e.StatusCode, KeyIndex: e.ChannelKeyIndex, EvidenceID: e.ID}
-		if identifier.MatchString(e.RequestID) {
-			s.RequestID = e.RequestID
-		}
-		if identifier.MatchString(e.ErrorCode) {
-			s.Reason = e.ErrorCode
-		}
-		if e.UpstreamStatusCode != 0 {
-			s.HTTP = e.UpstreamStatusCode
-		}
+		s := userRequestSample(e)
 		switch {
 		case e.Success && (e.TaskID != "" || endpoint == string(constant.EndpointTypeOpenAIVideo)):
 			s.State, s.Stage = "pending", "submission"
@@ -554,6 +561,9 @@ func describe(db *gorm.DB, t Target, endpoint string, from, to, now int64, worke
 		}
 		if snapshot := overviewSnapshotFor(db); snapshot != nil {
 			e.Run = snapshot.active[overviewKey(t, name)]
+			if name == string(constant.EndpointTypeImageGeneration) {
+				snapshot.addChatFailures(t, &e)
+			}
 		} else {
 			var run model.ModelHealthRun
 			q := db.Where("target = ? AND endpoint = ? AND upstream_model = ? AND state IN ?", t.ID, name, t.Upstream, activeStates).Order("id desc").Limit(1).Find(&run)

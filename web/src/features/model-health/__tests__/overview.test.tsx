@@ -384,6 +384,65 @@ function blockingDetectionFixture(state: string, rules = true) {
   return { run, data, access }
 }
 
+it('shows chat failures separately from the image endpoint and links their evidence', async () => {
+  const { data, access } = blockingDetectionFixture('waiting')
+  const model = 'doubao-seedream-5.0-flash'
+  data.counts = { waiting: 1 }
+  Object.assign(data.rows[0], {
+    model,
+    upstream: model,
+    type: 'image',
+    state: 'waiting',
+  })
+  data.rows[0].details[0] = {
+    ...data.rows[0].details[0],
+    name: 'image-generation',
+    state: 'waiting',
+    chat_failures: 16,
+    recent_chat_failures: [
+      {
+        source: 'user',
+        state: 'excluded',
+        stage: '/v1/chat/completions',
+        reason: 'InvalidEndpointOrModel.NotFound',
+        status_code: 404,
+        at: 1796100000,
+        duration_ms: 120,
+        request_id: 'chat-404',
+        key_index: 0,
+        run_id: 0,
+        evidence_id: 321,
+      },
+    ],
+  }
+  api.defaults.adapter = async (config) => ({
+    data: { success: true, data },
+    status: 200,
+    statusText: 'OK',
+    headers: {},
+    config,
+  })
+  const client = new QueryClient()
+  clients.push(client)
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={client}>
+      <HealthOverview access={access} onRules={vi.fn()} />
+    </QueryClientProvider>
+  )
+  const row = await screen.findByRole('row', { name: /doubao-seedream/ })
+  expect(row).toHaveTextContent('/v1/chat/completions')
+  expect(row).toHaveTextContent('Failures: 16')
+  await user.click(
+    within(row).getByRole('button', { name: /image-generation/ })
+  )
+  const sheet = await screen.findByRole('dialog')
+  expect(sheet).toHaveTextContent('/v1/images/generations')
+  expect(sheet).toHaveTextContent('chat-404')
+  expect(sheet).toHaveTextContent('InvalidEndpointOrModel.NotFound')
+  expect(sheet).not.toHaveTextContent('No Data')
+})
+
 it('labels only the covered endpoint and keeps real probe history and manual detection', async () => {
   const { data, access } = blockingDetectionFixture('abnormal')
   const details = data.rows[0].details

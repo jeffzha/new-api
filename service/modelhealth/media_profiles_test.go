@@ -88,6 +88,60 @@ func TestKnownMediaProfilesAreProviderSpecificAndBounded(t *testing.T) {
 	}
 }
 
+func TestSeedreamFlashImageProbeRequiresKnownRouteAndPrice(t *testing.T) {
+	const name = "doubao-seedream-5.0-flash"
+	const endpoint = "image-generation"
+	saved := ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(saved)) })
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{}`))
+	db := healthDB(t)
+	migrateHealth(t, db)
+	ctx := t.Context()
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&model.User{})) })
+	t.Setenv("MODEL_HEALTH_GATEWAY_URL", "https://gateway.example")
+	t.Setenv("MODEL_HEALTH_KEY_FIXTURE_ORIGIN", "https://gateway.example")
+	t.Setenv("MODEL_HEALTH_KEY_FIXTURE", "fixtureplatformkey")
+	user := model.User{Username: "auto-probe", Role: common.RoleAdminUser, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "fixtureplatformkey", Name: "model-health/automatic", Status: common.TokenStatusEnabled, ExpiredTime: time.Now().Unix() + 3600, RemainQuota: 1000000, ModelLimitsEnabled: true, ModelLimits: name, Group: "default"}
+	require.NoError(t, db.Create(&token).Error)
+	policy := AutoTemplatePolicy{Enabled: true, TokenID: token.Id, Profile: defaultTemplateProfile, Credential: "MODEL_HEALTH_KEY_FIXTURE", MaxMicro: 10000}
+	ch := model.Channel{Id: 16, Name: "image fixture", Type: constant.ChannelTypeOpenAISeedance, Status: 1, Models: name, BaseURL: common.GetPointer("https://provider.example"), Group: "default"}
+	require.NoError(t, db.Create(&ch).Error)
+	target := targetFor(&ch, name)
+	require.Equal(t, []string{endpoint}, target.Endpoints)
+	require.NoError(t, SaveAutoTemplatePolicy(ctx, policy))
+	sel := Selection{Channel: ch.Id, Model: name, Endpoint: endpoint}
+	draft, err := GetPlan(ctx, sel)
+	require.NoError(t, err)
+	require.False(t, draft.Template.MinimumConfirmed)
+	require.Contains(t, draft.Blocked, "Confirm the minimum image size, response format and cost ceiling")
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"doubao-seedream-5.0-flash":0.01643835616438356}`))
+	require.NoError(t, SyncAutoTemplates(ctx))
+	bindings, err := workerBindings(db)
+	require.NoError(t, err)
+	owned, err := acquireWorker(ctx, "fixture", bindings)
+	require.NoError(t, err)
+	require.True(t, owned)
+	require.NoError(t, SaveBudget(ctx, Budget{Run: 5000000, Day: 10000000, Month: 200000000, Concurrent: 1, ChannelRPM: 1, ChannelTPM: 256}))
+	plan, err := GetPlan(ctx, sel)
+	require.NoError(t, err)
+	require.True(t, plan.Ready, plan.Blocked)
+	p := plan.Template
+	require.True(t, p.validFor(target, endpoint))
+	require.Equal(t, "/v1/images/generations", p.Path)
+	require.Equal(t, "2K", p.Body["size"])
+	require.Equal(t, float64(1), p.Body["n"])
+	require.Equal(t, "url", p.Body["response_format"])
+	require.Equal(t, "data.0.url", p.ResultField)
+	require.Greater(t, p.MaxMicro, policy.MaxMicro)
+	ch.Type = constant.ChannelTypeOpenAI
+	require.False(t, builtinTemplate(targetFor(&ch, name), endpoint, policy).MinimumConfirmed)
+	target.Upstream = "unknown"
+	require.False(t, builtinTemplate(target, endpoint, policy).MinimumConfirmed)
+}
+
 func TestSeedreamProbeMeetsStandardMinimumPixels(t *testing.T) {
 	for _, channelType := range []int{constant.ChannelTypeOpenAI, constant.ChannelTypeSeedreamArkOpenAI} {
 		for _, name := range []string{"doubao-seedream-5-0-260128", "doubao-seedream-5-0-pro-260628", "doubao-seedream-5-0-flash-260915"} {

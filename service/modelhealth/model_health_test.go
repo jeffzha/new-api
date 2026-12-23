@@ -794,6 +794,59 @@ func TestChannelAndEndpointEvidenceStaySeparate(t *testing.T) {
 	}
 }
 
+func TestOverviewSeparatesChatFailuresFromImageHealth(t *testing.T) {
+	db := healthDB(t)
+	migrateHealth(t, db)
+	ch := model.Channel{Name: "image fixture", Type: constant.ChannelTypeOpenAISeedance, Models: "doubao-seedream-5.0-flash", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(&ch).Error)
+	now := time.Now().Unix()
+	e := model.OpsRequestEvent{ChannelID: ch.Id, ModelName: ch.Models, UpstreamModelName: ch.Models, UserID: 9, Method: "POST", Path: "/v1/chat/completions", StatusCode: 404, ErrorCode: "InvalidEndpointOrModel.NotFound"}
+	var events []model.OpsRequestEvent
+	for i := range 61 {
+		e.RequestID = fmt.Sprintf("chat-%d", i)
+		e.OccurredAtMs = (now - 90 + int64(i)) * 1000
+		e.CompletedAtMs = e.OccurredAtMs
+		if i == 60 {
+			e.StatusCode, e.ErrorCode = 429, "ModelAccountRpmRateLimitExceeded"
+		}
+		events = append(events, e)
+	}
+	other := e
+	other.RequestID, other.ChannelID = "other-channel", ch.Id+1
+	events = append(events, other)
+	other = e
+	other.RequestID, other.UpstreamModelName = "old-mapping", "old-upstream"
+	events = append(events, other)
+	e.RequestID, e.Path, e.Success, e.StatusCode, e.ErrorCode = "image", "/v1/images/generations", true, 200, ""
+	e.OccurredAtMs, e.CompletedAtMs = (now-2*86400)*1000, (now-2*86400)*1000
+	events = append(events, e)
+	require.NoError(t, db.CreateInBatches(events, 10).Error)
+	page, err := List(t.Context(), Filter{})
+	require.NoError(t, err)
+	require.Len(t, page.Rows, 1)
+	require.Len(t, page.Rows[0].Details, 1)
+	ep := page.Rows[0].Details[0]
+	assert.Equal(t, "waiting", ep.State)
+	assert.Empty(t, ep.Recent)
+	assert.Zero(t, page.Outcomes.UserCount)
+	assert.Equal(t, 61, ep.ChatFailures)
+	require.Len(t, ep.RecentChatFailures, 12)
+	latest := ep.RecentChatFailures[0]
+	assert.Equal(t, "chat-60", latest.RequestID)
+	assert.Equal(t, 429, latest.HTTP)
+	assert.Equal(t, "excluded", latest.State)
+	assert.Positive(t, latest.EvidenceID)
+	assert.Equal(t, "InvalidEndpointOrModel.NotFound", ep.RecentChatFailures[1].Reason)
+	page, err = List(t.Context(), Filter{From: now - 7*86400, To: now})
+	require.NoError(t, err)
+	ep = page.Rows[0].Details[0]
+	assert.Equal(t, "healthy", ep.State)
+	assert.Equal(t, int64(now-2*86400), ep.LastUser)
+	assert.Equal(t, Outcomes{UserCount: 1, UserOK: 1}, page.Outcomes)
+	require.Len(t, ep.Recent, 1)
+	assert.Equal(t, "image", ep.Recent[0].RequestID)
+}
+
 func TestOverviewIsReadOnlyAndLimitedToSevenDays(t *testing.T) {
 	db := healthDB(t)
 	migrateHealth(t, db)

@@ -47,6 +47,8 @@ export type Endpoint = {
   probe_ok: number
   excluded: number
   recent: Sample[]
+  chat_failures?: number
+  recent_chat_failures?: Sample[]
 }
 export type Row = {
   id: string

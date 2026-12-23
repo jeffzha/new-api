@@ -52,7 +52,9 @@ func confirmImageProfile(t Target, p *Template) {
 		// Standard Seedream requires at least 3,686,400 pixels. A 2K square
 		// also stays within the Pro/Flash contracts on these channels.
 		p.Body["size"] = "2048x2048"
-	case t.channelType == constant.ChannelTypeOpenAISeedance && t.Model == "doubao-seedream-5-0-lite" && t.Upstream == "Doubao-Seedream-5.0-lite":
+	case t.channelType == constant.ChannelTypeOpenAISeedance &&
+		(t.Model == "doubao-seedream-5-0-lite" && t.Upstream == "Doubao-Seedream-5.0-lite" ||
+			t.Model == "doubao-seedream-5.0-flash" && t.Upstream == t.Model):
 		p.Body["size"] = "2K"
 	default:
 		return

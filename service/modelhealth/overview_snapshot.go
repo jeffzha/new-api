@@ -13,13 +13,14 @@ import (
 // totals, and adding models does not add a database round trip per endpoint.
 type overviewContextKey struct{}
 type overviewSnapshot struct {
-	configs  map[string]string
-	events   map[string][]model.OpsRequestEvent
-	recent   map[string][]model.ModelHealthRun
-	active   map[string]*model.ModelHealthRun
-	last     map[string]model.ModelHealthRun
-	outcomes map[string]Outcomes
-	tasks    map[string][]model.Task
+	configs      map[string]string
+	events       map[string][]model.OpsRequestEvent
+	recent       map[string][]model.ModelHealthRun
+	active       map[string]*model.ModelHealthRun
+	last         map[string]model.ModelHealthRun
+	outcomes     map[string]Outcomes
+	chatFailures map[string]int
+	tasks        map[string][]model.Task
 }
 
 func overviewSnapshotFor(db *gorm.DB) *overviewSnapshot {
@@ -75,6 +76,31 @@ func (s *overviewSnapshot) eventsFor(t Target, endpoint string) []model.OpsReque
 		}
 	}
 	return rows
+}
+
+func failedChatRequest(e model.OpsRequestEvent) bool {
+	return e.Method == "POST" && e.Path == "/v1/chat/completions" && !e.Success && e.StatusCode >= 400
+}
+
+// Chat errors are diagnostic evidence, not samples of the image endpoint.
+// Keep both its health calculation and its recent evidence window intact.
+func (s *overviewSnapshot) addChatFailures(t Target, ep *Endpoint) {
+	key := overviewEventKey(t.ChannelID, t.Model, t.Upstream)
+	ep.ChatFailures = s.chatFailures[key]
+	if ep.ChatFailures == 0 {
+		return
+	}
+	for _, event := range s.events[key] {
+		if !failedChatRequest(event) {
+			continue
+		}
+		sample := userRequestSample(event)
+		sample.State, sample.Stage = "excluded", event.Path
+		ep.RecentChatFailures = append(ep.RecentChatFailures, sample)
+		if len(ep.RecentChatFailures) == 12 {
+			break
+		}
+	}
 }
 
 func overviewTask(db *gorm.DB, id string, user, channel int, task *model.Task) error {
@@ -154,10 +180,15 @@ func loadOverviewSnapshot(db *gorm.DB, targets []Target, f Filter) (*overviewSna
 			s.tasks[task.TaskID] = append(s.tasks[task.TaskID], task)
 		}
 	}
+	s.chatFailures = make(map[string]int)
 	for _, g := range groups {
-		target, ok := selected[overviewEventKey(g.ChannelID, g.ModelName, g.UpstreamModelName)]
+		eventKey := overviewEventKey(g.ChannelID, g.ModelName, g.UpstreamModelName)
+		target, ok := selected[eventKey]
 		if !ok {
 			continue
+		}
+		if target.Type == "image" && failedChatRequest(g.OpsRequestEvent) {
+			s.chatFailures[eventKey] += g.N
 		}
 		for _, endpoint := range target.Endpoints {
 			if !matchesEndpoint(g.OpsRequestEvent, endpoint) {

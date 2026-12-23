@@ -37,7 +37,9 @@ func TestDengjiaSeedance(t *testing.T) {
 		base = "https://apihub.dengjia-ai.com"
 		path = base + "/v1/contents/generations/tasks"
 	)
-	require.ElementsMatch(t, []string{v20, v25, v26}, plugin.Meta.Models)
+	const s20, s25, s26 = "dreamina-seedance-2-0", "dreamina-seedance-2-5", "dreamina-seedance-2-6"
+	short := map[string]string{v20: s20, v25: s25, v26: s26}
+	require.ElementsMatch(t, []string{s20, s25, s26, v20, v25, v26}, plugin.Meta.Models)
 	require.Len(t, prices, 3)
 	decode := func(name string, body map[string]any) (any, error) {
 		return plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{"model": name, "body": map[string]any{"kind": "json", "value": body}})
@@ -50,74 +52,86 @@ func TestDengjiaSeedance(t *testing.T) {
 		{v25, "480p", 535000, 320000}, {v25, "720p", 535000, 320000}, {v25, "1080p", 585000, 350000},
 		{v26, "720p", 585000, 350000}, {v26, "1080p", 640000, 385000},
 	} {
-		t.Run(tc.name+"/"+tc.resolution, func(t *testing.T) {
-			_, ok := registry.Generation().LookupEndpoint("POST", "/v1/videos", tc.name)
-			require.True(t, ok)
-			schema, _ := plugin.Meta.UsageForModel(tc.name)
-			expr := prices[billing_setting.PluginBillingExprKey(plugin.Meta.Key, tc.name)]
-			require.NoError(t, billing_setting.SmokeTestTaskExpr(expr, schema))
-			for input, expected := range map[string]int{"none": tc.noVideo, "video": tc.withVideo} {
-				body := map[string]any{"prompt": "A curtain moves in daylight", "seconds": "4", "resolution": tc.resolution, "images": []any{"https://example.com/1.png", "https://example.com/2.png"}, "seed": 0, "generate_audio": false}
-				if input == "video" {
-					body["content"] = []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": "https://example.com/clip.mp4"}}}
-				}
-				intent, err := decode(tc.name, body)
-				require.NoError(t, err)
-				ctx := map[string]any{"model": tc.name, "upstreamModel": tc.name, "baseUrl": base, "apiKey": "synthetic", "requestBody": intent.(map[string]any)["requestBody"]}
-				desc := callTaskPlugin(t, plugin, "buildSubmitRequest", ctx)
-				assert.Equal(t, path, desc["url"])
-				out := desc["body"].(map[string]any)
-				assert.Equal(t, tc.name, out["model"])
-				assert.Equal(t, false, out["generate_audio"])
-				assert.Equal(t, float64(0), out["seed"])
-				assert.Len(t, out["content"], 3+len(desc["mediaProbes"].([]any)))
-				if input == "video" {
-					_, err = plugin.Engine.Call(t.Context(), "extractUsage", ctx)
-					require.Error(t, err)
-					ctx["mediaDurations"] = map[string]any{"video_0": 4}
-				}
-				facts := callTaskPlugin(t, plugin, "extractUsage", ctx)
-				require.Equal(t, input, facts["video_input"])
-				snap := &billingexpr.BillingSnapshot{ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), TaskUsageBilling: true, QuotaPerUnit: 500000, GroupRatio: 1, UsageFacts: facts}
-				estimate, _, err := service.EvaluateTaskCompletionUsage(snap, nil)
-				require.NoError(t, err)
-				assert.Positive(t, estimate.ActualQuotaAfterGroup)
-				submit := callTaskPlugin(t, plugin, "parseSubmitResponse", ctx, map[string]any{"body": map[string]any{"id": "mvt-123", "status": "queued"}})
-				ctx["taskId"] = submit["taskId"]
-				assert.Equal(t, path+"/mvt-123", callTaskPlugin(t, plugin, "buildQueryRequest", ctx)["url"])
-				task := &model.Task{TaskID: "task_public", Status: model.TaskStatusSuccess}
-				task.Properties.OriginModelName = tc.name
-				task.PrivateData.UpstreamTaskID = "mvt-123"
-				task.PrivateData.PluginState, err = common.Marshal(submit["state"])
-				require.NoError(t, err)
-				adaptor := taskplugin.New(plugin)
-				adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: base, ApiKey: "synthetic"}})
-				for _, raw := range []string{`{"task":{"id":"mvt-123","status":"completed","outputs":["https://cdn.example.com/video.mp4"],"usage":{"completion_tokens":100000}}}`, `{"status":"succeeded","content":{"video_url":"https://cdn.example.com/video.mp4"},"usage":{"total_tokens":100000}}`} {
-					task.Data = []byte(raw)
-					result, err := adaptor.ParseTaskResult(task, nil, task.Data)
+		for _, name := range []string{tc.name, short[tc.name]} {
+			t.Run(name+"/"+tc.resolution, func(t *testing.T) {
+				_, ok := registry.Generation().LookupEndpoint("POST", "/v1/videos", name)
+				require.True(t, ok)
+				schema, _ := plugin.Meta.UsageForModel(name)
+				expr := prices[billing_setting.PluginBillingExprKey(plugin.Meta.Key, tc.name)]
+				require.NoError(t, billing_setting.SmokeTestTaskExpr(expr, schema))
+				for input, expected := range map[string]int{"none": tc.noVideo, "video": tc.withVideo} {
+					body := map[string]any{"prompt": "A curtain moves in daylight", "seconds": "4", "resolution": tc.resolution, "images": []any{"https://example.com/1.png", "https://example.com/2.png"}, "seed": 0, "generate_audio": false}
+					if input == "video" {
+						body["content"] = []any{map[string]any{"type": "video_url", "video_url": map[string]any{"url": "https://example.com/clip.mp4"}}}
+					}
+					intent, err := decode(name, body)
 					require.NoError(t, err)
-					require.Equal(t, "SUCCESS", result.Status)
-					require.Equal(t, 100000, result.CompletionTokens)
-					assert.Equal(t, input, result.UsageFacts["video_input"])
-					settled, _, err := service.EvaluateTaskCompletionUsage(snap, result.UsageFacts)
+					require.Equal(t, name, intent.(map[string]any)["model"])
+					ctx := map[string]any{"model": name, "upstreamModel": tc.name, "baseUrl": base, "apiKey": "synthetic", "requestBody": intent.(map[string]any)["requestBody"]}
+					desc := callTaskPlugin(t, plugin, "buildSubmitRequest", ctx)
+					assert.Equal(t, path, desc["url"])
+					out := desc["body"].(map[string]any)
+					assert.Equal(t, tc.name, out["model"])
+					assert.Equal(t, false, out["generate_audio"])
+					assert.Equal(t, float64(0), out["seed"])
+					assert.Len(t, out["content"], 3+len(desc["mediaProbes"].([]any)))
+					if input == "video" {
+						_, err = plugin.Engine.Call(t.Context(), "extractUsage", ctx)
+						require.Error(t, err)
+						ctx["mediaDurations"] = map[string]any{"video_0": 4}
+					}
+					facts := callTaskPlugin(t, plugin, "extractUsage", ctx)
+					require.Equal(t, input, facts["video_input"])
+					snap := &billingexpr.BillingSnapshot{ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), TaskUsageBilling: true, QuotaPerUnit: 500000, GroupRatio: 1, UsageFacts: facts}
+					estimate, _, err := service.EvaluateTaskCompletionUsage(snap, nil)
 					require.NoError(t, err)
-					assert.Equal(t, expected, settled.ActualQuotaAfterGroup)
-					download, err := adaptor.BuildContentRequest(task, "video", channel.TaskArtifactClientRequest{Method: "GET"})
+					assert.Positive(t, estimate.ActualQuotaAfterGroup)
+					submit := callTaskPlugin(t, plugin, "parseSubmitResponse", ctx, map[string]any{"body": map[string]any{"id": "mvt-123", "status": "queued"}})
+					ctx["taskId"] = submit["taskId"]
+					assert.Equal(t, path+"/mvt-123", callTaskPlugin(t, plugin, "buildQueryRequest", ctx)["url"])
+					task := &model.Task{TaskID: "task_public", Status: model.TaskStatusSuccess}
+					task.Properties.OriginModelName = name
+					task.Properties.UpstreamModelName = tc.name
+					task.PrivateData.UpstreamTaskID = "mvt-123"
+					task.PrivateData.PluginState, err = common.Marshal(submit["state"])
 					require.NoError(t, err)
-					assert.True(t, download.Credentialless)
-					assert.Empty(t, download.Headers)
-					assert.Equal(t, "https://cdn.example.com/video.mp4", download.URL)
+					adaptor := taskplugin.New(plugin)
+					adaptor.Init(&relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: base, ApiKey: "synthetic"}})
+					for _, raw := range []string{`{"task":{"id":"mvt-123","status":"completed","outputs":["https://cdn.example.com/video.mp4"],"usage":{"completion_tokens":100000}}}`, `{"status":"succeeded","content":{"video_url":"https://cdn.example.com/video.mp4"},"usage":{"total_tokens":100000}}`} {
+						task.Data = []byte(raw)
+						result, err := adaptor.ParseTaskResult(task, nil, task.Data)
+						require.NoError(t, err)
+						require.Equal(t, "SUCCESS", result.Status)
+						require.Equal(t, 100000, result.CompletionTokens)
+						assert.Equal(t, input, result.UsageFacts["video_input"])
+						settled, _, err := service.EvaluateTaskCompletionUsage(snap, result.UsageFacts)
+						require.NoError(t, err)
+						assert.Equal(t, expected, settled.ActualQuotaAfterGroup)
+						download, err := adaptor.BuildContentRequest(task, "video", channel.TaskArtifactClientRequest{Method: "GET"})
+						require.NoError(t, err)
+						assert.True(t, download.Credentialless)
+						assert.Empty(t, download.Headers)
+						assert.Equal(t, "https://cdn.example.com/video.mp4", download.URL)
+					}
 				}
-			}
-		})
+			})
+		}
 	}
+	_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{"model": s25, "upstreamModel": v26, "requestBody": map[string]any{"prompt": "synthetic"}})
+	require.Error(t, err)
+	_, err = decode("dreamina-seedance-2-7", map[string]any{"prompt": "synthetic"})
+	require.Error(t, err)
 	for _, invalid := range []map[string]any{{"duration": 0}, {"seconds": 3}, {"duration": 16}, {"metadata": map[string]any{"duration": 1e20}}, {"duration": 5, "seconds": 4}, {"seconds": 4.5}, {"frames": 200}, {"resolution": "4k"}, {"resolution": "480p"}, {"image": "asset://123"}, {"image": "file:///etc/passwd"}} {
 		invalid["prompt"] = "synthetic"
-		_, err := decode(v26, invalid)
-		assert.Error(t, err)
+		for _, name := range []string{v26, s26} {
+			_, err := decode(name, invalid)
+			assert.Error(t, err)
+		}
 	}
-	_, err = decode(v25, map[string]any{"prompt": "synthetic", "duration": 30})
-	assert.NoError(t, err)
+	for _, name := range []string{v25, s25} {
+		_, err = decode(name, map[string]any{"prompt": "synthetic", "duration": 30})
+		assert.NoError(t, err)
+	}
 	for status, want := range map[string]string{"running": "IN_PROGRESS", "queued": "QUEUED", "error": "FAILURE", "expired": "FAILURE", "cancelled": "FAILURE", "other": "UNKNOWN", "completed": "UNKNOWN"} {
 		assert.Equal(t, want, callTaskPlugin(t, plugin, "parseTaskResult", map[string]any{}, map[string]any{"status": status})["status"])
 	}

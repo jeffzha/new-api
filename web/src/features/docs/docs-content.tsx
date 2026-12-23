@@ -25,9 +25,10 @@ import { DocsSidebar } from './components/docs-sidebar'
 import { EndpointAside } from './components/endpoint-aside'
 import { EndpointDetail } from './components/endpoint-detail'
 import { buildDocModel } from './lib/openapi-doc'
+import dreaminaSpec from './openapi-dreamina-spec.json'
 import mobileOfficialSpec from './openapi-mobile-official-spec.json'
-import openApiSpec from './openapi-spec.json'
 import overseasSeedanceSpec from './openapi-overseas-seedance-spec.json'
+import openApiSpec from './openapi-spec.json'
 import type { DocSource, OpenApiPathItem, OpenApiSpec } from './types'
 
 const legacySpec = openApiSpec as unknown as OpenApiSpec
@@ -272,6 +273,15 @@ export function DocsContent() {
     }))
     const overseasGroup = overseasVideoDoc.groups[0]
 
+    const dreaminaDoc = buildDocModel(
+      {
+        id: 'dreamina',
+        title: dreaminaSpec.tags[0].name,
+        subtitle: dreaminaSpec.tags[0].description,
+        spec: dreaminaSpec as unknown as OpenApiSpec,
+      },
+      baseUrl
+    )
     const groups: typeof primaryDoc.groups = []
     let domesticAttached = false
     for (const group of primaryDoc.groups) {
@@ -303,6 +313,12 @@ export function DocsContent() {
       groups.push({ ...overseasGroup, endpoints: overseasEndpoints })
     }
 
+    const overseasIndex = groups.findIndex((g) => g.id === overseasGroup?.id)
+    groups.splice(
+      overseasIndex < 0 ? groups.length : overseasIndex,
+      0,
+      ...dreaminaDoc.groups
+    )
     const endpoints = groups.flatMap((group) => group.endpoints)
     const methodCounts = endpoints.reduce<Record<string, number>>(
       (counts, endpoint) => {

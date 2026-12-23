@@ -3,6 +3,10 @@
 const V20 = 'dreamina-seedance-2-0-260128-max';
 const V25 = 'dreamina-seedance-2-5-260628-max';
 const V26 = 'dreamina-seedance-2-6-261215-max';
+const S20 = 'dreamina-seedance-2-0';
+const S25 = 'dreamina-seedance-2-5';
+const S26 = 'dreamina-seedance-2-6';
+const upstream = { [S20]: V20, [S25]: V25, [S26]: V26 };
 const PATH = '/v1/contents/generations/tasks';
 const rates = { '480p': 9607.5, '720p': 21600, '1080p': 48600, '4k': 194400 };
 
@@ -24,16 +28,16 @@ const examples = [
 ];
 
 export const meta = {
-  apiVersion: 1, key: 'dengjia-seedance', version: '1.0.0', name: 'Dengjia Seedance International',
+  apiVersion: 1, key: 'dengjia-seedance', version: '1.1.0', name: 'Dengjia Seedance International',
   author: { name: 'NexusReach' }, icon: 'ByteDance.Color',
   description: { en: 'International Seedance video generation', zh: '国际版 Seedance 视频生成' },
-  baseUrl: 'https://apihub.dengjia-ai.com', models: [V20, V25, V26],
+  baseUrl: 'https://apihub.dengjia-ai.com', models: [S20, S25, S26, V20, V25, V26],
   protocols: ['openai_video'], fetchMode: 'per_task', requiredCapabilities: ['media-duration@1'],
   usageSchema: schema(['480p', '720p', '1080p', '4k']), usageExamples: examples,
   usageProfiles: [
-    { models: [V25], schema: schema(['480p', '720p', '1080p']), examples },
+    { models: [S25, V25], schema: schema(['480p', '720p', '1080p']), examples },
     // The provider's 2.6 4K no-video rule currently falls through to the 1080p rate.
-    { models: [V26], schema: schema(['720p', '1080p']), examples },
+    { models: [S26, V26], schema: schema(['720p', '1080p']), examples },
   ],
 };
 
@@ -57,8 +61,11 @@ function media(type, url, role) {
   return { type, [type]: { url }, role };
 }
 
-function normalize(req, model) {
-  if (!meta.models.includes(model) || !req || typeof req !== 'object' || Array.isArray(req)) throw new Error('Invalid Seedance request');
+function normalize(req, ctx) {
+  if (!meta.models.includes(ctx.model) || !req || typeof req !== 'object' || Array.isArray(req)) throw new Error('Invalid Seedance request');
+  // Protocol decoding may precede channel selection. Only the pinned version may reach the supplier.
+  const model = upstream[ctx.model] || ctx.model;
+  if (ctx.upstreamModel && ctx.upstreamModel !== ctx.model && ctx.upstreamModel !== model) throw new Error('Seedance model mapping mismatch');
   if (req.metadata !== undefined && (!req.metadata || typeof req.metadata !== 'object' || Array.isArray(req.metadata))) throw new Error('Invalid metadata');
   if (option(req, ['frames']) !== undefined) throw new Error('Use seconds instead of frames');
   let duration = option(req, ['duration', 'seconds'], 5);
@@ -112,13 +119,13 @@ function probes(body) {
 }
 
 export function buildSubmitRequest(ctx) {
-  const body = normalize(ctx.requestBody, ctx.upstreamModel || ctx.model);
+  const body = normalize(ctx.requestBody, ctx);
   return { url: ctx.baseUrl + PATH, method: 'POST', headers: { Authorization: 'Bearer ' + ctx.apiKey, 'Content-Type': 'application/json' }, body, mediaProbes: probes(body) };
 }
 
 export function extractUsage(ctx) {
   if (ctx.usagePurpose === 'billing_ratios') return null;
-  const body = normalize(ctx.requestBody, ctx.upstreamModel || ctx.model);
+  const body = normalize(ctx.requestBody, ctx);
   let input = 0;
   for (const probe of probes(body)) {
     const seconds = ctx.mediaDurations && ctx.mediaDurations[probe.key];
@@ -139,7 +146,7 @@ function taskID(id) {
 
 export function parseSubmitResponse(ctx, resp) {
   const task = taskOf(resp.body);
-  const body = normalize(ctx.requestBody, ctx.upstreamModel || ctx.model);
+  const body = normalize(ctx.requestBody, ctx);
   return { taskId: taskID(task.id || task.task_id), taskData: { status: 'queued' }, state: { resolution: body.resolution, video_input: probes(body).length ? 'video' : 'none' } };
 }
 
@@ -193,7 +200,7 @@ export const protocols = {
   openai_video: {
     decodeRequest(ctx) {
       if (!ctx.body || ctx.body.kind !== 'json') throw new Error('JSON body required');
-      const body = normalize(ctx.body.value, ctx.model);
+      const body = normalize(ctx.body.value, ctx);
       const action = body.content.some(x => x.type !== 'text') ? 'image_to_video' : 'text_to_video';
       return { kind: 'submit', model: ctx.model, action, requestBody: body };
     },

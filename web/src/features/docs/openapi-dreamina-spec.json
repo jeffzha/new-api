@@ -1,0 +1,155 @@
+{
+  "openapi": "3.0.3",
+  "info": { "title": "Dreamina Seedance", "version": "1.1.0" },
+  "tags": [
+    {
+      "name": "Dreamina Seedance 2.0 / 2.5 / 2.6",
+      "description": "International video generation · default · USD"
+    }
+  ],
+  "security": [{ "bearerAuth": [] }],
+  "components": {
+    "securitySchemes": { "bearerAuth": { "type": "http", "scheme": "bearer" } }
+  },
+  "paths": {
+    "/v1/videos": {
+      "post": {
+        "tags": ["Dreamina Seedance 2.0 / 2.5 / 2.6"],
+        "operationId": "createDreaminaVideo",
+        "summary": "Create video / 创建视频",
+        "description": "Use a `default` group API key with access to the selected model. 使用有相应模型权限的 `default` 分组密钥。\n\n| Model | Seconds | Resolution |\n| --- | --- | --- |\n| `dreamina-seedance-2-0` | 4–15 | 480p, 720p, 1080p, 4k |\n| `dreamina-seedance-2-5` | 4–30 | 480p, 720p, 1080p |\n| `dreamina-seedance-2-6` | 4–15 | 720p, 1080p |\n\nLegacy IDs remain valid / 旧名称仍可用：`dreamina-seedance-2-0-260128-max`, `dreamina-seedance-2-5-260628-max`, `dreamina-seedance-2-6-261215-max`.\n\nUSD per million video tokens, by resolution and reference video input. 按分辨率和有无参考视频分档计费，图片不算视频。",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["model"],
+                "properties": {
+                  "model": {
+                    "type": "string",
+                    "description": "Dreamina model ID / 模型名称"
+                  },
+                  "prompt": {
+                    "type": "string",
+                    "description": "Provide a prompt or media / 提供提示词或素材"
+                  },
+                  "seconds": {
+                    "type": "integer",
+                    "default": 5,
+                    "description": "Whole seconds. Do not also send duration / 整数秒，与 duration 二选一"
+                  },
+                  "resolution": {
+                    "type": "string",
+                    "default": "720p",
+                    "description": "Output resolution / 输出分辨率"
+                  },
+                  "ratio": {
+                    "type": "string",
+                    "default": "adaptive",
+                    "enum": [
+                      "16:9",
+                      "9:16",
+                      "4:3",
+                      "3:4",
+                      "1:1",
+                      "21:9",
+                      "adaptive"
+                    ]
+                  },
+                  "images": {
+                    "type": "array",
+                    "items": { "type": "string", "format": "uri" },
+                    "description": "Up to 9 public HTTPS reference images / 最多 9 张公网 HTTPS 参考图"
+                  },
+                  "content": {
+                    "type": "array",
+                    "items": { "type": "object" },
+                    "description": "Reference video / 参考视频：[{\"type\":\"video_url\",\"video_url\":{\"url\":\"https://example.com/clip.mp4\"}}]"
+                  }
+                }
+              },
+              "example": {
+                "model": "dreamina-seedance-2-6",
+                "prompt": "Sunlight moving across a quiet lake",
+                "seconds": 4,
+                "resolution": "720p",
+                "ratio": "16:9"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Keep the public task ID / 保存公开任务 ID",
+            "content": {
+              "application/json": {
+                "example": { "id": "task_example", "status": "queued" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/videos/{id}": {
+      "get": {
+        "tags": ["Dreamina Seedance 2.0 / 2.5 / 2.6"],
+        "operationId": "getDreaminaVideo",
+        "summary": "Check status / 查询任务",
+        "description": "Poll the same ID while `queued` or `in_progress`. Stop on `completed` or `failed`. 用创建时返回的 id 轮询，成功或失败后停止。不要重复提交创建请求。",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" },
+            "example": "task_example"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Task state / 任务状态",
+            "content": {
+              "application/json": {
+                "example": {
+                  "id": "task_example",
+                  "status": "completed",
+                  "url": "https://example.com/output.mp4",
+                  "content": { "video_url": "https://example.com/output.mp4" },
+                  "usage": { "completion_tokens": 86400 }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/videos/{id}/content": {
+      "get": {
+        "tags": ["Dreamina Seedance 2.0 / 2.5 / 2.6"],
+        "operationId": "downloadDreaminaVideo",
+        "summary": "Download MP4 / 下载视频",
+        "description": "Use the same API key after completion. Append `--output video.mp4` to cURL. 任务完成后用相同密钥下载并及时保存，临时链接可能过期。",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" },
+            "example": "task_example"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "MP4 video / 视频文件",
+            "content": {
+              "video/mp4": {
+                "schema": { "type": "string", "format": "binary" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

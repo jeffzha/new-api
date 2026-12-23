@@ -89,8 +89,13 @@ func TestDengjiaSeedance(t *testing.T) {
 					estimate, _, err := service.EvaluateTaskCompletionUsage(snap, nil)
 					require.NoError(t, err)
 					assert.Positive(t, estimate.ActualQuotaAfterGroup)
-					if tc.name == v26Flash && tc.resolution == "720p" && input == "none" {
-						assert.Equal(t, 203040, estimate.ActualQuotaAfterGroup)
+					if tc.name == v26Flash && input == "none" {
+						assert.Equal(t, map[string]int{"720p": 214273, "1080p": 415548}[tc.resolution], estimate.ActualQuotaAfterGroup)
+						if tc.resolution == "720p" {
+							actual, _, err := service.EvaluateTaskCompletionUsage(snap, map[string]any{"tokens": 87300})
+							require.NoError(t, err)
+							assert.Equal(t, 205155, actual.ActualQuotaAfterGroup)
+						}
 					}
 					submit := callTaskPlugin(t, plugin, "parseSubmitResponse", ctx, map[string]any{"body": map[string]any{"id": "mvt-123", "status": "queued"}})
 					ctx["taskId"] = submit["taskId"]

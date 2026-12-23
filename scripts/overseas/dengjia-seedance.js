@@ -11,6 +11,7 @@ const S26Flash = 'dreamina-seedance-2-6-flash';
 const upstream = { [S20]: V20, [S25]: V25, [S26]: V26, [S26Flash]: V26Flash };
 const PATH = '/v1/contents/generations/tasks';
 const rates = { '480p': 9607.5, '720p': 21600, '1080p': 48600, '4k': 194400 };
+const flashRates = { '720p': 22560, '1080p': 48960 };
 
 function schema(resolutions) {
   return {
@@ -30,7 +31,7 @@ const examples = [
 ];
 
 export const meta = {
-  apiVersion: 1, key: 'dengjia-seedance', version: '1.2.0', name: 'Dengjia Seedance International',
+  apiVersion: 1, key: 'dengjia-seedance', version: '1.2.1', name: 'Dengjia Seedance International',
   author: { name: 'NexusReach' }, icon: 'ByteDance.Color',
   description: { en: 'International Seedance video generation', zh: '国际版 Seedance 视频生成' },
   baseUrl: 'https://apihub.dengjia-ai.com', models: [...Object.keys(upstream), ...Object.values(upstream)],
@@ -134,8 +135,13 @@ export function extractUsage(ctx) {
     const seconds = ctx.mediaDurations && ctx.mediaDurations[probe.key];
     if (!Number.isFinite(seconds) || seconds <= 0 || (input += seconds) > 15) throw new Error('Invalid or excessive reference video duration');
   }
-  // Reserve on the largest frame size for each tier. Actual video tokens replace this estimate.
-  return { tokens: Math.ceil((body.duration + input) * rates[body.resolution]), resolution: body.resolution, video_input: input ? 'video' : 'none' };
+  // Flash includes a terminal frame (97 frames for 4s at 24 fps). Reserve at the
+  // largest published frame size per tier; actual usage replaces this estimate.
+  const seconds = body.duration + input;
+  const tokens = body.model === V26Flash
+    ? Math.ceil((seconds * 24 + 1) * flashRates[body.resolution] / 24)
+    : Math.ceil(seconds * rates[body.resolution]);
+  return { tokens, resolution: body.resolution, video_input: input ? 'video' : 'none' };
 }
 
 function taskOf(data) {

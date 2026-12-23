@@ -1,10 +1,10 @@
 {
   "openapi": "3.0.3",
-  "info": { "title": "Dreamina Seedance", "version": "1.1.0" },
+  "info": { "title": "Dreamina Seedance", "version": "1.2.0" },
   "tags": [
     {
       "name": "Dreamina Seedance 2.0 / 2.5 / 2.6",
-      "description": "International video generation · default · USD"
+      "description": "International video generation · 2.6 Flash · default · USD"
     }
   ],
   "security": [{ "bearerAuth": [] }],
@@ -17,7 +17,7 @@
         "tags": ["Dreamina Seedance 2.0 / 2.5 / 2.6"],
         "operationId": "createDreaminaVideo",
         "summary": "Create video / 创建视频",
-        "description": "Use a `default` group API key with access to the selected model. 使用有相应模型权限的 `default` 分组密钥。\n\n| Model | Seconds | Resolution |\n| --- | --- | --- |\n| `dreamina-seedance-2-0` | 4–15 | 480p, 720p, 1080p, 4k |\n| `dreamina-seedance-2-5` | 4–30 | 480p, 720p, 1080p |\n| `dreamina-seedance-2-6` | 4–15 | 720p, 1080p |\n\nLegacy IDs remain valid / 旧名称仍可用：`dreamina-seedance-2-0-260128-max`, `dreamina-seedance-2-5-260628-max`, `dreamina-seedance-2-6-261215-max`.\n\nUSD per million video tokens, by resolution and reference video input. 按分辨率和有无参考视频分档计费，图片不算视频。",
+        "description": "Use a `default` group API key with access to the selected model. 使用有相应模型权限的 `default` 分组密钥。\n\n| Model | Seconds | Resolution |\n| --- | --- | --- |\n| `dreamina-seedance-2-0` | 4–15 | 480p, 720p, 1080p, 4k |\n| `dreamina-seedance-2-5` | 4–30 | 480p, 720p, 1080p |\n| `dreamina-seedance-2-6` | 4–15 | 720p, 1080p |\n| `dreamina-seedance-2-6-flash` | 4–15 | 720p, 1080p |\n\nLegacy IDs remain valid / 旧名称仍可用：`dreamina-seedance-2-0-260128-max`, `dreamina-seedance-2-5-260628-max`, `dreamina-seedance-2-6-261215-max`.\n\nUSD per million video tokens, by resolution and reference video input. 按分辨率和有无参考视频分档计费，图片不算视频。",
         "requestBody": {
           "required": true,
           "content": {

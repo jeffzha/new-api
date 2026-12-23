@@ -31,16 +31,18 @@ func TestDengjiaSeedance(t *testing.T) {
 	var prices map[string]string
 	require.NoError(t, common.Unmarshal(pricing, &prices))
 	const (
-		v20  = "dreamina-seedance-2-0-260128-max"
-		v25  = "dreamina-seedance-2-5-260628-max"
-		v26  = "dreamina-seedance-2-6-261215-max"
-		base = "https://apihub.dengjia-ai.com"
-		path = base + "/v1/contents/generations/tasks"
+		v20      = "dreamina-seedance-2-0-260128-max"
+		v25      = "dreamina-seedance-2-5-260628-max"
+		v26      = "dreamina-seedance-2-6-261215-max"
+		v26Flash = "dreamina-seedance-2-6-flash-261215-max"
+		s26Flash = "dreamina-seedance-2-6-flash"
+		base     = "https://apihub.dengjia-ai.com"
+		path     = base + "/v1/contents/generations/tasks"
 	)
 	const s20, s25, s26 = "dreamina-seedance-2-0", "dreamina-seedance-2-5", "dreamina-seedance-2-6"
-	short := map[string]string{v20: s20, v25: s25, v26: s26}
-	require.ElementsMatch(t, []string{s20, s25, s26, v20, v25, v26}, plugin.Meta.Models)
-	require.Len(t, prices, 3)
+	short := map[string]string{v20: s20, v25: s25, v26: s26, v26Flash: s26Flash}
+	require.ElementsMatch(t, []string{s20, s25, s26, s26Flash, v20, v25, v26, v26Flash}, plugin.Meta.Models)
+	require.Len(t, prices, len(short))
 	decode := func(name string, body map[string]any) (any, error) {
 		return plugin.Engine.CallPath(t.Context(), "protocols", []string{"openai_video", "decodeRequest"}, map[string]any{"model": name, "body": map[string]any{"kind": "json", "value": body}})
 	}
@@ -51,6 +53,7 @@ func TestDengjiaSeedance(t *testing.T) {
 		{v20, "480p", 350000, 215000}, {v20, "720p", 350000, 215000}, {v20, "1080p", 385000, 235000}, {v20, "4k", 200000, 120000},
 		{v25, "480p", 535000, 320000}, {v25, "720p", 535000, 320000}, {v25, "1080p", 585000, 350000},
 		{v26, "720p", 585000, 350000}, {v26, "1080p", 640000, 385000},
+		{v26Flash, "720p", 235000, 140000}, {v26Flash, "1080p", 210000, 125000},
 	} {
 		for _, name := range []string{tc.name, short[tc.name]} {
 			t.Run(name+"/"+tc.resolution, func(t *testing.T) {
@@ -86,6 +89,9 @@ func TestDengjiaSeedance(t *testing.T) {
 					estimate, _, err := service.EvaluateTaskCompletionUsage(snap, nil)
 					require.NoError(t, err)
 					assert.Positive(t, estimate.ActualQuotaAfterGroup)
+					if tc.name == v26Flash && tc.resolution == "720p" && input == "none" {
+						assert.Equal(t, 203040, estimate.ActualQuotaAfterGroup)
+					}
 					submit := callTaskPlugin(t, plugin, "parseSubmitResponse", ctx, map[string]any{"body": map[string]any{"id": "mvt-123", "status": "queued"}})
 					ctx["taskId"] = submit["taskId"]
 					assert.Equal(t, path+"/mvt-123", callTaskPlugin(t, plugin, "buildQueryRequest", ctx)["url"])
@@ -117,13 +123,15 @@ func TestDengjiaSeedance(t *testing.T) {
 			})
 		}
 	}
-	_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{"model": s25, "upstreamModel": v26, "requestBody": map[string]any{"prompt": "synthetic"}})
-	require.Error(t, err)
+	for alias, wrong := range map[string]string{s25: v26, s26Flash: v26, s26: v26Flash} {
+		_, err = plugin.Engine.Call(t.Context(), "buildSubmitRequest", map[string]any{"model": alias, "upstreamModel": wrong, "requestBody": map[string]any{"prompt": "synthetic"}})
+		require.ErrorContains(t, err, "mapping mismatch")
+	}
 	_, err = decode("dreamina-seedance-2-7", map[string]any{"prompt": "synthetic"})
 	require.Error(t, err)
 	for _, invalid := range []map[string]any{{"duration": 0}, {"seconds": 3}, {"duration": 16}, {"metadata": map[string]any{"duration": 1e20}}, {"duration": 5, "seconds": 4}, {"seconds": 4.5}, {"frames": 200}, {"resolution": "4k"}, {"resolution": "480p"}, {"image": "asset://123"}, {"image": "file:///etc/passwd"}} {
 		invalid["prompt"] = "synthetic"
-		for _, name := range []string{v26, s26} {
+		for _, name := range []string{v26, s26, v26Flash, s26Flash} {
 			_, err := decode(name, invalid)
 			assert.Error(t, err)
 		}

@@ -3,10 +3,12 @@
 const V20 = 'dreamina-seedance-2-0-260128-max';
 const V25 = 'dreamina-seedance-2-5-260628-max';
 const V26 = 'dreamina-seedance-2-6-261215-max';
+const V26Flash = 'dreamina-seedance-2-6-flash-261215-max';
 const S20 = 'dreamina-seedance-2-0';
 const S25 = 'dreamina-seedance-2-5';
 const S26 = 'dreamina-seedance-2-6';
-const upstream = { [S20]: V20, [S25]: V25, [S26]: V26 };
+const S26Flash = 'dreamina-seedance-2-6-flash';
+const upstream = { [S20]: V20, [S25]: V25, [S26]: V26, [S26Flash]: V26Flash };
 const PATH = '/v1/contents/generations/tasks';
 const rates = { '480p': 9607.5, '720p': 21600, '1080p': 48600, '4k': 194400 };
 
@@ -28,16 +30,17 @@ const examples = [
 ];
 
 export const meta = {
-  apiVersion: 1, key: 'dengjia-seedance', version: '1.1.0', name: 'Dengjia Seedance International',
+  apiVersion: 1, key: 'dengjia-seedance', version: '1.2.0', name: 'Dengjia Seedance International',
   author: { name: 'NexusReach' }, icon: 'ByteDance.Color',
   description: { en: 'International Seedance video generation', zh: '国际版 Seedance 视频生成' },
-  baseUrl: 'https://apihub.dengjia-ai.com', models: [S20, S25, S26, V20, V25, V26],
+  baseUrl: 'https://apihub.dengjia-ai.com', models: [...Object.keys(upstream), ...Object.values(upstream)],
   protocols: ['openai_video'], fetchMode: 'per_task', requiredCapabilities: ['media-duration@1'],
   usageSchema: schema(['480p', '720p', '1080p', '4k']), usageExamples: examples,
   usageProfiles: [
     { models: [S25, V25], schema: schema(['480p', '720p', '1080p']), examples },
     // The provider's 2.6 4K no-video rule currently falls through to the 1080p rate.
-    { models: [S26, V26], schema: schema(['720p', '1080p']), examples },
+    // Dengjia only lists 720p and 1080p for international Flash.
+    { models: [S26, V26, S26Flash, V26Flash], schema: schema(['720p', '1080p']), examples },
   ],
 };
 

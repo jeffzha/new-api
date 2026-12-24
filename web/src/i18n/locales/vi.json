@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Check the connection": "Kiểm tra kết nối",
+    "Discounts": "Chiết khấu",
+    "Fee lookup": "Tra cứu chi phí",
+    "Key does not match": "Khóa không khớp",
+    "Key matches": "Khóa trùng khớp",
+    "No sync receipt": "Chưa có xác nhận đồng bộ",
+    "Official prices": "Giá chính thức",
+    "Station key": "Nhập khóa do OPS cấp",
+    "Station key configured": "Đã cấu hình khóa kết nối",
+    "Use OPS_PUSH_KEY_ID and OPS_PUSH_SECRET on the server. Verifying a key does not change the connection or wallet.": "Đặt OPS_PUSH_KEY_ID và OPS_PUSH_SECRET trên máy chủ. Kiểm tra khóa không thay đổi kết nối hoặc ví.",
+    "Verify station key": "Kiểm tra khóa",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

@@ -1,22 +1,58 @@
 package controller
 
 import (
+	"crypto/subtle"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/opsbridge"
+	"github.com/QuantumNous/new-api/service/opscatalog"
+	"github.com/QuantumNous/new-api/service/opspricing"
 	"github.com/gin-gonic/gin"
 	"net/http"
+	"os"
 )
 
 // RegisterOpsBridgeRoutes is mounted behind the existing Root authentication,
 // request audit, rate limiting and cache controls.
 func RegisterOpsBridgeRoutes(group *gin.RouterGroup) {
 	group.GET("", func(c *gin.Context) {
-		if opsbridge.Default == nil {
-			c.JSON(200, gin.H{"enabled": false})
+		status := map[string]any{"enabled": false}
+		if opsbridge.Default != nil {
+			status = opsbridge.Default.Status()
+		}
+		key := os.Getenv("OPS_PUSH_KEY_ID")
+		connection := gin.H{"gateway": key, "configured": key != "" && os.Getenv("OPS_PUSH_URL") != "" && os.Getenv("OPS_PUSH_SECRET") != "", "pricing": opspricing.Default != nil, "fees": os.Getenv("OPS_FEES_ENABLED") == "true"}
+		if opspricing.Default != nil {
+			price := opspricing.Default.Status()
+			connection["price_checked"] = price.CheckedAt
+			connection["price_stale"] = price.Stale
+		}
+		if key != "" && model.DB != nil && os.Getenv("OPS_CATALOG_SYNC_ENABLED") == "true" {
+			rows, err := opscatalog.Current(model.DB.WithContext(c.Request.Context()))
+			snapshots := []gin.H{}
+			if err != nil {
+				connection["read_error"] = true
+			}
+			for _, r := range rows {
+				snapshots = append(snapshots, gin.H{"kind": r.Kind, "items": r.Items, "checked": r.CheckedAt, "http": r.LastStatus, "failed": r.LastError != ""})
+			}
+			connection["snapshots"] = snapshots
+		}
+		status["connection"] = connection
+		c.JSON(http.StatusOK, status)
+	})
+	// Root-only: verify the key without sending it upstream or altering any billing binding.
+	group.POST("/verify-key", func(c *gin.Context) {
+		var in struct {
+			Secret string `json:"secret"`
+		}
+		if common.DecodeJsonStrict(http.MaxBytesReader(c.Writer, c.Request.Body, 2048), &in) != nil || in.Secret == "" {
+			c.AbortWithStatus(http.StatusBadRequest)
 			return
 		}
-		c.JSON(200, opsbridge.Default.Status())
+		matches := subtle.ConstantTimeCompare([]byte(in.Secret), []byte(os.Getenv("OPS_PUSH_SECRET"))) == 1
+		c.JSON(http.StatusOK, gin.H{"matches": matches})
 	})
 	group.Use(func(c *gin.Context) {
 		if opsbridge.Default == nil {

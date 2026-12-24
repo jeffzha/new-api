@@ -109,7 +109,9 @@ it('shows disabled connection without offering write actions', async () => {
 
 it('queues local pricing evidence through the dedicated sync action', async () => {
   vi.spyOn(api, 'get').mockResolvedValue({ data: { enabled: true } })
-  const post = vi.spyOn(api, 'post').mockResolvedValue({ data: { queued: true } })
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { queued: true } })
   renderBridge()
   await userEvent.click(
     await screen.findByRole('button', { name: 'Sync local prices to Ops' })
@@ -137,4 +139,38 @@ it('does not allow importing when the catalog has no supported prices', async ()
   expect(
     screen.getByRole('button', { name: 'Import selected prices' })
   ).toBeDisabled()
+})
+
+it('shows the configured signed connection even when the legacy bridge is off', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      enabled: false,
+      connection: {
+        gateway: 'station-demo',
+        configured: true,
+        pricing: true,
+        fees: true,
+        snapshots: [],
+      },
+    },
+  })
+  renderBridge()
+  expect(await screen.findByText('station-demo')).toBeInTheDocument()
+  expect(screen.queryByText('Ops connection disabled')).not.toBeInTheDocument()
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { matches: true } })
+  const input = screen.getByLabelText('Station key')
+  await userEvent.type(input, 'example-key')
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Verify station key' })
+  )
+  expect(await screen.findByText('Key matches')).toBeInTheDocument()
+  expect(input).toHaveValue('')
+  expect(post).toHaveBeenCalledWith('/api/ops-bridge/verify-key', {
+    secret: 'example-key',
+  })
+  expect(
+    screen.queryByRole('button', { name: 'Preview official prices' })
+  ).not.toBeInTheDocument()
 })

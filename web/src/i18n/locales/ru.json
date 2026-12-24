@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Check the connection": "Проверьте подключение",
+    "Discounts": "Скидки",
+    "Fee lookup": "Проверка расходов",
+    "Key does not match": "Ключ не совпадает",
+    "Key matches": "Ключ совпадает",
+    "No sync receipt": "Нет подтверждения синхронизации",
+    "Official prices": "Официальные цены",
+    "Station key": "Введите ключ OPS",
+    "Station key configured": "Ключ подключения задан",
+    "Use OPS_PUSH_KEY_ID and OPS_PUSH_SECRET on the server. Verifying a key does not change the connection or wallet.": "Задайте OPS_PUSH_KEY_ID и OPS_PUSH_SECRET на сервере. Проверка ключа не меняет подключение и кошелёк.",
+    "Verify station key": "Сверить ключ",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

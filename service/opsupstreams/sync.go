@@ -29,7 +29,8 @@ type Config struct {
 	URL, KeyID, Secret string
 	Enabled            bool
 	// Models also reports each address's model list (spec 10.2); it needs Enabled.
-	Models bool
+	Models    bool
+	Inventory bool
 }
 
 func (c Config) Target() string { return upstreammap.Target(c.URL, c.KeyID) }
@@ -39,14 +40,15 @@ func Configured() Config {
 		base = strings.TrimRight(os.Getenv("OPS_PUSH_URL"), "/")
 	}
 	return Config{URL: base, KeyID: os.Getenv("OPS_PUSH_KEY_ID"), Secret: os.Getenv("OPS_PUSH_SECRET"), Enabled: os.Getenv("OPS_UPSTREAM_SYNC_ENABLED") == "true",
-		Models: os.Getenv("OPS_UPSTREAM_MODELS_ENABLED") == "true"}
+		Models: os.Getenv("OPS_UPSTREAM_MODELS_ENABLED") == "true", Inventory: os.Getenv("OPS_MODEL_INVENTORY_PUSH_ENABLED") == "true"}
 }
 
 type Syncer struct {
-	DB      *gorm.DB
-	Config  Config
-	Client  *http.Client
-	afterID int64
+	DB            *gorm.DB
+	Config        Config
+	Client        *http.Client
+	afterID       int64
+	directoryHash string
 	// models is the current model list of every discovered address, keyed by mapping id; nil until a discovery succeeds.
 	models map[int64]modelList
 }
@@ -69,7 +71,7 @@ func New(db *gorm.DB, c Config) *Syncer {
 
 func Start(ctx context.Context) error {
 	c := Configured()
-	if c.Enabled {
+	if c.Enabled || c.Inventory {
 		if pushURL := strings.TrimRight(os.Getenv("OPS_PUSH_URL"), "/"); pushURL != "" && pushURL != c.URL {
 			return errors.New("upstream registration and usage push must use the same OPS service")
 		}
@@ -91,6 +93,11 @@ func (s *Syncer) Run(ctx context.Context) {
 		if scan {
 			if err := s.Discover(ctx); err != nil {
 				common.SysError("upstream discovery failed")
+			}
+		}
+		if s.Config.Inventory && scan {
+			if err := s.pushDirectory(ctx); err != nil {
+				common.SysError("OPS model inventory pending; retry scheduled")
 			}
 		}
 		if s.Config.Enabled && !time.Now().Before(retryAfter) {

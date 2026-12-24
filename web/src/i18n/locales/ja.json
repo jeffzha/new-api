@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Check the connection": "接続を確認してください",
+    "Discounts": "割引",
+    "Fee lookup": "料金照会",
+    "Key does not match": "キーが一致しません",
+    "Key matches": "キーが一致しました",
+    "No sync receipt": "同期の確認なし",
+    "Official prices": "公式価格",
+    "Station key": "OPS 発行のキーを入力",
+    "Station key configured": "接続キー設定済み",
+    "Use OPS_PUSH_KEY_ID and OPS_PUSH_SECRET on the server. Verifying a key does not change the connection or wallet.": "サーバーで OPS_PUSH_KEY_ID と OPS_PUSH_SECRET を設定します。照合しても接続とウォレットは変更されません。",
+    "Verify station key": "キーを照合",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

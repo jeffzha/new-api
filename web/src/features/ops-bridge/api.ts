@@ -9,7 +9,31 @@ export type ImportPlan = {
   unsupported_models: Record<string, string>
 }
 
+export async function verifyStationKey(secret: string): Promise<boolean> {
+  return (
+    await api.post<{ matches: boolean }>('/api/ops-bridge/verify-key', {
+      secret,
+    })
+  ).data.matches
+}
+
 export type BridgeStatus = {
+  connection?: {
+    gateway: string
+    configured: boolean
+    pricing: boolean
+    fees: boolean
+    price_checked?: string
+    price_stale?: boolean
+    read_error?: boolean
+    snapshots?: {
+      kind: string
+      items: number
+      checked: number
+      http: number
+      failed: boolean
+    }[]
+  }
   enabled: boolean
   persistence_error?: string
   enforce_calls?: boolean

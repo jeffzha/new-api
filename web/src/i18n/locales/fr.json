@@ -1,5 +1,16 @@
 {
   "translation": {
+    "Check the connection": "Vérifier la connexion",
+    "Discounts": "Remises",
+    "Fee lookup": "Consultation des frais",
+    "Key does not match": "La clé ne correspond pas",
+    "Key matches": "La clé correspond",
+    "No sync receipt": "Aucune confirmation de synchronisation",
+    "Official prices": "Tarifs officiels",
+    "Station key": "Saisissez la clé OPS",
+    "Station key configured": "Clé configurée",
+    "Use OPS_PUSH_KEY_ID and OPS_PUSH_SECRET on the server. Verifying a key does not change the connection or wallet.": "Configurez OPS_PUSH_KEY_ID et OPS_PUSH_SECRET sur le serveur. La vérification ne modifie ni la connexion ni le portefeuille.",
+    "Verify station key": "Vérifier la clé",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

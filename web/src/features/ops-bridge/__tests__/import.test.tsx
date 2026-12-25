@@ -287,3 +287,60 @@ it('retains a bound station and cancels a key change without sending the secret'
   await waitFor(() => expect(input).toHaveValue(''))
   expect(post).not.toHaveBeenCalled()
 })
+
+it('shows the OPS console and tests the stored connection without sending a secret', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      enabled: false,
+      connection: {
+        configured: true,
+        url: 'https://ops.internal',
+        console_url: 'https://console.example.org:8443',
+        gateway: 'demo-one',
+        partial_rollout: true,
+        revision: 'environment',
+      },
+    },
+  })
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValueOnce({ data: { connected: true } })
+    .mockResolvedValueOnce({ data: { connected: false } })
+  renderBridge()
+  expect(
+    await screen.findByRole('link', {
+      name: 'https://console.example.org:8443',
+    })
+  ).toHaveAttribute('href', 'https://console.example.org:8443')
+  expect(screen.queryByDisplayValue('https://ops.internal')).toBeNull()
+  expect(screen.queryByText(/Some workers still use/)).toBeNull()
+  const button = screen.getByRole('button', { name: 'Test Connection' })
+  await user.click(button)
+  expect(await screen.findByText('Connection successful')).toBeVisible()
+  expect(post).toHaveBeenCalledWith('/api/ops-bridge/test-station')
+  await user.click(button)
+  expect(await screen.findByText('Connection failed')).toBeVisible()
+  expect(screen.queryByText('Connection successful')).toBeNull()
+  const input = screen.getByLabelText('OPS station secret')
+  await user.type(input, 'new-key')
+  expect(screen.getByText(/Before rotating/)).toBeVisible()
+  await user.clear(input)
+  expect(screen.queryByText(/Before rotating/)).toBeNull()
+})
+it('keeps the rotation reminder visible when the saved key differs from the worker key', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      enabled: false,
+      connection: {
+        configured: true,
+        url: 'https://ops.example.org',
+        gateway: 'demo-one',
+        partial_rollout: true,
+        rotation_pending: true,
+      },
+    },
+  })
+  renderBridge()
+  expect(await screen.findByText(/The new key is saved/)).toBeVisible()
+})

@@ -22,6 +22,8 @@ export type BridgeStatus = {
     url?: string
     revision?: string
     partial_rollout?: boolean
+    console_url?: string
+    rotation_pending?: boolean
     gateway: string
     configured: boolean
     pricing: boolean
@@ -92,4 +94,11 @@ export async function saveStation(
     }
   )
   return response.data.result
+}
+
+export async function testStationConnection(): Promise<boolean> {
+  const { data } = await api.post<{ connected: boolean }>(
+    '/api/ops-bridge/test-station'
+  )
+  return data.connected === true
 }

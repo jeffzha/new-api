@@ -1,5 +1,10 @@
 {
   "translation": {
+    "Before rotating, allow both keys in OPS until all services use the new key.": "Перед заменой разрешите в OPS оба ключа до обновления всех сервисов.",
+    "Open OPS here. The gateway uses a separate service address.": "Откройте консоль OPS. Шлюз использует отдельный служебный адрес.",
+    "OPS console URL": "Адрес консоли OPS",
+    "Read the OPS model list with the saved key. No changes will be made.": "Чтение списка моделей OPS с сохранённым ключом без изменения настроек.",
+    "The new key is saved. Update the other services before the old key expires.": "Новый ключ сохранён. Обновите остальные сервисы до истечения срока действия старого ключа.",
     "Check the station ID.": "Проверьте идентификатор станции.",
     "Check the station secret.": "Вставьте ключ целиком.",
     "Copy the one-time secret after issuing or rotating the station credential in OPS. Do not use a model API key or user token.": "Скопируйте ключ при выдаче или замене в OPS. Он показывается один раз. Не используйте ключ модели или токен пользователя.",

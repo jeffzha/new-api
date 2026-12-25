@@ -12,6 +12,11 @@
   "signal.page.marketplace": "Explore capabilities. Compare prices. Find your next model.",
   "signal.page.rankings": "Read the platform’s model demand and provider trends.",
   "translation": {
+    "Before rotating, allow both keys in OPS until all services use the new key.": "Before rotating, allow both keys in OPS until all services use the new key.",
+    "Open OPS here. The gateway uses a separate service address.": "Open OPS here. The gateway uses a separate service address.",
+    "OPS console URL": "OPS console URL",
+    "Read the OPS model list with the saved key. No changes will be made.": "Read the OPS model list with the saved key. No changes will be made.",
+    "The new key is saved. Update the other services before the old key expires.": "The new key is saved. Update the other services before the old key expires.",
     "Check the station ID.": "Check the station ID.",
     "Check the station secret.": "Check the station secret.",
     "Copy the one-time secret after issuing or rotating the station credential in OPS. Do not use a model API key or user token.": "Copy the one-time secret after issuing or rotating the station credential in OPS. Do not use a model API key or user token.",

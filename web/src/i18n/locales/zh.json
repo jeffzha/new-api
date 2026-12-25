@@ -12,6 +12,11 @@
   "signal.page.marketplace": "探索模型能力，对比调用价格，找到下一款适合你的模型。",
   "signal.page.rankings": "通过平台调用数据，洞察模型需求与服务商趋势。",
   "translation": {
+    "Before rotating, allow both keys in OPS until all services use the new key.": "更换密钥前，请在 OPS 设置新旧密钥并存时间，并在旧密钥到期前更新所有服务。",
+    "Open OPS here. The gateway uses a separate service address.": "点击进入 OPS 管理后台。聚合平台通过专用地址连接，无需手动修改。",
+    "OPS console URL": "OPS 管理地址",
+    "Read the OPS model list with the saved key. No changes will be made.": "使用已保存的密钥读取 OPS 模型清单，不修改配置。",
+    "The new key is saved. Update the other services before the old key expires.": "新密钥已保存。请在旧密钥到期前，完成其他服务的密钥更新。",
     "Check the station ID.": "请核对接入标识，首位应为字母或数字。",
     "Check the station secret.": "请粘贴完整的接入密钥。",
     "Copy the one-time secret after issuing or rotating the station credential in OPS. Do not use a model API key or user token.": "在 OPS 点击「签发接入凭证」或「换新密钥」，复制仅显示一次的密钥。请勿填上游 API 密钥或用户令牌。",

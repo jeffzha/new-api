@@ -1,5 +1,10 @@
 {
   "translation": {
+    "Before rotating, allow both keys in OPS until all services use the new key.": "更換金鑰前，請在 OPS 設定新舊金鑰並存時間，並在舊金鑰到期前更新所有服務。",
+    "Open OPS here. The gateway uses a separate service address.": "點擊進入 OPS 管理後台。聚合平台使用專用位址連線，無需手動修改。",
+    "OPS console URL": "OPS 管理位址",
+    "Read the OPS model list with the saved key. No changes will be made.": "使用已儲存的金鑰讀取 OPS 模型清單，不修改設定。",
+    "The new key is saved. Update the other services before the old key expires.": "新金鑰已儲存。請在舊金鑰到期前更新其他服務的金鑰。",
     "Check the station ID.": "請核對接入識別碼，開頭須為字母或數字。",
     "Check the station secret.": "請貼上完整金鑰。",
     "Copy the one-time secret after issuing or rotating the station credential in OPS. Do not use a model API key or user token.": "在 OPS 簽發或更換憑證後複製僅顯示一次的金鑰。請勿使用上游金鑰或使用者權杖。",

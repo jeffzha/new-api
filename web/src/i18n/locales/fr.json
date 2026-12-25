@@ -1,5 +1,10 @@
 {
   "translation": {
+    "Before rotating, allow both keys in OPS until all services use the new key.": "Avant le changement, gardez les deux clés actives dans OPS jusqu’à la mise à jour de tous les services.",
+    "Open OPS here. The gateway uses a separate service address.": "Ouvrez la console OPS ici. La passerelle utilise une adresse de service distincte.",
+    "OPS console URL": "Adresse de la console OPS",
+    "Read the OPS model list with the saved key. No changes will be made.": "Lire la liste des modèles OPS avec la clé enregistrée, sans modification.",
+    "The new key is saved. Update the other services before the old key expires.": "Nouvelle clé enregistrée. Mettez à jour les autres services avant l’expiration de l’ancienne clé.",
     "Check the station ID.": "Vérifiez l’identifiant de la station.",
     "Check the station secret.": "Collez la clé complète.",
     "Copy the one-time secret after issuing or rotating the station credential in OPS. Do not use a model API key or user token.": "Copiez la clé affichée une seule fois à l’émission ou au renouvellement dans OPS. N’utilisez pas de clé de modèle ni de jeton utilisateur.",

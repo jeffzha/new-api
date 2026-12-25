@@ -1,5 +1,10 @@
 {
   "translation": {
+    "Before rotating, allow both keys in OPS until all services use the new key.": "Trước khi đổi, hãy cho phép cả hai khóa trong OPS cho đến khi mọi dịch vụ được cập nhật.",
+    "Open OPS here. The gateway uses a separate service address.": "Mở trang quản trị OPS tại đây. Cổng kết nối qua địa chỉ dịch vụ riêng.",
+    "OPS console URL": "Địa chỉ quản trị OPS",
+    "Read the OPS model list with the saved key. No changes will be made.": "Đọc danh sách mô hình OPS bằng khóa đã lưu, không thay đổi cấu hình.",
+    "The new key is saved. Update the other services before the old key expires.": "Đã lưu khóa mới. Hãy cập nhật các dịch vụ khác trước khi khóa cũ hết hạn.",
     "Check the station ID.": "Kiểm tra mã trạm.",
     "Check the station secret.": "Dán đầy đủ khóa.",
     "Copy the one-time secret after issuing or rotating the station credential in OPS. Do not use a model API key or user token.": "Sao chép khóa chỉ hiển thị một lần khi cấp hoặc đổi trong OPS. Không dùng khóa mô hình hoặc mã người dùng.",

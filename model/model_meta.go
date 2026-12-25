@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -333,6 +334,42 @@ func (mi *Model) Update() error {
 		return tx.Model(&Model{}).Where("id = ?", mi.Id).
 			Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "status", "sync_official", "name_rule", "updated_time").Updates(mi).Error
 	})
+}
+
+// FilterInventoryModels removes deleted exact names from OPS exports only. Channel-only
+// models are valid, and a newly registered model supersedes its old tombstone.
+func FilterInventoryModels(db *gorm.DB, lists []string) error {
+	names := []string{}
+	seen := map[string]bool{}
+	for _, list := range lists {
+		for raw := range strings.SplitSeq(list, ",") {
+			name := strings.TrimSpace(raw)
+			if name != "" && !seen[name] {
+				names = append(names, name)
+				seen[name] = true
+			}
+		}
+	}
+	deleted := map[string]bool{}
+	for batch := range slices.Chunk(names, 500) {
+		var records []Model
+		if err := db.Unscoped().Select("model_name", "deleted_at").Where("model_name IN ? AND (name_rule = ? OR name_rule IS NULL)", batch, NameRuleExact).Find(&records).Error; err != nil {
+			return err
+		}
+		for _, m := range records {
+			if _, ok := deleted[m.ModelName]; !ok || !m.DeletedAt.Valid {
+				deleted[m.ModelName] = m.DeletedAt.Valid
+			}
+		}
+	}
+	for i, list := range lists {
+		values := strings.Split(list, ",")
+		kept := slices.DeleteFunc(values, func(v string) bool { return deleted[strings.TrimSpace(v)] })
+		if len(kept) != len(values) {
+			lists[i] = strings.Join(kept, ",")
+		}
+	}
+	return nil
 }
 
 func (mi *Model) Delete() error {

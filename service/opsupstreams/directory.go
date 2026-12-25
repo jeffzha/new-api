@@ -82,6 +82,25 @@ func (s *Syncer) pushDirectory(ctx context.Context) error {
 					row["base_url"] = normalized
 				}
 			}
+			if source.name == "channels" {
+				lists := make([]string, len(rows))
+				for i, row := range rows {
+					if row["models"] == nil {
+						continue
+					}
+					var ok bool
+					lists[i], ok = row["models"].(string)
+					if !ok {
+						return errors.New("unexpected channel models type")
+					}
+				}
+				if err := model.FilterInventoryModels(tx, lists); err != nil {
+					return err
+				}
+				for i, row := range rows {
+					row["models"] = lists[i]
+				}
+			}
 			counts[source.name] = len(rows)
 			doc[source.name] = rows
 		}

@@ -240,6 +240,19 @@ func GetAllChannels(c *gin.Context) {
 		}
 	}
 
+	if c.Query("ops_inventory") == "1" {
+		lists := make([]string, len(channelData))
+		for i, ch := range channelData {
+			lists[i] = ch.Models
+		}
+		if err := model.FilterInventoryModels(model.DB.WithContext(c.Request.Context()), lists); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		for i, ch := range channelData {
+			ch.Models = lists[i]
+		}
+	}
 	for _, datum := range channelData {
 		clearChannelInfo(datum)
 	}

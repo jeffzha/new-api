@@ -135,6 +135,18 @@ func (s *Syncer) Discover(ctx context.Context) error {
 	if err := s.DB.WithContext(ctx).Select("id, type, base_url, models, status, priority").Find(&channels).Error; err != nil {
 		return err
 	}
+	if s.Config.Models {
+		names := make([]string, len(channels))
+		for i := range channels {
+			names[i] = channels[i].Models
+		}
+		if err := model.FilterInventoryModels(s.DB.WithContext(ctx), names); err != nil {
+			return err
+		}
+		for i := range channels {
+			channels[i].Models = names[i]
+		}
+	}
 	lists := map[int64][]modelItem{}
 	for _, channel := range channels {
 		raw := channel.GetBaseURL()

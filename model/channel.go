@@ -350,7 +350,11 @@ func (channel *Channel) GetAutoBan() bool {
 }
 
 func (channel *Channel) Save() error {
-	return DB.Save(channel).Error
+	err := DB.Save(channel).Error
+	if err == nil {
+		NotifyUpstreamMappingChange()
+	}
+	return err
 }
 
 // saveStatusState persists only the fields owned by the channel status flow.
@@ -367,7 +371,11 @@ func (channel *Channel) saveStatusState() error {
 	if channel.ChannelInfo.IsMultiKey {
 		updates["channel_info"] = channel.ChannelInfo
 	}
-	return DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	err := DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	if err == nil {
+		NotifyUpstreamMappingChange()
+	}
+	return err
 }
 
 func GetAllChannels(startIdx int, num int, selectAll bool, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
@@ -507,6 +515,7 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 	if err := tx.Commit().Error; err != nil {
 		return 0, err
 	}
+	NotifyUpstreamMappingChange()
 	return deletedCount, nil
 }
 
@@ -640,6 +649,7 @@ func (channel *Channel) Delete() error {
 	if err != nil {
 		return err
 	}
+	NotifyUpstreamMappingChange()
 	err = channel.DeleteAbilities()
 	return err
 }
@@ -913,6 +923,7 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 	if err != nil {
 		return err
 	}
+	NotifyUpstreamMappingChange()
 	if shouldReCreateAbilities {
 		channels, err := GetChannelsByTag(updatedTag, false, false)
 		if err == nil {
@@ -949,11 +960,17 @@ func updateChannelUsedQuota(id int, quota int) {
 
 func DeleteChannelByStatus(status int64) (int64, error) {
 	result := DB.Where("status = ?", status).Delete(&Channel{})
+	if result.Error == nil && result.RowsAffected > 0 {
+		NotifyUpstreamMappingChange()
+	}
 	return result.RowsAffected, result.Error
 }
 
 func DeleteDisabledChannel() (int64, error) {
 	result := DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
+	if result.Error == nil && result.RowsAffected > 0 {
+		NotifyUpstreamMappingChange()
+	}
 	return result.RowsAffected, result.Error
 }
 
@@ -1169,7 +1186,11 @@ func BatchSetChannelTag(ids []int, tag *string) error {
 	}
 
 	// 提交事务
-	return tx.Commit().Error
+	err = tx.Commit().Error
+	if err == nil {
+		NotifyUpstreamMappingChange()
+	}
+	return err
 }
 
 // CountAllChannels returns total channels in DB

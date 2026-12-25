@@ -441,6 +441,9 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 	if err != nil {
 		return ModelDeleteResult{}, err
 	}
+	if removePricing {
+		NotifyUpstreamMappingChange()
+	}
 	if result.UpdatedChannels > 0 {
 		InitChannelCache()
 	}

@@ -4,16 +4,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
-	"github.com/QuantumNous/new-api/service/opsclient"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/upstreammap"
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"github.com/QuantumNous/new-api/service/opspush"
 	"gorm.io/gorm"
 )
@@ -25,7 +29,9 @@ const directoryPath = "/api/v1/ingest/v1/model-inventory"
 func (s *Syncer) pushDirectory(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	doc := map[string][]map[string]any{}
+	captured := time.Now().UTC()
+	doc := map[string]any{}
+	counts := map[string]int{}
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, source := range []struct {
 			name   string
@@ -51,14 +57,21 @@ func (s *Syncer) pushDirectory(ctx context.Context) error {
 				}
 				if source.name == "channels" {
 					raw, _ := row["base_url"].(string)
+					if raw == "" {
+						kind, err := strconv.Atoi(fmt.Sprint(row["type"]))
+						if err == nil {
+							raw = constant.GetChannelBaseURL(kind)
+						}
+					}
 					normalized, _ := upstreammap.Normalize(raw)
 					row["base_url"] = normalized
 				}
 			}
+			counts[source.name] = len(rows)
 			doc[source.name] = rows
 		}
 		return nil
-	})
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return err
 	}
@@ -73,6 +86,13 @@ func (s *Syncer) pushDirectory(ctx context.Context) error {
 	hash := hex.EncodeToString(digest[:])
 	if hash == s.directoryHash {
 		return nil
+	}
+	// The manifest is signed but excluded from the change digest.
+	doc["complete"] = counts
+	doc["capturedAt"] = captured.Format(time.RFC3339Nano)
+	body, err = common.Marshal(doc)
+	if err != nil || len(body) > 1<<20 {
+		return errors.New("invalid inventory envelope")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.Config.URL+directoryPath, bytes.NewReader(body))
 	if err != nil {

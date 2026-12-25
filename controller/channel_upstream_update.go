@@ -520,7 +520,11 @@ func updateChannelUpstreamModelSettings(channel *model.Channel, settings dto.Cha
 	if updateModels {
 		updates["models"] = channel.Models
 	}
-	return model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	err := model.DB.Model(&model.Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+	if err == nil && updateModels {
+		model.NotifyUpstreamMappingChange()
+	}
+	return err
 }
 
 func checkAndPersistChannelUpstreamModelUpdates(

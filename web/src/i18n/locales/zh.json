@@ -12,6 +12,12 @@
   "signal.page.marketplace": "探索模型能力，对比调用价格，找到下一款适合你的模型。",
   "signal.page.rankings": "通过平台调用数据，洞察模型需求与服务商趋势。",
   "translation": {
+    "Edit OPS connection": "编辑 OPS 接入配置",
+    "Leave blank to keep the current key": "不更换密钥请留空",
+    "Model and call type entries, including off-sale and removed entries. Time of the last check.": "按模型和调用类型统计 OPS 清单条数，包括停用和已移除的记录。时间是上次核对清单的时间。",
+    "OPS price list lookup and the last check time. This is not the vendor publication date.": "是否从 OPS 读取官方标价。时间是聚合上次核对价表的时间，不是厂商调价时间。",
+    "This switch enables OPS fee queries. It does not confirm a payment.": "表示是否启用 OPS 费用查询。已启用不代表某笔订单已扣款。",
+    "Total distributors and users with an assignment or special price. Zero means no entries, not a discount rate. Time of the last check.": "启用的分销商数，加上已绑定分销商或有专属价的用户数。0 表示没有这类记录，不是打零折。时间是上次核对时间。",
     "Before rotating, allow both keys in OPS until all services use the new key.": "更换密钥前，请在 OPS 设置新旧密钥并存时间，并在旧密钥到期前更新所有服务。",
     "Open OPS here. The gateway uses a separate service address.": "点击进入 OPS 管理后台。聚合平台通过专用地址连接，无需手动修改。",
     "OPS console URL": "OPS 管理地址",

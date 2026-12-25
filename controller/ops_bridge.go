@@ -15,7 +15,6 @@ import (
 	"github.com/QuantumNous/new-api/service/opspricing"
 	"github.com/gin-gonic/gin"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -35,8 +34,11 @@ func RegisterOpsBridgeRoutes(group *gin.RouterGroup) {
 		// This address is only for the administrator's browser. Signing and
 		// security proofs remain bound to the station's actual service endpoint.
 		if station.Complete() {
-			raw := strings.TrimRight(os.Getenv("OPS_CONSOLE_URL"), "/")
-			if u, err := url.Parse(raw); err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && !strings.ContainsAny(raw, "#\\") {
+			raw := station.ConsoleURL
+			if raw == "" {
+				raw = strings.TrimRight(os.Getenv("OPS_CONSOLE_URL"), "/")
+			}
+			if opsclient.ValidConsoleURL(raw) {
 				connection["console_url"] = raw
 			}
 			deployed := opsclient.EnvironmentStation()
@@ -163,7 +165,11 @@ func saveOpsStation(c *gin.Context) {
 		c.AbortWithStatus(400)
 		return
 	}
-	binding, _ := common.Marshal(gin.H{"url": in.URL, "gateway": in.Gateway, "revision": in.Revision})
+	fields := gin.H{"url": in.URL, "gateway": in.Gateway, "revision": in.Revision}
+	if in.ConsoleURL != "" {
+		fields["console_url"] = in.ConsoleURL
+	}
+	binding, _ := common.Marshal(fields)
 	if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopeStationWrite, Context: binding}) == nil {
 		return
 	}

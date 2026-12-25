@@ -87,11 +87,19 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 	switch operation.Scope {
 	case VerificationScopeStationWrite:
 		var station struct {
-			URL      string `json:"url"`
-			Gateway  string `json:"gateway"`
-			Revision string `json:"revision"`
+			ConsoleURL string `json:"console_url,omitempty"`
+			URL        string `json:"url"`
+			Gateway    string `json:"gateway"`
+			Revision   string `json:"revision"`
 		}
-		if len(fields) != 3 || common.Unmarshal(operation.Context, &station) != nil || station.URL == "" || len(station.URL) > 512 || station.Gateway == "" || len(station.Gateway) > 160 || station.Revision == "" || len(station.Revision) > 64 {
+		if common.Unmarshal(operation.Context, &station) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		expected := 3
+		if station.ConsoleURL != "" {
+			expected++
+		}
+		if len(fields) != expected || len(station.ConsoleURL) > 512 || station.URL == "" || len(station.URL) > 512 || station.Gateway == "" || len(station.Gateway) > 160 || station.Revision == "" || len(station.Revision) > 64 {
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		normalized = station

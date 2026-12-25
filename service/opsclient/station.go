@@ -26,10 +26,11 @@ import (
 // The station is a routing and ledger identity. Only the signing key may
 // change once bound: switching identities requires a separate cursor migration.
 type Station struct {
-	URL      string `json:"url"`
-	Gateway  string `json:"gateway"`
-	Secret   string `json:"secret"`
-	Revision string `json:"revision"`
+	ConsoleURL string `json:"console_url,omitempty"`
+	URL        string `json:"url"`
+	Gateway    string `json:"gateway"`
+	Secret     string `json:"secret"`
+	Revision   string `json:"revision"`
 }
 
 var (
@@ -51,6 +52,12 @@ func CurrentStation() Station {
 		return *s
 	}
 	return EnvironmentStation()
+}
+
+// ConsoleURL is a browser link only. Never use it for signing or API requests.
+func ValidConsoleURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && len(raw) <= 512 && strings.HasPrefix(raw, "https://") && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && !strings.ContainsAny(raw, "#%\\") && (u.Path == "" || u.Path == "/test")
 }
 
 func (s Station) DisplayURL() string {
@@ -119,6 +126,9 @@ func stationCipher() (cipher.AEAD, error) {
 }
 
 func (s Station) validate(bound Station) error {
+	if s.ConsoleURL != "" && !ValidConsoleURL(s.ConsoleURL) {
+		return ErrStationInvalid
+	}
 	if (bound.URL != "" && s.URL != bound.URL) || (bound.Gateway != "" && s.Gateway != bound.Gateway) {
 		return ErrStationConflict
 	}
@@ -262,7 +272,15 @@ func SaveStation(ctx context.Context, s Station, check func(context.Context, Sta
 	s.URL = strings.TrimSuffix(strings.TrimSpace(s.URL), "/")
 	s.Gateway = strings.TrimSpace(s.Gateway)
 	s.Secret = strings.TrimSpace(s.Secret)
-	if err := s.validate(CurrentStation()); err != nil {
+	s.ConsoleURL = strings.TrimRight(strings.TrimSpace(s.ConsoleURL), "/")
+	currentView := CurrentStation()
+	if s.ConsoleURL == "" {
+		s.ConsoleURL = currentView.ConsoleURL
+	}
+	if s.Secret == "" && currentView.Complete() && s.ConsoleURL != "" && s.ConsoleURL != currentView.ConsoleURL {
+		s.Secret = currentView.Secret
+	}
+	if err := s.validate(currentView); err != nil {
 		return err
 	}
 	a, err := stationCipher()
@@ -285,7 +303,7 @@ func SaveStation(ctx context.Context, s Station, check func(context.Context, Sta
 	if err != nil {
 		return ErrStationStorage
 	}
-	if current.Revision != s.Revision || s.validate(current) != nil {
+	if current.Revision != s.Revision || current != currentView || s.validate(current) != nil {
 		return ErrStationConflict
 	}
 	if check(ctx, s) != nil || ctx.Err() != nil {

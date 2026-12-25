@@ -80,7 +80,13 @@ export async function bridgeAction(path: string): Promise<void> {
 }
 
 export async function saveStation(
-  station: { url: string; gateway: string; revision: string; secret: string },
+  station: {
+    console_url?: string
+    url: string
+    gateway: string
+    revision: string
+    secret: string
+  },
   proof: string
 ) {
   const response = await api.post<{ result: string }>(

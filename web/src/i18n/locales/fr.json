@@ -1,5 +1,11 @@
 {
   "translation": {
+    "Edit OPS connection": "Modifier la connexion OPS",
+    "Leave blank to keep the current key": "Laisser vide pour garder la clé",
+    "Model and call type entries, including off-sale and removed entries. Time of the last check.": "Entrées par modèle et type d’appel, y compris les entrées désactivées ou retirées. Heure du dernier contrôle.",
+    "OPS price list lookup and the last check time. This is not the vendor publication date.": "Lecture des tarifs OPS et heure du dernier contrôle, pas celle de publication du fournisseur.",
+    "This switch enables OPS fee queries. It does not confirm a payment.": "Active la consultation des frais OPS. Ne confirme aucun paiement.",
+    "Total distributors and users with an assignment or special price. Zero means no entries, not a discount rate. Time of the last check.": "Distributeurs actifs et utilisateurs rattachés ou avec tarif dédié. Zéro indique une liste vide, pas un taux. Heure du dernier contrôle.",
     "Before rotating, allow both keys in OPS until all services use the new key.": "Avant le changement, gardez les deux clés actives dans OPS jusqu’à la mise à jour de tous les services.",
     "Open OPS here. The gateway uses a separate service address.": "Ouvrez la console OPS ici. La passerelle utilise une adresse de service distincte.",
     "OPS console URL": "Adresse de la console OPS",

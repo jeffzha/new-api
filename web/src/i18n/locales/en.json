@@ -12,6 +12,12 @@
   "signal.page.marketplace": "Explore capabilities. Compare prices. Find your next model.",
   "signal.page.rankings": "Read the platform’s model demand and provider trends.",
   "translation": {
+    "Edit OPS connection": "Edit OPS connection",
+    "Leave blank to keep the current key": "Leave blank to keep the current key",
+    "Model and call type entries, including off-sale and removed entries. Time of the last check.": "Model and call type entries, including off-sale and removed entries. Time of the last check.",
+    "OPS price list lookup and the last check time. This is not the vendor publication date.": "OPS price list lookup and the last check time. This is not the vendor publication date.",
+    "This switch enables OPS fee queries. It does not confirm a payment.": "This switch enables OPS fee queries. It does not confirm a payment.",
+    "Total distributors and users with an assignment or special price. Zero means no entries, not a discount rate. Time of the last check.": "Total distributors and users with an assignment or special price. Zero means no entries, not a discount rate. Time of the last check.",
     "Before rotating, allow both keys in OPS until all services use the new key.": "Before rotating, allow both keys in OPS until all services use the new key.",
     "Open OPS here. The gateway uses a separate service address.": "Open OPS here. The gateway uses a separate service address.",
     "OPS console URL": "OPS console URL",

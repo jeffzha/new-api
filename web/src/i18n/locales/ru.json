@@ -1,5 +1,11 @@
 {
   "translation": {
+    "Edit OPS connection": "Изменить подключение OPS",
+    "Leave blank to keep the current key": "Оставьте пустым, чтобы сохранить ключ",
+    "Model and call type entries, including off-sale and removed entries. Time of the last check.": "Записи по модели и типу вызова, включая отключённые и удалённые. Время последней проверки.",
+    "OPS price list lookup and the last check time. This is not the vendor publication date.": "Чтение прайса OPS и время последней проверки, а не публикации поставщиком.",
+    "This switch enables OPS fee queries. It does not confirm a payment.": "Включает запрос расходов OPS. Не подтверждает оплату.",
+    "Total distributors and users with an assignment or special price. Zero means no entries, not a discount rate. Time of the last check.": "Активные дистрибьюторы и привязанные пользователи либо пользователи с особой ценой. Ноль означает пустой список, а не ставку. Время проверки.",
     "Before rotating, allow both keys in OPS until all services use the new key.": "Перед заменой разрешите в OPS оба ключа до обновления всех сервисов.",
     "Open OPS here. The gateway uses a separate service address.": "Откройте консоль OPS. Шлюз использует отдельный служебный адрес.",
     "OPS console URL": "Адрес консоли OPS",

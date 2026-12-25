@@ -160,6 +160,11 @@ it('shows the configured signed connection even when the legacy bridge is off', 
   const post = vi
     .spyOn(api, 'post')
     .mockResolvedValue({ data: { matches: true } })
+  expect(screen.queryByLabelText('OPS station secret')).toBeNull()
+  expect(screen.getByText('********')).toBeVisible()
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Edit OPS connection' })
+  )
   const input = screen.getByLabelText('OPS station secret')
   await userEvent.type(input, 'example-key')
   await userEvent.click(
@@ -217,6 +222,9 @@ it('connects an unconfigured station only after a scoped proof and clears the se
       : { data: { result: 'saved' } }
   )
   renderBridge()
+  await user.click(
+    await screen.findByRole('button', { name: 'Edit OPS connection' })
+  )
   await user.type(
     await screen.findByLabelText('OPS base URL'),
     'https://ops.example.org'
@@ -230,7 +238,7 @@ it('connects an unconfigured station only after a scoped proof and clears the se
   await user.type(code, '123456')
   await user.click(screen.getByRole('button', { name: 'Verify' }))
   expect(await screen.findByText('OPS connection saved')).toBeVisible()
-  expect(secret).toHaveValue('')
+  expect(screen.queryByRole('dialog')).toBeNull()
   expect(post).toHaveBeenCalledWith(
     '/api/ops-bridge/station',
     {
@@ -275,9 +283,10 @@ it('retains a bound station and cancels a key change without sending the secret'
   )
   const post = vi.spyOn(api, 'post')
   renderBridge()
-  expect(await screen.findByLabelText('OPS base URL')).toHaveAttribute(
-    'readonly'
+  await user.click(
+    await screen.findByRole('button', { name: 'Edit OPS connection' })
   )
+  expect(await screen.findByLabelText('OPS console URL')).toBeEnabled()
   expect(screen.getByLabelText('Station ID')).toHaveAttribute('readonly')
   const input = screen.getByLabelText('OPS station secret')
   expect(input).toHaveValue('')
@@ -322,10 +331,16 @@ it('shows the OPS console and tests the stored connection without sending a secr
   await user.click(button)
   expect(await screen.findByText('Connection failed')).toBeVisible()
   expect(screen.queryByText('Connection successful')).toBeNull()
+  const edit = screen.getByRole('button', { name: 'Edit OPS connection' })
+  await user.click(edit)
+  expect(screen.getByLabelText('OPS console URL')).toBeEnabled()
   const input = screen.getByLabelText('OPS station secret')
   await user.type(input, 'new-key')
   expect(screen.getByText(/Before rotating/)).toBeVisible()
-  await user.clear(input)
+  await user.keyboard('{Escape}')
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+  await user.click(edit)
+  expect(screen.getByLabelText('OPS station secret')).toHaveValue('')
   expect(screen.queryByText(/Before rotating/)).toBeNull()
 })
 it('keeps the rotation reminder visible when the saved key differs from the worker key', async () => {
@@ -343,4 +358,41 @@ it('keeps the rotation reminder visible when the saved key differs from the work
   })
   renderBridge()
   expect(await screen.findByText(/The new key is saved/)).toBeVisible()
+})
+
+it('explains receipt totals and distinguishes a successful empty discount list from an error', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      enabled: false,
+      connection: {
+        gateway: 'demo',
+        configured: true,
+        pricing: true,
+        fees: true,
+        snapshots: [
+          { kind: 'models', items: 13, checked: 100 },
+          { kind: 'discounts', items: 0, checked: 100 },
+        ],
+      },
+    },
+  })
+  renderBridge()
+  expect(
+    await screen.findByRole('button', { name: /Discounts.*0/ })
+  ).toBeVisible()
+  for (const [label, help] of [
+    ['Models', /off-sale/],
+    ['Discounts', /distributors and users/],
+    ['Fee lookup', /switch/],
+    ['Official prices', /price list/],
+  ] as const) {
+    const button = await screen.findByRole('button', {
+      name: new RegExp(`^${label}`),
+    })
+    await userEvent.tab()
+    button.focus()
+    expect(await screen.findByText(help)).toBeVisible()
+    button.blur()
+    await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull())
+  }
 })

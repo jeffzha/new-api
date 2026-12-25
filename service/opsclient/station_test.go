@@ -38,6 +38,21 @@ func TestStationActivationAndRotation(t *testing.T) {
 	t.Setenv("OPS_PUSH_URL", s.URL)
 	t.Setenv("OPS_PUSH_KEY_ID", s.Gateway)
 	t.Setenv("OPS_PUSH_SECRET", s.Secret)
+	edit := old
+	edit.Secret = ""
+	edit.ConsoleURL = "https://user@console.example.org"
+	require.ErrorIs(t, SaveStation(ctx, edit, ok), ErrStationInvalid)
+	edit.ConsoleURL = "https://console.example.org:8443"
+	require.NoError(t, SaveStation(ctx, edit, func(_ context.Context, proposed Station) error {
+		require.Equal(t, old.URL, proposed.URL)
+		require.Equal(t, old.Secret, proposed.Secret)
+		return nil
+	}))
+	activeStation.Store(nil)
+	require.NoError(t, RefreshStation())
+	old = CurrentStation()
+	require.Equal(t, edit.ConsoleURL, old.ConsoleURL)
+	require.Equal(t, s.Secret, old.Secret)
 	changed := old
 	changed.Gateway = "other"
 	require.ErrorIs(t, SaveStation(ctx, changed, ok), ErrStationConflict)

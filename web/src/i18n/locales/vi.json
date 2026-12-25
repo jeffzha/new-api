@@ -1,5 +1,11 @@
 {
   "translation": {
+    "Edit OPS connection": "Sửa kết nối OPS",
+    "Leave blank to keep the current key": "Để trống để giữ khóa hiện tại",
+    "Model and call type entries, including off-sale and removed entries. Time of the last check.": "Số mục theo mô hình và loại gọi, kể cả mục đã tắt hoặc gỡ. Giờ kiểm tra gần nhất.",
+    "OPS price list lookup and the last check time. This is not the vendor publication date.": "Trạng thái đọc bảng giá OPS và giờ kiểm tra gần nhất, không phải ngày nhà cung cấp công bố.",
+    "This switch enables OPS fee queries. It does not confirm a payment.": "Cho phép tra cứu phí OPS. Không xác nhận đã thanh toán.",
+    "Total distributors and users with an assignment or special price. Zero means no entries, not a discount rate. Time of the last check.": "Tổng nhà phân phối hoạt động và người dùng được liên kết hoặc có giá riêng. 0 là danh sách trống, không phải tỷ lệ. Giờ kiểm tra gần nhất.",
     "Before rotating, allow both keys in OPS until all services use the new key.": "Trước khi đổi, hãy cho phép cả hai khóa trong OPS cho đến khi mọi dịch vụ được cập nhật.",
     "Open OPS here. The gateway uses a separate service address.": "Mở trang quản trị OPS tại đây. Cổng kết nối qua địa chỉ dịch vụ riêng.",
     "OPS console URL": "Địa chỉ quản trị OPS",

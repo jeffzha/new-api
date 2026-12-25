@@ -1,3 +1,5 @@
+import { InformationCircleIcon } from '@hugeicons/core-free-icons'
+import { HugeiconsIcon } from '@hugeicons/react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Archive, Download, RefreshCw, Upload } from 'lucide-react'
 import { useState } from 'react'
@@ -10,6 +12,12 @@ import { LoadingState } from '@/components/loading-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import {
+  Tooltip,
+  TooltipTrigger,
+  TooltipContent,
+  TooltipProvider,
+} from '@/components/ui/tooltip'
 import { invalidateModelPricing } from '@/features/model-pricing/api'
 import { handleServerError } from '@/lib/handle-server-error'
 
@@ -29,42 +37,75 @@ function SignedConnection({
 }) {
   const { t } = useTranslation()
   const on = (enabled: boolean) => (enabled ? t('Enabled') : t('Disabled'))
+  const receipt = (kind: string) => {
+    const row = c.snapshots?.find((x) => x.kind === kind)
+    if (c.read_error || row?.failed) return t('Check the connection')
+    if (!row?.checked) return t('No sync receipt')
+    return `${row.items} · ${new Date(row.checked * 1000).toLocaleString()}`
+  }
+  const metrics = [
+    [
+      t('Official prices'),
+      [
+        c.price_stale ? t('Check the connection') : on(c.pricing),
+        c.price_checked && new Date(c.price_checked).toLocaleString(),
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      t(
+        'OPS price list lookup and the last check time. This is not the vendor publication date.'
+      ),
+    ],
+    [
+      t('Fee lookup'),
+      on(c.fees),
+      t('This switch enables OPS fee queries. It does not confirm a payment.'),
+    ],
+    [
+      t('Models'),
+      receipt('models'),
+      t(
+        'Model and call type entries, including off-sale and removed entries. Time of the last check.'
+      ),
+    ],
+    [
+      t('Discounts'),
+      receipt('discounts'),
+      t(
+        'Total distributors and users with an assignment or special price. Zero means no entries, not a discount rate. Time of the last check.'
+      ),
+    ],
+  ]
   return (
-    <div className='space-y-4 rounded-xl border p-5'>
-      <div className='flex flex-wrap items-center gap-3'>
-        <h3 className='font-semibold'>{t('TokenOps connection')}</h3>
-        <Badge variant='secondary'>
-          {c.configured
-            ? t('Station key configured')
-            : t('Ops connection disabled')}
-        </Badge>
-        <code className='break-all'>{c.gateway || '—'}</code>
-      </div>
-      <div className='grid gap-3 text-sm md:grid-cols-2'>
-        <div>
-          {t('Official prices')} ·{' '}
-          {c.price_stale ? t('Check the connection') : on(c.pricing)}{' '}
-          {c.price_checked && new Date(c.price_checked).toLocaleString()}
+    <div className='flex min-w-0 flex-col gap-4 rounded-xl border p-5'>
+      <StationForm key={c.revision} connection={c} />
+      <TooltipProvider>
+        <div className='grid gap-3 border-t pt-4 text-sm md:grid-cols-2'>
+          {metrics.map(([label, value, help]) => (
+            <Tooltip key={label}>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    className='h-auto min-w-0 justify-start gap-2 text-start whitespace-normal'
+                  />
+                }
+              >
+                <HugeiconsIcon
+                  icon={InformationCircleIcon}
+                  aria-hidden='true'
+                />
+                {label}
+                <span className='text-muted-foreground'> · {value}</span>
+              </TooltipTrigger>
+              <TooltipContent className='bg-popover text-popover-foreground max-w-72 border p-3 leading-relaxed shadow-md [&>svg]:hidden'>
+                {help}
+              </TooltipContent>
+            </Tooltip>
+          ))}
         </div>
-        <div>
-          {t('Fee lookup')} · {on(c.fees)}
-        </div>
-        {['models', 'discounts'].map((kind) => {
-          const row = c.snapshots?.find((x) => x.kind === kind)
-          let detail = t('No sync receipt')
-          if (c.read_error || row?.failed) {
-            detail = t('Check the connection')
-          } else if (row?.checked) {
-            detail = `${row.items} · ${new Date(row.checked * 1000).toLocaleString()}`
-          }
-          return (
-            <div key={kind}>
-              {kind === 'models' ? t('Models') : t('Discounts')} · {detail}
-            </div>
-          )
-        })}
-      </div>
-      <StationForm connection={c} />
+      </TooltipProvider>
     </div>
   )
 }

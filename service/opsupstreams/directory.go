@@ -56,14 +56,29 @@ func (s *Syncer) pushDirectory(ctx context.Context) error {
 					}
 				}
 				if source.name == "channels" {
-					raw, _ := row["base_url"].(string)
+					// GORM may scan a nullable channel URL into *string, even for a map.
+					var raw string
+					switch v := row["base_url"].(type) {
+					case *string:
+						if v != nil {
+							raw = *v
+						}
+					case string:
+						raw = v
+					case nil:
+					default:
+						return errors.New("unexpected channel URL type")
+					}
 					if raw == "" {
 						kind, err := strconv.Atoi(fmt.Sprint(row["type"]))
 						if err == nil {
 							raw = constant.GetChannelBaseURL(kind)
 						}
 					}
-					normalized, _ := upstreammap.Normalize(raw)
+					normalized, err := upstreammap.Normalize(raw)
+					if raw != "" && err != nil && fmt.Sprint(row["type"]) == "43" {
+						return errors.New("invalid custom DeepSeek URL")
+					}
 					row["base_url"] = normalized
 				}
 			}

@@ -107,7 +107,7 @@ func (c *Client) request(ctx context.Context, method, path string, body []byte, 
 	}
 	// /test is an external proxy prefix. OPS verifies the application path after
 	// stripping that configured prefix, including the original query string.
-	req.Header = Sign(c.KeyID, c.Secret, method, path, body, at)
+	req.Header = Sign(c.KeyID, SigningSecret(c.BaseURL, c.KeyID, c.Secret), method, path, body, at)
 	req.Header.Set("Accept-Encoding", "identity")
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"io"
 	"net/http"
 	"time"
@@ -77,7 +78,7 @@ func (s *Syncer) pushDirectory(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	req.Header = opspush.Sign(s.Config.KeyID, s.Config.Secret, http.MethodPost, directoryPath, body, time.Now())
+	req.Header = opspush.Sign(s.Config.KeyID, opsclient.StationSecret(s.Config.URL, s.Config.KeyID, s.Config.Secret), http.MethodPost, directoryPath, body, time.Now())
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.Client.Do(req)
 	if err != nil {

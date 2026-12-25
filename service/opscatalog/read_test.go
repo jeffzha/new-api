@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -144,4 +145,21 @@ func TestOnlyOneInstanceReads(t *testing.T) {
 	require.NoError(t, db.Model(&Snapshot{}).Where("1 = 1").Update("next_at", 0).Error)
 	other.Step(context.Background())
 	assert.Len(t, s.requests, 2, "the lease holder keeps the reads")
+}
+
+func TestCheckStationUsesProposedCredential(t *testing.T) {
+	const secret = "only-new-catalog-test-secret"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := opsclient.SignWithNonce("gw-test", secret, http.MethodGet, ModelsPath, nil, r.Header.Get("X-Timestamp"), r.Header.Get("X-Nonce"))
+		if r.Method != http.MethodGet || r.URL.RequestURI() != ModelsPath || r.Header.Get("X-Gateway-Id") != "gw-test" || r.Header.Get("X-Signature") != h.Get("X-Signature") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(modelsBody))
+	}))
+	defer server.Close()
+	s := opsclient.Station{URL: server.URL, Gateway: "gw-test", Secret: secret}
+	require.NoError(t, CheckStation(t.Context(), s))
+	s.Secret = "invalid-catalog-test-key"
+	require.ErrorIs(t, CheckStation(t.Context(), s), opsclient.ErrStationCheck)
 }

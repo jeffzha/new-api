@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"io"
 	"net/http"
 	"time"
@@ -134,7 +135,7 @@ func (p *Pusher) sendCommitted(parent context.Context, ids []int) error {
 	if err != nil {
 		return err
 	}
-	request.Header = Sign(p.Config.KeyID, p.Config.Secret, http.MethodPost, pushPath, body, p.Now())
+	request.Header = Sign(p.Config.KeyID, opsclient.StationSecret(p.Config.URL, p.Config.KeyID, p.Config.Secret), http.MethodPost, pushPath, body, p.Now())
 	request.Header.Set("Content-Type", "application/json")
 	response, err := p.Client.Do(request)
 	if err != nil {

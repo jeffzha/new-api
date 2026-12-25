@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"io"
 	"maps"
 	"math"
@@ -108,11 +109,13 @@ type Pusher struct {
 
 // StartConfigured starts the pusher when OPS_PUSH_URL is set.
 func StartConfigured(ctx context.Context) error {
-	base := strings.TrimRight(os.Getenv("OPS_PUSH_URL"), "/")
-	if base == "" {
+	station := opsclient.CurrentStation()
+	base := station.URL
+	if !station.Complete() {
+		opsclient.AwaitStation(ctx, StartConfigured)
 		return nil
 	}
-	config := Config{URL: base, KeyID: os.Getenv("OPS_PUSH_KEY_ID"), Secret: os.Getenv("OPS_PUSH_SECRET"), ReleaseOwner: os.Getenv("OPS_PUSH_RELEASE_OWNER")}
+	config := Config{URL: base, KeyID: station.Gateway, Secret: station.ReceiptBindingSecret(), ReleaseOwner: os.Getenv("OPS_PUSH_RELEASE_OWNER")}
 	if err := config.validate(); err != nil {
 		return err
 	}
@@ -134,6 +137,9 @@ func StartConfigured(ctx context.Context) error {
 		return errors.New("Ops push needs SQL log ids; ClickHouse logs are not supported")
 	}
 	pusher := New(model.DB, model.LOG_DB, config)
+	if tr := opsclient.StationTransport(base); tr != nil {
+		pusher.Client.Transport = tr
+	}
 	if err := pusher.Migrate(); err != nil {
 		return err
 	}
@@ -405,7 +411,7 @@ func (p *Pusher) send(state *State) time.Duration {
 		p.fail(state, err.Error())
 		return stalledWait
 	}
-	for name, values := range Sign(p.Config.KeyID, p.Config.Secret, http.MethodPost, pushPath, body, p.Now()) {
+	for name, values := range Sign(p.Config.KeyID, opsclient.StationSecret(p.Config.URL, p.Config.KeyID, p.Config.Secret), http.MethodPost, pushPath, body, p.Now()) {
 		request.Header[name] = values
 	}
 	request.Header.Set("Content-Type", "application/json")

@@ -7,7 +7,6 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StaticDataTable } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
-import { PasswordInput } from '@/components/password-input'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -16,12 +15,12 @@ import { handleServerError } from '@/lib/handle-server-error'
 
 import {
   type BridgeStatus,
-  verifyStationKey,
   applyImport,
   bridgeAction,
   getBridgeStatus,
   previewImport,
 } from './api'
+import { StationForm } from './station-form'
 
 function SignedConnection({
   connection: c,
@@ -29,15 +28,6 @@ function SignedConnection({
   connection: NonNullable<BridgeStatus['connection']>
 }) {
   const { t } = useTranslation()
-  const [result, setResult] = useState<
-    'checking' | 'match' | 'different' | 'error'
-  >()
-  const verification = {
-    checking: '',
-    match: t('Key matches'),
-    different: t('Key does not match'),
-    error: t('Check the connection'),
-  }
   const on = (enabled: boolean) => (enabled ? t('Enabled') : t('Disabled'))
   return (
     <div className='space-y-4 rounded-xl border p-5'>
@@ -48,7 +38,7 @@ function SignedConnection({
             ? t('Station key configured')
             : t('Ops connection disabled')}
         </Badge>
-        <code>{c.gateway || '—'}</code>
+        <code className='break-all'>{c.gateway || '—'}</code>
       </div>
       <div className='grid gap-3 text-sm md:grid-cols-2'>
         <div>
@@ -74,53 +64,7 @@ function SignedConnection({
           )
         })}
       </div>
-      <p className='text-muted-foreground text-sm'>
-        {t(
-          'Use OPS_PUSH_KEY_ID and OPS_PUSH_SECRET on the server. Verifying a key does not change the connection or wallet.'
-        )}
-      </p>
-      {c.configured && (
-        <form
-          className='flex flex-wrap items-center gap-2'
-          onSubmit={async (e) => {
-            e.preventDefault()
-            const form = e.currentTarget
-            const value = new FormData(form).get('secret')
-            form.reset()
-            if (typeof value !== 'string' || !value.trim()) return
-            setResult('checking')
-            try {
-              setResult(
-                (await verifyStationKey(value.trim())) ? 'match' : 'different'
-              )
-            } catch {
-              setResult('error')
-            }
-          }}
-        >
-          <PasswordInput
-            className='w-full max-w-sm'
-            name='secret'
-            aria-label={t('Station key')}
-            autoComplete='new-password'
-            required
-            placeholder={t('Station key')}
-            maxLength={512}
-            onChange={() => setResult(undefined)}
-            disabled={result === 'checking'}
-          />
-          <Button
-            type='submit'
-            variant='outline'
-            disabled={result === 'checking'}
-          >
-            {t('Verify station key')}
-          </Button>
-          <span role='status' className='text-sm'>
-            {result && verification[result]}
-          </span>
-        </form>
-      )}
+      <StationForm connection={c} />
     </div>
   )
 }
@@ -223,7 +167,7 @@ export function OpsBridgeSection() {
       className='flex min-w-0 flex-col gap-4'
       aria-label={t('TokenOps connection')}
     >
-      {status.data.connection?.configured && (
+      {status.data.connection && (
         <SignedConnection connection={status.data.connection} />
       )}
       <div className='flex flex-wrap items-center gap-2'>

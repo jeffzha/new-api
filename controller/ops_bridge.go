@@ -1,16 +1,22 @@
 package controller
 
 import (
+	"context"
 	"crypto/subtle"
+	"errors"
+	"fmt"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/opsbridge"
 	"github.com/QuantumNous/new-api/service/opscatalog"
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"github.com/QuantumNous/new-api/service/opspricing"
 	"github.com/gin-gonic/gin"
 	"net/http"
 	"os"
+	"time"
 )
 
 // RegisterOpsBridgeRoutes is mounted behind the existing Root authentication,
@@ -21,8 +27,9 @@ func RegisterOpsBridgeRoutes(group *gin.RouterGroup) {
 		if opsbridge.Default != nil {
 			status = opsbridge.Default.Status()
 		}
-		key := os.Getenv("OPS_PUSH_KEY_ID")
-		connection := gin.H{"gateway": key, "configured": key != "" && os.Getenv("OPS_PUSH_URL") != "" && os.Getenv("OPS_PUSH_SECRET") != "", "pricing": opspricing.Default != nil, "fees": os.Getenv("OPS_FEES_ENABLED") == "true"}
+		station := opsclient.CurrentStation()
+		key := station.Gateway
+		connection := gin.H{"gateway": key, "configured": station.Complete(), "url": station.DisplayURL(), "revision": station.Revision, "partial_rollout": os.Getenv("OPS_STATION_PARTIAL_ROLLOUT") == "true", "pricing": opspricing.Default != nil, "fees": os.Getenv("OPS_FEES_ENABLED") == "true"}
 		if opspricing.Default != nil {
 			price := opspricing.Default.Status()
 			connection["price_checked"] = price.CheckedAt
@@ -51,9 +58,10 @@ func RegisterOpsBridgeRoutes(group *gin.RouterGroup) {
 			c.AbortWithStatus(http.StatusBadRequest)
 			return
 		}
-		matches := subtle.ConstantTimeCompare([]byte(in.Secret), []byte(os.Getenv("OPS_PUSH_SECRET"))) == 1
+		matches := subtle.ConstantTimeCompare([]byte(in.Secret), []byte(opsclient.CurrentStation().Secret)) == 1
 		c.JSON(http.StatusOK, gin.H{"matches": matches})
 	})
+	group.POST("/station", saveOpsStation)
 	group.Use(func(c *gin.Context) {
 		if opsbridge.Default == nil {
 			c.AbortWithStatusJSON(409, gin.H{"error": "Ops bridge is disabled"})
@@ -122,4 +130,36 @@ func RegisterOpsBridgeRoutes(group *gin.RouterGroup) {
 		}
 		c.JSON(200, gin.H{"status": "queued", "models": count})
 	})
+}
+
+func saveOpsStation(c *gin.Context) {
+	if c.ContentType() != "application/json" || http.NewCrossOriginProtection().Check(c.Request) != nil {
+		c.AbortWithStatus(403)
+		return
+	}
+	var in opsclient.Station
+	if common.DecodeJsonStrict(http.MaxBytesReader(c.Writer, c.Request.Body, 4096), &in) != nil || in.Revision == "" || len(in.Revision) > 64 {
+		c.AbortWithStatus(400)
+		return
+	}
+	binding, _ := common.Marshal(gin.H{"url": in.URL, "gateway": in.Gateway, "revision": in.Revision})
+	if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopeStationWrite, Context: binding}) == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 9*time.Second)
+	defer cancel()
+	err := opsclient.SaveStation(ctx, in, opscatalog.CheckStation)
+	code := "saved"
+	switch {
+	case errors.Is(err, opsclient.ErrStationInvalid):
+		code = "invalid"
+	case errors.Is(err, opsclient.ErrStationConflict):
+		code = "conflict"
+	case errors.Is(err, opsclient.ErrStationCheck):
+		code = "check_failed"
+	case err != nil:
+		code = "storage"
+	}
+	common.SysLog(fmt.Sprintf("TokenOps station update by root %d: %s", c.GetInt("id"), code))
+	c.JSON(http.StatusOK, gin.H{"result": code})
 }

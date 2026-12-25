@@ -6,6 +6,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"log"
 	"net/http"
 	"os"
@@ -176,6 +177,11 @@ func main() {
 	}
 	commandWorkerCtx, stopAgencyCommandWorker := context.WithCancel(context.Background())
 	defer stopAgencyCommandWorker()
+	if err := opsclient.RefreshStation(); err != nil {
+		common.FatalLog("Cannot read encrypted TokenOps station")
+		return
+	}
+	go opsclient.WatchStation(commandWorkerCtx)
 	opsreserve.RecoverMidjourney = service.RecoverOPSMidjourney
 	opsreserve.RecoverUsage = service.RecoverOPSUsage
 	if err := opsreserve.Start(commandWorkerCtx); err != nil {

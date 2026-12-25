@@ -160,7 +160,7 @@ it('shows the configured signed connection even when the legacy bridge is off', 
   const post = vi
     .spyOn(api, 'post')
     .mockResolvedValue({ data: { matches: true } })
-  const input = screen.getByLabelText('Station key')
+  const input = screen.getByLabelText('OPS station secret')
   await userEvent.type(input, 'example-key')
   await userEvent.click(
     screen.getByRole('button', { name: 'Verify station key' })
@@ -173,4 +173,117 @@ it('shows the configured signed connection even when the legacy bridge is off', 
   expect(
     screen.queryByRole('button', { name: 'Preview official prices' })
   ).not.toBeInTheDocument()
+})
+it('connects an unconfigured station only after a scoped proof and clears the secret', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockImplementation(async (path) =>
+    path === '/api/verify/methods'
+      ? {
+          data: {
+            success: true,
+            data: {
+              scope: 'ops.station.write',
+              methods: [{ method: '2fa', available: true }],
+              oauth_providers: [],
+              password_encryption_enabled: false,
+            },
+          },
+        }
+      : {
+          data: {
+            enabled: false,
+            connection: {
+              url: '',
+              gateway: '',
+              configured: false,
+              revision: 'environment',
+            },
+          },
+        }
+  )
+  const post = vi.spyOn(api, 'post').mockImplementation(async (path) =>
+    path === '/api/verify'
+      ? {
+          data: {
+            success: true,
+            data: {
+              proof_token: 'local-proof',
+              scope: 'ops.station.write',
+              method: '2fa',
+              expires_at: Math.floor(Date.now() / 1000) + 90,
+            },
+          },
+        }
+      : { data: { result: 'saved' } }
+  )
+  renderBridge()
+  await user.type(
+    await screen.findByLabelText('OPS base URL'),
+    'https://ops.example.org'
+  )
+  await user.type(screen.getByLabelText('Station ID'), 'demo-one')
+  const secret = screen.getByLabelText('OPS station secret')
+  await user.type(secret, 'station-only-test-secret')
+  await user.click(screen.getByRole('button', { name: 'Verify and save' }))
+  const code = await screen.findByLabelText('Authenticator code or backup code')
+  expect(post).not.toHaveBeenCalled()
+  await user.type(code, '123456')
+  await user.click(screen.getByRole('button', { name: 'Verify' }))
+  expect(await screen.findByText('OPS connection saved')).toBeVisible()
+  expect(secret).toHaveValue('')
+  expect(post).toHaveBeenCalledWith(
+    '/api/ops-bridge/station',
+    {
+      url: 'https://ops.example.org',
+      gateway: 'demo-one',
+      revision: 'environment',
+      secret: 'station-only-test-secret',
+    },
+    expect.objectContaining({
+      headers: { 'X-Security-Proof': 'local-proof' },
+      skipAuthRefresh: true,
+    })
+  )
+})
+
+it('retains a bound station and cancels a key change without sending the secret', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'get').mockImplementation(async (path) =>
+    path === '/api/verify/methods'
+      ? {
+          data: {
+            success: true,
+            data: {
+              scope: 'ops.station.write',
+              methods: [{ method: '2fa', available: true }],
+              oauth_providers: [],
+              password_encryption_enabled: false,
+            },
+          },
+        }
+      : {
+          data: {
+            enabled: false,
+            connection: {
+              url: 'https://ops.example.org',
+              gateway: 'demo-one',
+              configured: true,
+              revision: 'one',
+            },
+          },
+        }
+  )
+  const post = vi.spyOn(api, 'post')
+  renderBridge()
+  expect(await screen.findByLabelText('OPS base URL')).toHaveAttribute(
+    'readonly'
+  )
+  expect(screen.getByLabelText('Station ID')).toHaveAttribute('readonly')
+  const input = screen.getByLabelText('OPS station secret')
+  expect(input).toHaveValue('')
+  await user.type(input, 'new-key-for-local-test')
+  await user.click(screen.getByRole('button', { name: 'Verify and save' }))
+  await user.click(await screen.findByRole('button', { name: 'Cancel' }))
+  await waitFor(() => expect(input).toHaveValue(''))
+  expect(post).not.toHaveBeenCalled()
 })

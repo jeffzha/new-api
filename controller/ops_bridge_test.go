@@ -40,3 +40,17 @@ func TestOpsBridgeSignedStatusAndKeyCheck(t *testing.T) {
 		assert.NotContains(t, w.Body.String(), "wrong-value")
 	}
 }
+
+func TestOpsStationRejectsUnverifiedChanges(t *testing.T) {
+	r := gin.New()
+	RegisterOpsBridgeRoutes(r.Group("/api/ops-bridge"))
+	for _, site := range []string{"same-origin", "cross-site"} {
+		req := httptest.NewRequest(http.MethodPost, "/api/ops-bridge/station", strings.NewReader(`{"url":"https://ops.example.org","gateway":"demo","secret":"local-secret-never-echoed","revision":"environment"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", site)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		require.Equal(t, 403, w.Code)
+		assert.NotContains(t, w.Body.String(), "local-secret-never-echoed")
+	}
+}

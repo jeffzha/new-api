@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"io"
 	"net/http"
 	"net/url"
@@ -82,11 +83,19 @@ func StartConfigured(ctx context.Context) error {
 	if os.Getenv("OPS_CATALOG_SYNC_ENABLED") != "true" {
 		return nil
 	}
-	config := Config{URL: strings.TrimRight(os.Getenv("OPS_PUSH_URL"), "/"), KeyID: os.Getenv("OPS_PUSH_KEY_ID"), Secret: os.Getenv("OPS_PUSH_SECRET")}
+	station := opsclient.CurrentStation()
+	if !station.Complete() {
+		opsclient.AwaitStation(ctx, StartConfigured)
+		return nil
+	}
+	config := Config{URL: station.URL, KeyID: station.Gateway, Secret: station.Secret}
 	if err := (opspush.Config{URL: config.URL, KeyID: config.KeyID, Secret: config.Secret}).Validate(); err != nil {
 		return errors.New("OPS_CATALOG_SYNC_ENABLED needs a valid Ops push configuration: " + err.Error())
 	}
 	reader := New(model.DB, config)
+	if tr := opsclient.StationTransport(config.URL); tr != nil {
+		reader.Client.Transport = tr
+	}
 	if err := reader.Migrate(); err != nil {
 		return err
 	}
@@ -170,7 +179,7 @@ func (r *Reader) read(ctx context.Context, snapshot *Snapshot, path string, ever
 		r.failed(snapshot, 0, "request: "+err.Error(), every, 0)
 		return
 	}
-	for name, values := range opspush.Sign(r.Config.KeyID, r.Config.Secret, http.MethodGet, target, nil, now) {
+	for name, values := range opspush.Sign(r.Config.KeyID, opsclient.StationSecret(r.Config.URL, r.Config.KeyID, r.Config.Secret), http.MethodGet, target, nil, now) {
 		request.Header[name] = values
 	}
 	if snapshot.Version != "" {
@@ -322,4 +331,32 @@ func Current(db *gorm.DB) ([]Snapshot, error) {
 	}
 	err := db.Omit("body").Order("kind").Find(&rows).Error
 	return rows, err
+}
+
+// Probe with the proposed secret, never the currently active signing override.
+func CheckStation(ctx context.Context, s opsclient.Station) error {
+	client := opsclient.New(s.URL, s.Gateway, s.Secret, 7*time.Second).HTTP
+	if tr := opsclient.StationTransport(s.URL); tr != nil {
+		client.Transport = tr
+	}
+	defer client.CloseIdleConnections()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL+ModelsPath, nil)
+	if err != nil {
+		return err
+	}
+	req.Header = opsclient.Sign(s.Gateway, s.Secret, http.MethodGet, ModelsPath, nil, time.Now())
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return opsclient.ErrStationCheck
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil || len(raw) > maxBody {
+		return opsclient.ErrStationCheck
+	}
+	_, _, _, _, err = validate(KindModels, raw)
+	return err
 }

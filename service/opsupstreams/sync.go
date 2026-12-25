@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"io"
 	"net/http"
 	"net/url"
@@ -37,9 +38,9 @@ func (c Config) Target() string { return upstreammap.Target(c.URL, c.KeyID) }
 func Configured() Config {
 	base := strings.TrimRight(os.Getenv("OPS_UPSTREAM_URL"), "/")
 	if base == "" {
-		base = strings.TrimRight(os.Getenv("OPS_PUSH_URL"), "/")
+		base = opsclient.CurrentStation().URL
 	}
-	return Config{URL: base, KeyID: os.Getenv("OPS_PUSH_KEY_ID"), Secret: os.Getenv("OPS_PUSH_SECRET"), Enabled: os.Getenv("OPS_UPSTREAM_SYNC_ENABLED") == "true",
+	return Config{URL: base, KeyID: opsclient.CurrentStation().Gateway, Secret: opsclient.CurrentStation().Secret, Enabled: os.Getenv("OPS_UPSTREAM_SYNC_ENABLED") == "true",
 		Models: os.Getenv("OPS_UPSTREAM_MODELS_ENABLED") == "true", Inventory: os.Getenv("OPS_MODEL_INVENTORY_PUSH_ENABLED") == "true"}
 }
 
@@ -72,6 +73,10 @@ func New(db *gorm.DB, c Config) *Syncer {
 func Start(ctx context.Context) error {
 	c := Configured()
 	if c.Enabled || c.Inventory {
+		if !opsclient.CurrentStation().Complete() {
+			opsclient.AwaitStation(ctx, Start)
+			return nil
+		}
 		if pushURL := strings.TrimRight(os.Getenv("OPS_PUSH_URL"), "/"); pushURL != "" && pushURL != c.URL {
 			return errors.New("upstream registration and usage push must use the same OPS service")
 		}
@@ -81,6 +86,9 @@ func Start(ctx context.Context) error {
 		}
 	}
 	s := New(model.DB, c)
+	if tr := opsclient.StationTransport(c.URL); tr != nil {
+		s.Client.Transport = tr
+	}
 	go s.Run(ctx)
 	return nil
 }
@@ -262,7 +270,7 @@ func (s *Syncer) register(ctx context.Context, binding upstreammap.Binding) erro
 	if err != nil {
 		return err
 	}
-	for k, v := range opspush.Sign(s.Config.KeyID, s.Config.Secret, http.MethodPost, Path, body, time.Now()) {
+	for k, v := range opspush.Sign(s.Config.KeyID, opsclient.StationSecret(s.Config.URL, s.Config.KeyID, s.Config.Secret), http.MethodPost, Path, body, time.Now()) {
 		request.Header[k] = v
 	}
 	request.Header.Set("Content-Type", "application/json")

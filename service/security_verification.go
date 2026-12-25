@@ -20,6 +20,7 @@ const (
 	VerificationMethodPassword            = "password"
 	VerificationMethodOAuth               = "oauth"
 	VerificationMethodSession             = "session"
+	VerificationScopeStationWrite         = "ops.station.write"
 	VerificationScopeChannelKeyRead       = "channel.key.read"
 	VerificationScopePasskeyRegister      = "passkey.register"
 	VerificationScopePasskeyDelete        = "passkey.delete"
@@ -84,6 +85,16 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 	}
 	var normalized any
 	switch operation.Scope {
+	case VerificationScopeStationWrite:
+		var station struct {
+			URL      string `json:"url"`
+			Gateway  string `json:"gateway"`
+			Revision string `json:"revision"`
+		}
+		if len(fields) != 3 || common.Unmarshal(operation.Context, &station) != nil || station.URL == "" || len(station.URL) > 512 || station.Gateway == "" || len(station.Gateway) > 160 || station.Revision == "" || len(station.Revision) > 64 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = station
 	case VerificationScopeChannelKeyRead:
 		var context ChannelKeyReadContext
 		if len(fields) != 1 || common.Unmarshal(fields["channel_id"], &context.ChannelID) != nil || context.ChannelID <= 0 {
@@ -189,7 +200,7 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		}
 	case VerificationScopePasskeyRegister, VerificationScopeTwoFASetup,
 		VerificationScopeAccessTokenGenerate, VerificationScopeAccessTokenRevoke,
-		VerificationScopeMCPAccessManage,
+		VerificationScopeStationWrite, VerificationScopeMCPAccessManage,
 		VerificationScopeAccountBind, VerificationScopeAccountUnbind,
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete:
 		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
@@ -236,7 +247,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	if state.Status != common.UserStatusEnabled || state.AuthVersion != identity.UserAuthVersion {
 		return nil, ErrAuthTokenInvalid
 	}
-	if scope == VerificationScopeChannelKeyRead && state.Role != common.RoleRootUser {
+	if (scope == VerificationScopeChannelKeyRead || scope == VerificationScopeStationWrite) && state.Role != common.RoleRootUser {
 		return nil, ErrVerificationForbidden
 	}
 	methods, err := securityVerificationPolicy(scope, *state)
@@ -247,7 +258,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	for i := range methods {
 		if methods[i].Method == VerificationMethodPassword && !common.PasswordLoginEnabled {
 			switch scope {
-			case VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete:
+			case VerificationScopeStationWrite, VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete:
 				methods[i].Available, methods[i].Reason = false, "Password authentication is disabled."
 			}
 		}

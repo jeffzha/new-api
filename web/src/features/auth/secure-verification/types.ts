@@ -40,8 +40,13 @@ export type SecurityProofScope =
   | 'account.delete'
   | 'workbench.admin.step_up'
   | 'mcp.access.manage'
+  | 'ops.station.write'
 
 export type VerificationOperation =
+  | {
+      scope: 'ops.station.write'
+      context: { url: string; gateway: string; revision: string }
+    }
   | { scope: 'channel.key.read'; context: { channel_id: number } }
   | {
       scope: 'account.binding.bind'
@@ -51,7 +56,10 @@ export type VerificationOperation =
   | {
       scope: Exclude<
         SecurityProofScope,
-        'channel.key.read' | 'account.binding.bind' | 'account.binding.unbind'
+        | 'ops.station.write'
+        | 'channel.key.read'
+        | 'account.binding.bind'
+        | 'account.binding.unbind'
       >
       context?: Record<string, never>
     }

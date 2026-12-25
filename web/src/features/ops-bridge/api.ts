@@ -19,6 +19,9 @@ export async function verifyStationKey(secret: string): Promise<boolean> {
 
 export type BridgeStatus = {
   connection?: {
+    url?: string
+    revision?: string
+    partial_rollout?: boolean
     gateway: string
     configured: boolean
     pricing: boolean
@@ -72,4 +75,21 @@ export async function applyImport(
 
 export async function bridgeAction(path: string): Promise<void> {
   await api.post(`/api/ops-bridge/${path}`)
+}
+
+export async function saveStation(
+  station: { url: string; gateway: string; revision: string; secret: string },
+  proof: string
+) {
+  const response = await api.post<{ result: string }>(
+    '/api/ops-bridge/station',
+    station,
+    {
+      headers: { 'X-Security-Proof': proof },
+      skipAuthRefresh: true,
+      skipBusinessError: true,
+      skipErrorHandler: true,
+    }
+  )
+  return response.data.result
 }

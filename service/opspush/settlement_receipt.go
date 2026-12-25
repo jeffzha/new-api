@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"io"
 	"net/http"
 	"time"
@@ -78,7 +79,7 @@ func (p *Pusher) sendSettlementReceipt(task model.SystemTask, cursor int64) erro
 	if err != nil {
 		return err
 	}
-	req.Header = Sign(p.Config.KeyID, p.Config.Secret, http.MethodPost, pushPath, body, p.Now())
+	req.Header = Sign(p.Config.KeyID, opsclient.StationSecret(p.Config.URL, p.Config.KeyID, p.Config.Secret), http.MethodPost, pushPath, body, p.Now())
 	req.Header.Set("Content-Type", "application/json")
 	res, err := p.Client.Do(req)
 	if err != nil {

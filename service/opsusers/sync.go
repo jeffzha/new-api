@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"io"
 	"math"
 	"net/http"
@@ -100,8 +101,13 @@ func StartConfigured(ctx context.Context) error {
 	if os.Getenv("OPS_USER_SYNC_ENABLED") != "true" {
 		return nil
 	}
-	config := Config{URL: strings.TrimRight(os.Getenv("OPS_PUSH_URL"), "/"), KeyID: os.Getenv("OPS_PUSH_KEY_ID"),
-		Secret: os.Getenv("OPS_PUSH_SECRET"), Resend: strings.TrimSpace(os.Getenv("OPS_USER_SYNC_RESEND"))}
+	station := opsclient.CurrentStation()
+	if !station.Complete() {
+		opsclient.AwaitStation(ctx, StartConfigured)
+		return nil
+	}
+	config := Config{URL: station.URL, KeyID: station.Gateway,
+		Secret: station.Secret, Resend: strings.TrimSpace(os.Getenv("OPS_USER_SYNC_RESEND"))}
 	if err := (opspush.Config{URL: config.URL, KeyID: config.KeyID, Secret: config.Secret}).Validate(); err != nil {
 		return errors.New("OPS_USER_SYNC_ENABLED needs a valid Ops push configuration: " + err.Error())
 	}
@@ -109,6 +115,9 @@ func StartConfigured(ctx context.Context) error {
 		return errors.New("OPS_USER_SYNC_RESEND must be at most 64 characters")
 	}
 	syncer := New(model.DB, config)
+	if tr := opsclient.StationTransport(config.URL); tr != nil {
+		syncer.Client.Transport = tr
+	}
 	if err := syncer.Migrate(); err != nil {
 		return err
 	}
@@ -478,7 +487,7 @@ func (s *Syncer) send(state *State) time.Duration {
 		s.fail(state, err.Error())
 		return stalledWait
 	}
-	for name, values := range opspush.Sign(s.Config.KeyID, s.Config.Secret, http.MethodPost, Path, body, s.Now()) {
+	for name, values := range opspush.Sign(s.Config.KeyID, opsclient.StationSecret(s.Config.URL, s.Config.KeyID, s.Config.Secret), http.MethodPost, Path, body, s.Now()) {
 		request.Header[name] = values
 	}
 	request.Header.Set("Content-Type", "application/json")

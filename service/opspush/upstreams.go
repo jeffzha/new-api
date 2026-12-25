@@ -3,6 +3,7 @@ package opspush
 import (
 	"encoding/json"
 	"errors"
+	"github.com/QuantumNous/new-api/service/opsclient"
 	"os"
 
 	"github.com/QuantumNous/new-api/common"
@@ -16,7 +17,8 @@ var ErrUpstreamPending = errors.New("upstream registration pending")
 // AttachUpstream applies the same execution-address contract to durable
 // reservation outboxes as to ordinary committed usage logs.
 func AttachUpstream(db *gorm.DB, log *model.Log, event map[string]any) error {
-	p := &Pusher{DB: db, Config: Config{URL: os.Getenv("OPS_PUSH_URL"), KeyID: os.Getenv("OPS_PUSH_KEY_ID"), Spec: SpecV11}}
+	station := opsclient.CurrentStation()
+	p := &Pusher{DB: db, Config: Config{URL: station.URL, KeyID: station.Gateway, Spec: SpecV11}}
 	return p.attachUpstream(log, event)
 }
 

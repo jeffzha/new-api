@@ -36,7 +36,7 @@ export function usePricingData(enabled = true, preferListPrices = false) {
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['pricing', userId],
     queryFn: async () => requireServerSuccess(await getPricing()),
-    staleTime: 5 * 60 * 1000,
+    staleTime: preferListPrices ? 60_000 : 5 * 60 * 1000,
     enabled,
   })
 
@@ -101,9 +101,9 @@ export function usePricingData(enabled = true, preferListPrices = false) {
         vendor_description: vendor?.description,
         enable_groups: local.enable_groups,
         sales_bps: listPricing && !agencyPricing ? undefined : local.sales_bps,
-        retail_bps: listPricing && !canCompare ? local.retail_bps : undefined,
+        retail_bps: listPricing ? local.retail_bps : undefined,
         retail_group_ratio:
-          listPricing && !canCompare && local.retail_bps != null
+          listPricing && local.retail_bps != null
             ? effectiveData.retail_group_ratio
             : undefined,
         group_ratio: groupRatio,
@@ -115,7 +115,6 @@ export function usePricingData(enabled = true, preferListPrices = false) {
     groupRatio,
     listPricing,
     agencyPricing,
-    canCompare,
     usdExchangeRate,
   ])
 

@@ -71,16 +71,19 @@ function pricingHookWrapper(props: PropsWithChildren) {
 describe('viewer-scoped customer price loading', () => {
   it.each([
     { role: 1, sales: undefined, amount: '$10' },
+    { role: 100, sales: undefined, retail: 9000, amount: '$9' },
+    { role: 1, sales: undefined, retail: 9000, amount: '$9' },
     { role: 100, sales: 8000, amount: '$10' },
     { role: 1, sales: 8000, amount: '$8' },
     { role: 1, sales: 12500, amount: '$12.5' },
   ])(
     'uses the same OPS video base for role $role with sales $sales',
-    ({ role, sales, amount }) => {
+    ({ role, sales, retail, amount }) => {
       const client = new QueryClient()
       clients.push(client)
       const response = pricingResponse(sales)
       const local = response.data[0]
+      local.retail_bps = retail
       response.list_price_data = [
         {
           ...local,
@@ -260,49 +263,52 @@ describe('viewer-scoped customer price loading', () => {
     }
   )
 
-  it('shows a published retail price without labeling a direct customer as an agency customer', () => {
-    const client = new QueryClient()
-    clients.push(client)
-    const response = pricingResponse()
-    response.data[0].retail_bps = 8800
-    response.data[0].enable_groups = ['default', 'partner', 'trial']
-    response.retail_group_ratio = { partner: 0.95, trial: 0 }
-    response.list_price_data = [
-      {
-        ...response.data[0],
-        list_price: {
-          source: 'ops',
-          comparison: 'review',
-          local: response.data[0],
-          display_rows: [{ when: {}, prices: { input_per_million: '73' } }],
+  it.each([1, 100])(
+    'shows direct retail separately from the OPS base for role %i',
+    (role) => {
+      const client = new QueryClient()
+      clients.push(client)
+      const response = pricingResponse()
+      response.data[0].retail_bps = 8800
+      response.data[0].enable_groups = ['default', 'partner', 'trial']
+      response.retail_group_ratio = { partner: 0.95, trial: 0 }
+      response.list_price_data = [
+        {
+          ...response.data[0],
+          list_price: {
+            source: 'ops',
+            comparison: 'review',
+            local: response.data[0],
+            display_rows: [{ when: {}, prices: { input_per_million: '73' } }],
+          },
         },
-      },
-    ]
-    useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role: 1 })
-    client.setQueryData(['pricing', 1], response)
-    client.setQueryData(['status'], { price: 1, usd_exchange_rate: 7.3 })
-    const hook = renderHook(() => usePricingData(false, true), {
-      wrapper: pricingHookWrapper,
-    })
-    expect(hook.result.current.agencyPricing).toBe(false)
-    for (const [group, expected] of [
-      ['default', '$8.8'],
-      ['partner', '$9.5'],
-      ['trial', '$0'],
-    ]) {
-      const table = render(
-        <PricingTable
-          models={filterByGroup(hook.result.current.models, group)}
-          selectedGroup={group}
-          usdExchangeRate={7.3}
-        />,
-        { wrapper: pricingHookWrapper }
-      )
-      expect(within(table.container).getByText(expected)).toBeVisible()
-      table.unmount()
+      ]
+      useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role })
+      client.setQueryData(['pricing', 1], response)
+      client.setQueryData(['status'], { price: 1, usd_exchange_rate: 7.3 })
+      const hook = renderHook(() => usePricingData(false, true), {
+        wrapper: pricingHookWrapper,
+      })
+      expect(hook.result.current.agencyPricing).toBe(false)
+      for (const [group, expected] of [
+        ['default', '$8.8'],
+        ['partner', '$9.5'],
+        ['trial', '$0'],
+      ]) {
+        const table = render(
+          <PricingTable
+            models={filterByGroup(hook.result.current.models, group)}
+            selectedGroup={group}
+            usdExchangeRate={7.3}
+          />,
+          { wrapper: pricingHookWrapper }
+        )
+        expect(within(table.container).getByText(expected)).toBeVisible()
+        table.unmount()
+      }
+      hook.unmount()
     }
-    hook.unmount()
-  })
+  )
 
   it('matches OPS prices to the customer by model, preserving local fallback and editor prices', async () => {
     const client = new QueryClient({

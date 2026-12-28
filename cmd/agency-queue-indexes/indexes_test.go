@@ -128,6 +128,18 @@ func TestOnlineQueueIndexLifecycle(t *testing.T) {
 	check.Expected = "active"
 	require.NoError(t, execute(ctx, c, &check, "", ""))
 	require.True(t, check.Verified.ActiveOnly)
+	observed := report{Database: dbname, Expected: "active", operation: operation{Action: "retire", Lane: "due"}, Observer: "/run/agency-queue-test/permit"}
+	evidence := strings.Repeat("a", 64)
+	require.Error(t, execute(ctx, c, &observed, "", evidence))
+	observed.RebuildEvidence = evidence
+	require.Error(t, execute(ctx, c, &observed, "", evidence))
+	observed.RebuildEvidence = strings.Repeat("b", 64)
+	require.NoError(t, execute(ctx, c, &observed, "", evidence))
+	hash := observed.PlanHash
+	observed.RebuildEvidence = strings.Repeat("c", 64)
+	require.Error(t, execute(ctx, c, &observed, hash, evidence))
+	require.NotEqual(t, hash, observed.PlanHash)
+	require.Equal(t, check.Verified.identity(), get().identity())
 	apply(rollback)
 	require.Equal(t, full.identity(), get().identity())
 	apply(promote)
@@ -162,6 +174,10 @@ func TestColdScanBudget(t *testing.T) {
 	large.observedWindow()
 	require.False(t, large.NoHeadroom)
 	require.EqualValues(t, 474, large.TimeoutSeconds)
+	plan := report{operation: operation{Action: "retire"}, Scan: &large, Observer: "/run/agency-queue-test/permit"}
+	require.Equal(t, 120*time.Second, plan.statementBudget())
+	plan.Action = "prepare-rollback"
+	require.Equal(t, 474*time.Second, plan.statementBudget())
 	over := estimateScan(25 << 30)
 	over.observedWindow()
 	require.True(t, over.NoHeadroom)

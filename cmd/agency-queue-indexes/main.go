@@ -61,7 +61,7 @@ func (s *scanEstimate) observedWindow() {
 }
 
 func (r *report) statementBudget() time.Duration {
-	if r.Observer != "" && r.Scan != nil {
+	if r.Observer != "" && r.Scan != nil && (r.Action == "prepare" || r.Action == "prepare-rollback") {
 		return time.Duration(r.Scan.TimeoutSeconds) * time.Second
 	}
 	return buildTimeout
@@ -87,27 +87,28 @@ func (r *report) checkObserver(now time.Time) error {
 
 type report struct {
 	operation
-	Site       string        `json:"site"`
-	Database   string        `json:"database"`
-	Expected   string        `json:"expectedLive"`
-	Revision   string        `json:"revision"`
-	Executable string        `json:"toolSha256"`
-	Registry   string        `json:"definitionsSha256"`
-	At         time.Time     `json:"at"`
-	Before     layout        `json:"before"`
-	Verified   layout        `json:"verified"`
-	Plan       []string      `json:"planned"`
-	Skipped    []string      `json:"skipped"`
-	Changed    []string      `json:"changed"`
-	PlanHash   string        `json:"planHash"`
-	Evidence   string        `json:"evidenceSha256,omitempty"`
-	Stage      string        `json:"stage"`
-	Applied    bool          `json:"applied"`
-	Ready      bool          `json:"ready"`
-	PeakCPU    float64       `json:"peakHostCPU"`
-	PeakDisk   float64       `json:"peakDisk"`
-	Scan       *scanEstimate `json:"scanEstimate,omitempty"`
-	Observer   string        `json:"observerPermit,omitempty"`
+	Site            string        `json:"site"`
+	Database        string        `json:"database"`
+	Expected        string        `json:"expectedLive"`
+	Revision        string        `json:"revision"`
+	Executable      string        `json:"toolSha256"`
+	Registry        string        `json:"definitionsSha256"`
+	At              time.Time     `json:"at"`
+	Before          layout        `json:"before"`
+	Verified        layout        `json:"verified"`
+	Plan            []string      `json:"planned"`
+	Skipped         []string      `json:"skipped"`
+	Changed         []string      `json:"changed"`
+	PlanHash        string        `json:"planHash"`
+	Evidence        string        `json:"evidenceSha256,omitempty"`
+	Stage           string        `json:"stage"`
+	Applied         bool          `json:"applied"`
+	Ready           bool          `json:"ready"`
+	PeakCPU         float64       `json:"peakHostCPU"`
+	PeakDisk        float64       `json:"peakDisk"`
+	Scan            *scanEstimate `json:"scanEstimate,omitempty"`
+	Observer        string        `json:"observerPermit,omitempty"`
+	RebuildEvidence string        `json:"rollbackRehearsalSha256,omitempty"`
 }
 
 func main() {
@@ -119,7 +120,8 @@ func main() {
 	live := flag.String("expect-live", "full", "required live layout before this action: full or active")
 	apply := flag.String("apply-plan", "", "reviewed plan SHA-256; empty for read-only preview")
 	evidence := flag.String("evidence", "", "release evidence SHA-256, required for changes")
-	observer := flag.String("observer-permit", "", "absolute local permit renewed by the release observer for one concurrent build")
+	observer := flag.String("observer-permit", "", "absolute local permit renewed by the release observer for one concurrent build or retirement")
+	rebuild := flag.String("rollback-rehearsal", "", "retire only: SHA-256 of this lane’s observed rollback rehearsal")
 	flag.Parse()
 	r := report{operation: op, Revision: revision, At: time.Now().UTC(), Stage: "arguments", Registry: digest([]any{fixed, lanes})}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -128,6 +130,7 @@ func main() {
 	if flag.NArg() == 0 && label.MatchString(*site) && label.MatchString(*name) && *site == os.Getenv("OPS_GATEWAY_ID") && regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(revision) {
 		r.Site, r.Database, r.Expected = *site, *name, *live
 		r.Observer = *observer
+		r.RebuildEvidence = *rebuild
 		if err := run(ctx, &r, *apply, *evidence); err == nil {
 			r.Stage = "verified"
 			r.Ready = len(r.Plan) == 0 || r.Applied
@@ -205,7 +208,13 @@ func execute(ctx context.Context, conn *pgx.Conn, r *report, apply, evidence str
 		return err
 	}
 	r.Stage = "plan"
-	if r.Observer != "" && ((r.Action != "prepare" && r.Action != "prepare-rollback") ||
+	// An observed fallback rebuild needs its own evidence. This never
+	// extends the DROP statement or approves retirement on its own.
+	observedRetire := r.Action == "retire" && r.Observer != "" && regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(r.RebuildEvidence) && r.RebuildEvidence != evidence && evidence != ""
+	if r.RebuildEvidence != "" && !observedRetire {
+		return errors.New("invalid rollback rehearsal scope")
+	}
+	if r.Observer != "" && ((r.Action != "prepare" && r.Action != "prepare-rollback" && !observedRetire) ||
 		!filepath.IsAbs(r.Observer) || filepath.Clean(r.Observer) != r.Observer || !strings.HasPrefix(r.Observer, "/run/")) {
 		return errors.New("invalid observer scope")
 	}
@@ -250,7 +259,7 @@ func execute(ctx context.Context, conn *pgx.Conn, r *report, apply, evidence str
 			return err
 		}
 	}
-	var scanSeconds int64
+	var scanSeconds, scanBudget int64
 	if len(r.Plan) > 0 && (r.Action == "prepare" || r.Action == "prepare-rollback" || r.Action == "retire") {
 		// Retiring the full fallback also means budgeting its potential rebuild.
 		var heapBytes int64
@@ -264,9 +273,9 @@ func execute(ctx context.Context, conn *pgx.Conn, r *report, apply, evidence str
 		r.Scan = &scan
 		// Ordinary deliveries can grow the heap between preview and apply.
 		// Re-approve a change in the rounded time budget, not each new page.
-		scanSeconds = scan.ColdReadSeconds
+		scanSeconds, scanBudget = scan.ColdReadSeconds, scan.TimeoutSeconds
 	}
-	r.PlanHash = digest([]any{r.Site, r.Database, r.Expected, r.Registry, r.Revision, r.Executable, r.Evidence, r.operation, r.Before.identity(), conn.Config().Host, conn.Config().Port, boot, port, version, systemID, data, mounts, scanSeconds, r.Observer, r.statementBudget()})
+	r.PlanHash = digest([]any{r.Site, r.Database, r.Expected, r.Registry, r.Revision, r.Executable, r.Evidence, r.operation, r.Before.identity(), conn.Config().Host, conn.Config().Port, boot, port, version, systemID, data, mounts, scanSeconds, r.Observer, r.RebuildEvidence, scanBudget, r.statementBudget()})
 	if apply != "" {
 		if apply != r.PlanHash || evidence == "" || r.Action == "check" {
 			return errors.New("evidence or plan drift")

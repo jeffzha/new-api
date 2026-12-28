@@ -444,3 +444,91 @@ func TestDirectRetailReservesAndSettlesOneFrozenPrice(t *testing.T) {
 	require.Equal(t, 868, token.RemainQuota)
 	require.Equal(t, 132, token.UsedQuota)
 }
+
+func TestAgencyPriceRefreshBeforeFirstReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		balance, wantStatus, wantPasses int
+	}{
+		{"new_quote", 120, 0, 4}, {"new_price_exceeds_balance", 95, 403, 4}, {"two_changes", 120, 503, 4},
+		{"agency_state_changed", 120, 503, 2}, {"binding_changed", 120, 503, 2}, {"prior_channel_attempt", 120, 503, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, app := setupAgencyInviteControllerTest(t)
+			const name = "quote-race"
+			seedControllerPlatformPricing(t, db, agencycontract.PlatformModelPrice{OriginModelName: name, AgencyCostBPS: 7500, DefaultSalesBPS: 9000})
+			agency, _, err := app.CreateAgency(1, "Quote Agency", "quote_operator", agencyInviteTestPolicy())
+			require.NoError(t, err)
+			registered := postAgencyInviteRegister(t, fmt.Sprintf(`{"username":"quote@example.com","password":"password123","invite":%q}`, agency.InviteCode))
+			require.Contains(t, registered.Body.String(), `"success":true`)
+			var user model.User
+			var token model.Token
+			require.NoError(t, db.Where("username = ?", "quote@example.com").First(&user).Error)
+			require.NoError(t, db.Where("user_id = ?", user.Id).First(&token).Error)
+			require.NoError(t, model.ApplyAgencyQuotaDelta(int64(user.Id), int64(tc.balance), "admin_grant"))
+			initialToken := token.RemainQuota
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, TokenUnlimited: token.UnlimitedQuota, RequestId: "quote-charge", OriginModelName: name, StartTime: time.Now(), UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}}
+			if tc.name == "prior_channel_attempt" {
+				info.RetryIndex = 1
+			}
+			revision := agency.PriceRevision
+			publish := func(sales int) {
+				revision++
+				policy := agencyInviteTestPolicy()
+				policy.Revision = revision
+				policy.ModelOverrides = []agencycontract.ModelOverride{{OriginModelName: name, SalesBPS: &sales, SalesSource: agencycontract.PriceSourceManual}}
+				encoded, err := common.Marshal(policy)
+				require.NoError(t, err)
+				version := model.AgencyPricePolicyVersion{AgencyID: agency.ID, Revision: revision, PolicyJSON: string(encoded)}
+				require.NoError(t, db.Create(&version).Error)
+				changes := map[string]any{"current_policy_version_id": version.ID, "price_revision": revision}
+				if tc.name == "agency_state_changed" {
+					changes["state_revision"] = agency.StateRevision + 1
+				}
+				require.NoError(t, db.Model(&agency).Updates(changes).Error)
+			}
+			passes := 0
+			failure := priceAndPreConsume(ctx, info, func() (hosttypes.PriceData, error) {
+				passes++
+				ratio := ctx.GetFloat64(helper.AgencyRatioOverrideContextKey)
+				if passes == 2 {
+					require.InDelta(t, 0.9, ratio, 1e-6)
+					publish(10000)
+					if tc.name == "binding_changed" {
+						require.NoError(t, db.Model(&model.AgencyActiveUserBinding{}).Where("user_id = ?", user.Id).Update("revision", 90).Error)
+					}
+				} else if passes == 4 && tc.name == "two_changes" {
+					publish(11000)
+				}
+				return hosttypes.PriceData{QuotaToPreConsume: int(100 * ratio)}, nil
+			})
+			require.Equal(t, tc.wantPasses, passes)
+			wantDebit := 0
+			if tc.wantStatus != 0 {
+				require.NotNil(t, failure)
+				require.Equal(t, tc.wantStatus, failure.StatusCode)
+				require.Nil(t, info.Billing)
+				var count int64
+				require.NoError(t, db.Model(&model.AgencyBillingJournal{}).Count(&count).Error)
+				require.Zero(t, count)
+			} else {
+				require.Nil(t, failure)
+				require.NotNil(t, info.Billing)
+				require.Equal(t, 100, info.FinalPreConsumedQuota)
+				require.Equal(t, revision, info.AgencyPricing.PolicyRevision)
+				require.Equal(t, 10000, info.AgencyPricing.SalesBPS)
+				publish(11000)
+				require.NoError(t, info.Billing.Reserve(101))
+				require.Equal(t, 10000, info.AgencyPricing.SalesBPS, "accepted quote must remain frozen")
+				wantDebit = 101
+			}
+			require.NoError(t, db.First(&user, user.Id).Error)
+			require.NoError(t, db.First(&token, token.Id).Error)
+			require.Equal(t, tc.balance-wantDebit, user.Quota)
+			require.Equal(t, initialToken-wantDebit, token.RemainQuota)
+			require.Equal(t, wantDebit, token.UsedQuota)
+		})
+	}
+}

@@ -27,7 +27,6 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/opsbridge"
 	"github.com/QuantumNous/new-api/service/opsmonitor"
-	"github.com/QuantumNous/new-api/service/opsreserve"
 	"github.com/QuantumNous/new-api/service/upstreamalerts"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -166,27 +165,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	relayInfo.SetEstimatePromptTokens(tokens)
 
-	priceData, err := resolveAgencyPrice(c, relayInfo, func() (hosttypes.PriceData, error) {
+	newAPIError = priceAndPreConsume(c, relayInfo, func() (hosttypes.PriceData, error) {
 		return helper.ModelPriceHelper(c, relayInfo, tokens, meta)
 	})
-	if err != nil {
-		newAPIError = types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
+	if newAPIError != nil {
 		return
-	}
-
-	// common.SetContextKey(c, constant.ContextKeyTokenCountMeta, meta)
-
-	if priceData.FreeModel && !opsreserve.Enabled() {
-		logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", relayInfo.OriginModelName))
-		if err := service.BeginCNDirectRelay(relayInfo); err != nil {
-			newAPIError = types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
-			return
-		}
-	} else {
-		newAPIError = service.PreConsumeBilling(c, priceData.QuotaToPreConsume, relayInfo)
-		if newAPIError != nil {
-			return
-		}
 	}
 
 	defer func() {
@@ -719,6 +702,7 @@ func executeTaskSubmissionWith(
 		}
 
 		stage = "submit"
+		relayInfo.RetryIndex = retryParam.GetRetry()
 		result, taskErr = submit(c, relayInfo)
 		attempt.FinishTask(taskErr)
 		if taskErr != nil && service.OPSReservationActive(relayInfo) {

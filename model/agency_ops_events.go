@@ -274,18 +274,30 @@ func CaptureAgencyOpsPriceItemsTx(tx *gorm.DB, items []AgencyPricePolicyItem) er
 	if err := tx.Session(&gorm.Session{NewDB: true}).Select("id,agency_id,created_at_ms").First(&version, items[0].PolicyVersionID).Error; err != nil {
 		return err
 	}
+	batch := &agencyPriceEventBatch{version: version, rows: make([]AgencyOpsEvent, 0, len(items))}
 	for i := range items {
 		if items[i].PolicyVersionID != version.ID {
 			return fmt.Errorf("Ops price batch requires one version")
 		}
-		if err := captureAgencyOpsRecordTx(tx, &items[i], &version, false); err != nil {
+		if err := captureAgencyOpsRecordTx(tx, &items[i], batch, false); err != nil {
 			return err
 		}
 	}
+	// Keep the immutable events in the publication transaction, but avoid
+	// a database round trip (and a worker wakeup) per model under the lock.
+	if err := tx.Session(&gorm.Session{NewDB: true}).CreateInBatches(&batch.rows, 50).Error; err != nil {
+		return err
+	}
+	wakeAgencyOpsEvents()
 	return nil
 }
 
-func captureAgencyOpsRecordTx(tx *gorm.DB, value any, priceVersion *AgencyPricePolicyVersion, deleted bool) error {
+type agencyPriceEventBatch struct {
+	version AgencyPricePolicyVersion
+	rows    []AgencyOpsEvent
+}
+
+func captureAgencyOpsRecordTx(tx *gorm.DB, value any, batch *agencyPriceEventBatch, deleted bool) error {
 	if os.Getenv("OPS_DISTRIBUTOR_EVENTS_ENABLED") != "true" {
 		return nil
 	}
@@ -431,9 +443,11 @@ func captureAgencyOpsRecordTx(tx *gorm.DB, value any, priceVersion *AgencyPriceP
 		}
 	}
 	if kind == "priceItems" {
-		if priceVersion == nil {
-			priceVersion = &AgencyPricePolicyVersion{}
-			if err := tx.Select("agency_id,created_at_ms").First(priceVersion, value.(*AgencyPricePolicyItem).PolicyVersionID).Error; err != nil {
+		var priceVersion AgencyPricePolicyVersion
+		if batch != nil {
+			priceVersion = batch.version
+		} else {
+			if err := tx.Select("agency_id,created_at_ms").First(&priceVersion, value.(*AgencyPricePolicyItem).PolicyVersionID).Error; err != nil {
 				return err
 			}
 		}
@@ -450,6 +464,10 @@ func captureAgencyOpsRecordTx(tx *gorm.DB, value any, priceVersion *AgencyPriceP
 	}
 	now := time.Now().UnixMilli()
 	row := AgencyOpsEvent{EventID: eventID, Payload: AgencyOpsPayload(payload), PayloadHash: fmt.Sprintf("%x", sha256.Sum256(payload)), Status: "queued", NextAtMS: now, CreatedAtMS: now}
+	if batch != nil {
+		batch.rows = append(batch.rows, row)
+		return nil
+	}
 	if err := tx.Create(&row).Error; err != nil {
 		return err
 	}
@@ -458,13 +476,17 @@ func captureAgencyOpsRecordTx(tx *gorm.DB, value any, priceVersion *AgencyPriceP
 			return err
 		}
 	}
+	wakeAgencyOpsEvents()
+	return nil
+}
+
+func wakeAgencyOpsEvents() {
 	// This is only a hint: it may arrive before commit or be dropped. Recovery
 	// always queries the indexed durable queue, never advances a max-ID cursor.
 	select {
 	case AgencyOpsEventWake <- struct{}{}:
 	default:
 	}
-	return nil
 }
 
 // Management notifications carry no credentials, account details or policies.

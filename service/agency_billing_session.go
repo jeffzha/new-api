@@ -1,16 +1,42 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/agencycontract"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service/opsreserve"
 	"github.com/gin-gonic/gin"
 )
+
+// RefreshUnacceptedAgencyQuote is for the first pre-dispatch reservation only.
+// The version conflict rolls back before journal creation or quota allocation.
+// Never fall back to retail if an agency or binding changed during the reload.
+func RefreshUnacceptedAgencyQuote(c *gin.Context, info *relaycommon.RelayInfo, failure *types.NewAPIError) *agencycontract.PricingSnapshot {
+	if !errors.Is(failure, model.ErrAgencyPriceVersionChanged) || info == nil || info.AgencyPricing == nil || c == nil || c.Request == nil ||
+		info.Billing != nil || info.FinalPreConsumedQuota != 0 || info.AgencyMoneySeq != 0 || info.AgencyPaidAllocatedQuota != 0 ||
+		info.RetryIndex != 0 || info.HasSendResponse() || info.AgencyRealtimeSegmentsRecorded != 0 ||
+		opsreserve.Enabled() || c.GetString("ops_task_request") != "" || c.Request.Context().Err() != nil {
+		return nil
+	}
+	old := info.AgencyPricing
+	if old.FinancialChargeID != "" || old.UserID != int64(info.UserId) || old.TokenID != int64(info.TokenId) || old.OriginModelName != info.OriginModelName {
+		return nil
+	}
+	fresh, err := AgencyQuoteForUser(info.UserId, info.TokenId, info.OriginModelName, old.AcceptedAtMS)
+	if err != nil || fresh == nil || fresh.AgencyID != old.AgencyID || fresh.BindingID != old.BindingID ||
+		fresh.BindingRevision != old.BindingRevision || fresh.AgencyStateRevision != old.AgencyStateRevision ||
+		fresh.PolicyVersionID == old.PolicyVersionID || fresh.PolicyRevision <= old.PolicyRevision || c.Request.Context().Err() != nil {
+		return nil
+	}
+	return fresh
+}
 
 // AgencyBillingSession owns the durable wallet lifecycle. It never uses the
 // legacy asynchronous refund or quota batch queues. Its in-memory flags are

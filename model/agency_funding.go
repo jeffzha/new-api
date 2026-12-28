@@ -822,6 +822,10 @@ func tryReserveAgencyWalletAndToken(userID, tokenID, amount int, tokenKey, charg
 	return paid, moneySeq, err
 }
 
+// ErrAgencyPriceVersionChanged is raised only before accepting a new charge.
+// Binding and lifecycle changes must never be treated as a price refresh.
+var ErrAgencyPriceVersionChanged = errors.New("agency pricing snapshot is stale")
+
 // ValidateAgencyPricingSnapshotTx verifies the immutable quote against the
 // authoritative rows inside the caller's transaction. It intentionally does
 // not read Redis and does not permit a disabled agency to accept a new charge.
@@ -849,9 +853,11 @@ func ValidateAgencyPricingSnapshotTx(tx *gorm.DB, userID int64, snapshot *agency
 	if err := lockForShare(tx).Where("id = ?", snapshot.AgencyID).First(&agency).Error; err != nil {
 		return err
 	}
-	if (agency.Status != "active" && agency.Status != "disabled") || agency.StateRevision != snapshot.AgencyStateRevision ||
-		agency.CurrentPolicyVersionID != snapshot.PolicyVersionID {
+	if (agency.Status != "active" && agency.Status != "disabled") || agency.StateRevision != snapshot.AgencyStateRevision {
 		return errors.New("agency pricing snapshot is stale")
+	}
+	if agency.CurrentPolicyVersionID != snapshot.PolicyVersionID {
+		return ErrAgencyPriceVersionChanged
 	}
 	// Unpublished models remain callable at the standard sale without commission.
 	pendingStandardSale := agency.Status == "active" && !snapshot.CommissionEligible &&

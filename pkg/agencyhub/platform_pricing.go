@@ -47,11 +47,6 @@ func (e *platformPricingConflictError) Error() string {
 	return strings.Join(e.Conflicts, "；")
 }
 
-func validatePlatformPricingCustomerSales(db *gorm.DB, policy agencycontract.PlatformPolicy) ([]string, error) {
-	_, conflicts, err := platformPricingCandidates(db, policy)
-	return conflicts, err
-}
-
 func platformPricingCandidates(db *gorm.DB, policy agencycontract.PlatformPolicy) (map[int64]agencycontract.Policy, []string, error) {
 	var activePolicies []platformPricingAgencyPolicy
 	if err := db.Table((model.Agency{}).TableName() + " AS agency").
@@ -594,13 +589,8 @@ func (a *App) publishPlatformPolicy(c *gin.Context, identity *Identity, expected
 			}
 		}
 	}
-	conflicts, err := validatePlatformPricingCustomerSales(a.db, policy)
-	if err != nil {
-		return 0, err
-	}
-	if len(conflicts) > 0 {
-		return 0, &platformPricingConflictError{Conflicts: conflicts}
-	}
+	// OPS may already hold the agency locks. Build and validate candidates
+	// once under those locks, including any concurrent customer overrides.
 	now := time.Now().UnixMilli()
 	err = a.db.Transaction(func(tx *gorm.DB) error {
 		// Customer price changes lock their agency first. Taking the same locks

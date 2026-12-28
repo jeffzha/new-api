@@ -329,7 +329,50 @@ func validatePricingBillingPaths(agencies []model.Agency, policies map[int64]age
 	return validateChangedPricingBillingPaths(agencies, policies, platform, nil, agencycontract.PlatformPolicy{})
 }
 
+// A root policy and its model prices recur in every descendant's path.
+// Reuse them only within this validation, separately for each version.
+type billingPathPrices struct {
+	policies map[int64]agencycontract.Policy
+	platform agencycontract.PlatformPolicy
+	roots    map[int64]agencycontract.Policy
+	prices   map[int64]map[string]int
+}
+
+func newBillingPathPrices(policies map[int64]agencycontract.Policy, platform agencycontract.PlatformPolicy) *billingPathPrices {
+	return &billingPathPrices{policies: policies, platform: platform, roots: make(map[int64]agencycontract.Policy), prices: make(map[int64]map[string]int)}
+}
+
+func (b *billingPathPrices) cost(agency model.Agency, name string) (int, error) {
+	if price, ok := b.prices[agency.ID][name]; ok {
+		return price, nil
+	}
+	policy := b.policies[agency.ID]
+	if agency.ParentAgencyID == nil {
+		root, ok := b.roots[agency.ID]
+		if !ok {
+			var err error
+			root, err = agencycontract.ApplyPlatformPolicyForAgency(policy, b.platform, agency.ID)
+			if err != nil {
+				return 0, err
+			}
+			b.roots[agency.ID] = root
+		}
+		policy = root
+	}
+	resolved, err := agencycontract.Resolve(policy, name)
+	if err != nil {
+		return 0, err
+	}
+	if b.prices[agency.ID] == nil {
+		b.prices[agency.ID] = make(map[string]int)
+	}
+	b.prices[agency.ID][name] = resolved.SettlementBPS
+	return resolved.SettlementBPS, nil
+}
+
 func validateChangedPricingBillingPaths(agencies []model.Agency, policies map[int64]agencycontract.Policy, platform agencycontract.PlatformPolicy, previous map[int64]agencycontract.Policy, previousPlatform agencycontract.PlatformPolicy) error {
+	after := newBillingPathPrices(policies, platform)
+	before := newBillingPathPrices(previous, previousPlatform)
 	byID := make(map[int64]model.Agency, len(agencies))
 	for _, agency := range agencies {
 		byID[agency.ID] = agency
@@ -366,60 +409,37 @@ func validateChangedPricingBillingPaths(agencies []model.Agency, policies map[in
 				continue
 			}
 			// Existing unrelated conflicts must not block a negotiated price edit.
-			if previous != nil && unchangedBillingPath(chain, price.OriginModelName, policies, platform, previous, previousPlatform) {
+			if previous != nil && unchangedBillingPath(chain, price.OriginModelName, before, after) {
 				continue
 			}
 			previous := 0
 			for index, agency := range chain {
-				policy := policies[agency.ID]
-				if index == 0 {
-					var err error
-					policy, err = agencycontract.ApplyPlatformPolicyForAgency(policy, platform, agency.ID)
-					if err != nil {
-						return err
-					}
-				}
-				resolved, err := agencycontract.Resolve(policy, price.OriginModelName)
+				cost, err := after.cost(agency, price.OriginModelName)
 				if err != nil {
 					return err
 				}
-				if index > 0 && resolved.SettlementBPS < previous+spread {
-					return &childPricingPropagationError{AgencyPath: path, Cause: &pricingBillingPathError{message: fmt.Sprintf("模型 %s：代理商 %s 的“我的成本（系数）” %.4f 低于整条计费路径允许的 %.4f（上级成本 %.4f + 路径最低价差 %.4f）。请由其上级在“代理商管理 → 管理下级成本”调整；路径中较深层代理商的最低价差也参与计费校验，默认加点 0.0500 不参与此底线计算。", price.OriginModelName, agency.DisplayName, float64(resolved.SettlementBPS)/10000, float64(previous+spread)/10000, float64(previous)/10000, float64(spread)/10000)}}
+				if index > 0 && cost < previous+spread {
+					return &childPricingPropagationError{AgencyPath: path, Cause: &pricingBillingPathError{message: fmt.Sprintf("模型 %s：代理商 %s 的“我的成本（系数）” %.4f 低于整条计费路径允许的 %.4f（上级成本 %.4f + 路径最低价差 %.4f）。请由其上级在“代理商管理 → 管理下级成本”调整；路径中较深层代理商的最低价差也参与计费校验，默认加点 0.0500 不参与此底线计算。", price.OriginModelName, agency.DisplayName, float64(cost)/10000, float64(previous+spread)/10000, float64(previous)/10000, float64(spread)/10000)}}
 				}
-				previous = resolved.SettlementBPS
+				previous = cost
 			}
 		}
 	}
 	return nil
 }
 
-func unchangedBillingPath(chain []model.Agency, name string, policies map[int64]agencycontract.Policy, platform agencycontract.PlatformPolicy, previous map[int64]agencycontract.Policy, previousPlatform agencycontract.PlatformPolicy) bool {
-	if !agencycontract.ModelPricingConfirmed(previousPlatform, name) {
+func unchangedBillingPath(chain []model.Agency, name string, before, after *billingPathPrices) bool {
+	if !agencycontract.ModelPricingConfirmed(before.platform, name) {
 		return false
 	}
-	for index, agency := range chain {
-		before, ok := previous[agency.ID]
-		if !ok {
+	for _, agency := range chain {
+		oldPolicy, ok := before.policies[agency.ID]
+		if !ok || oldPolicy.MinSpreadBPS != after.policies[agency.ID].MinSpreadBPS {
 			return false
 		}
-		after := policies[agency.ID]
-		if before.MinSpreadBPS != after.MinSpreadBPS {
-			return false
-		}
-		if index == 0 {
-			var err error
-			before, err = agencycontract.ApplyPlatformPolicyForAgency(before, previousPlatform, agency.ID)
-			if err != nil {
-				return false
-			}
-			after, err = agencycontract.ApplyPlatformPolicyForAgency(after, platform, agency.ID)
-			if err != nil {
-				return false
-			}
-		}
-		oldPrice, oldErr := agencycontract.Resolve(before, name)
-		newPrice, newErr := agencycontract.Resolve(after, name)
-		if oldErr != nil || newErr != nil || oldPrice.SettlementBPS != newPrice.SettlementBPS {
+		oldCost, oldErr := before.cost(agency, name)
+		newCost, newErr := after.cost(agency, name)
+		if oldErr != nil || newErr != nil || oldCost != newCost {
 			return false
 		}
 	}

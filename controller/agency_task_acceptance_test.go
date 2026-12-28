@@ -24,6 +24,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestOPSReservationTaskFailureDoesNotRepeatUnknownWork(t *testing.T) {
@@ -91,6 +92,11 @@ func TestOPSReservationTaskFailureDoesNotRepeatUnknownWork(t *testing.T) {
 // The real task controller and provider adapter must retain a reservation at
 // HTTP acceptance. A successful provider submission is not financial success.
 func TestAgencyTaskControllerAcceptanceRetainsReservationUntilTerminal(t *testing.T) {
+	t.Run("stable", func(t *testing.T) { runAgencyTaskAcceptance(t, false) })
+	t.Run("price_publication", func(t *testing.T) { runAgencyTaskAcceptance(t, true) })
+}
+
+func runAgencyTaskAcceptance(t *testing.T, reprice bool) {
 	db, app := setupAgencyInviteControllerTest(t)
 	seedControllerPlatformPricing(t, db, agencycontract.PlatformModelPrice{OriginModelName: "sora-2", AgencyCostBPS: 7500, DefaultSalesBPS: 9000})
 	t.Setenv("AGENCY_COMPONENT_BILLING_ENABLED", "true")
@@ -151,6 +157,30 @@ func TestAgencyTaskControllerAcceptanceRetainsReservationUntilTerminal(t *testin
 	common.SetContextKey(ctx, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "wallet_only"})
 	common.SetContextKey(ctx, common.RequestIdKey, "controller-task-charge")
 	require.Nil(t, middleware.SetupContextForSelectedChannel(ctx, &channel, "sora-2"))
+	// Simulate the first unlocked quote seeing the old version. The financial
+	// transaction reads the live version, as it would after waiting for a writer.
+	wantQuota := 88 // truncate 0.25 * 100 * 0.9, then multiply by four seconds
+	if reprice {
+		old := agency
+		policy := agencyInviteTestPolicy()
+		policy.Revision = agency.PriceRevision + 1
+		sales := 10000
+		policy.ModelOverrides = []agencycontract.ModelOverride{{OriginModelName: "sora-2", SalesBPS: &sales, SalesSource: agencycontract.PriceSourceManual}}
+		data, err := common.Marshal(policy)
+		require.NoError(t, err)
+		row := model.AgencyPricePolicyVersion{AgencyID: agency.ID, Revision: policy.Revision, PolicyJSON: string(data)}
+		require.NoError(t, db.Create(&row).Error)
+		require.NoError(t, db.Model(&agency).Updates(map[string]any{"current_policy_version_id": row.ID, "price_revision": row.Revision}).Error)
+		var stale atomic.Bool
+		require.NoError(t, db.Callback().Query().After("gorm:query").Register("fixture:stale_price", func(tx *gorm.DB) {
+			if a, ok := tx.Statement.Dest.(*model.Agency); ok && a.ID == old.ID && stale.CompareAndSwap(false, true) {
+				a.CurrentPolicyVersionID = old.CurrentPolicyVersionID
+				a.PriceRevision = old.PriceRevision
+			}
+		}))
+		t.Cleanup(func() { require.True(t, stale.Load()) })
+		wantQuota = 100
+	}
 	RelayTask(ctx)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	assert.Equal(t, int32(1), submissions.Load())
@@ -160,7 +190,8 @@ func TestAgencyTaskControllerAcceptanceRetainsReservationUntilTerminal(t *testin
 	require.NoError(t, db.Where("charge_id = ?", "controller-task-charge").First(&journal).Error)
 	assert.Equal(t, "submitted", journal.Status)
 	assert.Equal(t, "controller-provider-task", task.GetUpstreamTaskID())
-	assert.Equal(t, 88, task.Quota, "truncate 0.25 * 100 * frozen sales 0.9, then multiply seconds 4")
+	assert.Equal(t, wantQuota, task.Quota)
+	assert.Equal(t, agency.PriceRevision, task.PrivateData.BillingContext.AgencyPricing.PolicyRevision)
 	assert.Empty(t, task.PrivateData.BillingContext.AgencyBillingEventID)
 	var finals int64
 	require.NoError(t, db.Model(&model.AgencyBillingOutbox{}).Where("user_id = ? AND event_kind = ?", customer.Id, "agency.billing_finalized").Count(&finals).Error)
@@ -175,7 +206,7 @@ func TestAgencyTaskControllerAcceptanceRetainsReservationUntilTerminal(t *testin
 	require.NoError(t, err)
 	assert.True(t, completed.FinancialFinal)
 	assert.True(t, completed.Changed)
-	assert.Equal(t, 88, task.Quota)
+	assert.Equal(t, wantQuota, task.Quota)
 	require.NoError(t, db.First(&journal, journal.ID).Error)
 	assert.Equal(t, "finalized", journal.Status)
 	require.NoError(t, db.Model(&model.AgencyBillingOutbox{}).Where("user_id = ? AND event_kind = ?", customer.Id, "agency.billing_finalized").Count(&finals).Error)

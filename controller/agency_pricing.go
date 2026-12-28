@@ -3,12 +3,17 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/agencycontract"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/opsreserve"
 	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -23,6 +28,38 @@ func agencySchemaUnavailable(err error) bool {
 		strings.Contains(message, "doesn't exist") ||
 		strings.Contains(message, "does not exist") ||
 		strings.Contains(message, "undefined table")
+}
+
+// Reprice only a rejected first reservation. No channel selection, upstream
+// request or settlement is inside this retry boundary.
+func priceAndPreConsume(c *gin.Context, info *relaycommon.RelayInfo, calculate func() (hosttypes.PriceData, error)) *types.NewAPIError {
+	price, err := resolveAgencyPrice(c, info, calculate)
+	if err != nil {
+		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
+	}
+	if price.FreeModel && !opsreserve.Enabled() {
+		logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", info.OriginModelName))
+		if err := service.BeginCNDirectRelay(info); err != nil {
+			return types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+		}
+		return nil
+	}
+	failure := service.PreConsumeBilling(c, price.QuotaToPreConsume, info)
+	if failure == nil {
+		return nil
+	}
+	fresh := service.RefreshUnacceptedAgencyQuote(c, info, failure)
+	if fresh == nil {
+		return failure
+	}
+	info.PriceData = hosttypes.PriceData{}
+	info.TieredBillingSnapshot, info.BillingRequestInput = nil, nil
+	price, err = calculateAgencyPrice(c, info, fresh, calculate)
+	if err != nil {
+		return types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
+	}
+	// Even a newly free quote needs an authoritative zero-amount acceptance.
+	return service.PreConsumeBilling(c, price.QuotaToPreConsume, info)
 }
 
 // resolveAgencyPrice runs the existing model pricing engine twice for a
@@ -63,6 +100,10 @@ func resolveAgencyPrice(
 	if err != nil {
 		return hosttypes.PriceData{}, err
 	}
+	return calculateAgencyPrice(c, info, snapshot, calculate)
+}
+
+func calculateAgencyPrice(c *gin.Context, info *relaycommon.RelayInfo, snapshot *agencycontract.PricingSnapshot, calculate func() (hosttypes.PriceData, error)) (hosttypes.PriceData, error) {
 	defer clearAgencyRatioOverride(c)
 
 	// Q is evaluated with a neutral group ratio. The second pass applies S;

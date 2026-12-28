@@ -333,9 +333,6 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		}
 		return nil, service.TaskErrorWrapperLocal(err, "ops_task_unavailable", status)
 	}
-	var providerBilling *model.TaskProviderBillingSnapshot
-	estimator, hasProviderBilling := adaptor.(channel.TaskBillingEstimator)
-	hasProviderBilling = hasProviderBilling && estimator.SupportsTaskBilling(info.ChannelType, modelName)
 	var snapshot *agencycontract.PricingSnapshot
 	var agencyErr error
 	// Synthetic/system relay contexts may not carry a persisted user yet
@@ -365,123 +362,18 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		}
 	}
 	managed := snapshot != nil
-	pluginKey := c.GetString("task_plugin_key")
-	var pinnedPlugin pluginruntime.PinnedPlugin
-	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedPlugin); exists {
-		if pinned, ok := pinnedValue.(pluginruntime.PinnedPlugin); ok {
-			pinnedPlugin = pinned
-			if pinned.Plugin != nil {
-				pluginKey = pinned.Plugin.Meta.Key
-			}
-		}
-	}
-	exprStr, exprExists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
-	useTiered := !hasProviderBilling && (exprExists || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr)
-	if useTiered {
-		provider, supported := adaptor.(channel.TaskUsageFactsProvider)
-		if !exprExists || !supported {
-			return nil, service.TaskErrorWrapper(fmt.Errorf("task model %s has no usage expression or meter", modelName), "model_price_error", http.StatusBadRequest)
-		}
-		if billingexpr.UsesFixedPricing(exprStr) {
-			return nil, service.TaskErrorWrapper(errors.New("fixed pricing is not supported for task usage expressions"), "model_price_error", http.StatusBadRequest)
-		}
-		if pinnedPlugin.Plugin != nil && pinnedPlugin.Generation != nil &&
-			(pinnedPlugin.Generation.SharedModel(modelName) || pinnedPlugin.Generation.SharedModel(info.UpstreamModelName)) {
-			schema, _ := pinnedPlugin.Plugin.Meta.UsageForModel(info.UpstreamModelName)
-			if !billing_setting.TaskExprCompatible(exprStr, schema) {
-				return nil, service.TaskErrorWrapper(fmt.Errorf("task model %s pricing is not configured for plugin %s", modelName, pluginKey), "model_price_error", http.StatusBadRequest)
-			}
-		}
-		var facts map[string]any
-		var factsErr error
-		if validated, ok := adaptor.(channel.TaskValidatedUsageFactsProvider); ok {
-			facts, factsErr = validated.ExtractUsageFactsValidated(c, info)
-		} else {
-			facts = provider.ExtractUsageFacts(c, info)
-		}
-		if factsErr != nil {
-			return nil, service.TaskErrorWrapperLocal(factsErr, "plugin_usage_invalid", http.StatusBadRequest)
-		}
-		if err := priceTaskUsageExpression(c, info, snapshot, modelName, exprStr, facts); err != nil {
-			return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest)
-		}
-	}
-	var standardTaskPrice *channel.TaskBillingEstimate
-	var standardPriceData hosttypes.PriceData
-	if hasProviderBilling {
-		if managed {
-			c.Set(helper.AgencyRatioOverrideContextKey, float64(1))
-			var taskErr *dto.TaskError
-			standardTaskPrice, taskErr = estimator.EstimateTaskBilling(c, info)
-			if taskErr != nil {
-				return nil, taskErr
-			}
-			if standardTaskPrice == nil {
-				return nil, service.TaskErrorWrapperLocal(errors.New("provider billing estimate is empty"), "model_price_error", http.StatusInternalServerError)
-			}
-			c.Set(helper.AgencyRatioOverrideContextKey, float64(snapshot.SalesBPS)/10000)
-		}
-		info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
-		estimate, taskErr := estimator.EstimateTaskBilling(c, info)
-		if taskErr != nil {
-			return nil, taskErr
-		}
-		if estimate == nil {
-			return nil, service.TaskErrorWrapperLocal(errors.New("provider billing estimate is empty"), "model_price_error", http.StatusInternalServerError)
-		}
-		info.PriceData = estimate.PriceData
-		providerBilling = estimate.Snapshot
-		if managed {
-			if err := service.AttachAgencyQuote(info, snapshot, int64(standardTaskPrice.PriceData.Quota)); err != nil {
-				return nil, service.TaskErrorWrapperLocal(err, "agency_pricing_unavailable", http.StatusServiceUnavailable)
-			}
-		}
-	} else if !useTiered {
-		var err error
-		if managed {
-			c.Set(helper.AgencyRatioOverrideContextKey, float64(1))
-			standardPriceData, err = helper.ModelPriceHelperPerCall(c, info)
-			if err != nil {
-				return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest)
-			}
-			c.Set(helper.AgencyRatioOverrideContextKey, float64(snapshot.SalesBPS)/10000)
-		}
-		priceData, err := helper.ModelPriceHelperPerCall(c, info)
-		if err != nil {
-			return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest)
-		}
-		info.PriceData = priceData
-	}
-
-	// 5. 计费估算：让适配器根据用户请求提供 OtherRatios（时长、分辨率等）
-	//    必须在 ModelPriceHelperPerCall 之后调用（它会重建 PriceData）。
-	//    ResolveOriginTask 可能已在 remix 路径中预设了 OtherRatios，此处合并。
+	estimator, hasProviderBilling := adaptor.(channel.TaskBillingEstimator)
+	hasProviderBilling = hasProviderBilling && estimator.SupportsTaskBilling(info.ChannelType, modelName)
 	if !hasProviderBilling {
-		if estimatedRatios := adaptor.EstimateBilling(c, info); len(estimatedRatios) > 0 {
-			for k, v := range estimatedRatios {
-				info.PriceData.AddOtherRatio(k, v)
-				if managed {
-					standardPriceData.AddOtherRatio(k, v)
-				}
-			}
-		}
+		estimator = nil
 	}
-
-	// 6. 将 OtherRatios 应用到基础额度（饱和转换，防止溢出成负数）
-	if info.TieredBillingSnapshot == nil && !common.StringsContains(constant.TaskPricePatches, modelName) {
-		quotaWithRatios := info.PriceData.ApplyOtherRatiosToFloat(float64(info.PriceData.Quota))
-		quota, clamp := common.QuotaFromFloatChecked(quotaWithRatios)
-		info.PriceData.Quota = quota
-		noteTaskQuotaClamp(info, clamp)
+	initialPrice := info.PriceData
+	if managed {
+		initialPrice.ReplaceOtherRatios(info.PriceData.OtherRatios())
 	}
-	if managed && !hasProviderBilling && !useTiered {
-		standardQuotaWithRatios, clamp := common.QuotaFromFloatChecked(standardPriceData.ApplyOtherRatiosToFloat(float64(standardPriceData.Quota)))
-		if clamp != nil {
-			noteTaskQuotaClamp(info, clamp)
-		}
-		if err := service.AttachAgencyQuote(info, snapshot, int64(standardQuotaWithRatios)); err != nil {
-			return nil, service.TaskErrorWrapperLocal(err, "agency_pricing_unavailable", http.StatusServiceUnavailable)
-		}
+	providerBilling, pricingErr := priceTaskQuote(c, info, adaptor, estimator, snapshot)
+	if pricingErr != nil {
+		return nil, pricingErr
 	}
 
 	// 7. 预扣费（仅首次 — 重试时 info.Billing 已存在，跳过）
@@ -493,7 +385,28 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 				return nil, service.TaskErrorFromAPIError(apiErr)
 			}
 		} else if apiErr := service.PreConsumeBilling(c, info.PriceData.Quota, info); apiErr != nil {
-			return nil, service.TaskErrorFromAPIError(apiErr)
+			// Re-estimate only. Never repeat OPS admission, request validation,
+			// provider submission, or a reservation accepted on a previous attempt.
+			fresh := service.RefreshUnacceptedAgencyQuote(c, info, apiErr)
+			if fresh == nil {
+				failure := service.TaskErrorFromAPIError(apiErr)
+				if managed && model.IsAgencyDurableUser(info.UserId) {
+					failure.NoRetry, failure.LocalError = true, true
+				}
+				return nil, failure
+			}
+			info.PriceData = initialPrice
+			info.TieredBillingSnapshot, info.BillingRequestInput = nil, nil
+			providerBilling, pricingErr = priceTaskQuote(c, info, adaptor, estimator, fresh)
+			if pricingErr != nil {
+				pricingErr.NoRetry, pricingErr.LocalError = true, true
+				return nil, pricingErr
+			}
+			if apiErr = service.PreConsumeBilling(c, info.PriceData.Quota, info); apiErr != nil {
+				failure := service.TaskErrorFromAPIError(apiErr)
+				failure.NoRetry, failure.LocalError = true, true
+				return nil, failure
+			}
 		}
 	}
 	if managed && model.IsAgencyDurableUser(info.UserId) {
@@ -708,6 +621,133 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		Endpoint:        endpoint,
 		ProviderBilling: providerBilling,
 	}, nil
+}
+
+func priceTaskQuote(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.TaskAdaptor, estimator channel.TaskBillingEstimator, snapshot *agencycontract.PricingSnapshot) (*model.TaskProviderBillingSnapshot, *dto.TaskError) {
+	modelName := info.OriginModelName
+	managed := snapshot != nil
+	var providerBilling *model.TaskProviderBillingSnapshot
+	hasProviderBilling := estimator != nil
+	pluginKey := c.GetString("task_plugin_key")
+	var pinnedPlugin pluginruntime.PinnedPlugin
+	if pinnedValue, exists := c.Get(pluginruntime.ContextKeyPinnedPlugin); exists {
+		if pinned, ok := pinnedValue.(pluginruntime.PinnedPlugin); ok {
+			pinnedPlugin = pinned
+			if pinned.Plugin != nil {
+				pluginKey = pinned.Plugin.Meta.Key
+			}
+		}
+	}
+	exprStr, exprExists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
+	useTiered := !hasProviderBilling && (exprExists || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr)
+	if useTiered {
+		provider, supported := adaptor.(channel.TaskUsageFactsProvider)
+		if !exprExists || !supported {
+			return nil, service.TaskErrorWrapper(fmt.Errorf("task model %s has no usage expression or meter", modelName), "model_price_error", http.StatusBadRequest)
+		}
+		if billingexpr.UsesFixedPricing(exprStr) {
+			return nil, service.TaskErrorWrapper(errors.New("fixed pricing is not supported for task usage expressions"), "model_price_error", http.StatusBadRequest)
+		}
+		if pinnedPlugin.Plugin != nil && pinnedPlugin.Generation != nil &&
+			(pinnedPlugin.Generation.SharedModel(modelName) || pinnedPlugin.Generation.SharedModel(info.UpstreamModelName)) {
+			schema, _ := pinnedPlugin.Plugin.Meta.UsageForModel(info.UpstreamModelName)
+			if !billing_setting.TaskExprCompatible(exprStr, schema) {
+				return nil, service.TaskErrorWrapper(fmt.Errorf("task model %s pricing is not configured for plugin %s", modelName, pluginKey), "model_price_error", http.StatusBadRequest)
+			}
+		}
+		var facts map[string]any
+		var factsErr error
+		if validated, ok := adaptor.(channel.TaskValidatedUsageFactsProvider); ok {
+			facts, factsErr = validated.ExtractUsageFactsValidated(c, info)
+		} else {
+			facts = provider.ExtractUsageFacts(c, info)
+		}
+		if factsErr != nil {
+			return nil, service.TaskErrorWrapperLocal(factsErr, "plugin_usage_invalid", http.StatusBadRequest)
+		}
+		if err := priceTaskUsageExpression(c, info, snapshot, modelName, exprStr, facts); err != nil {
+			return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest)
+		}
+	}
+	var standardTaskPrice *channel.TaskBillingEstimate
+	var standardPriceData hosttypes.PriceData
+	if hasProviderBilling {
+		if managed {
+			c.Set(helper.AgencyRatioOverrideContextKey, float64(1))
+			var taskErr *dto.TaskError
+			standardTaskPrice, taskErr = estimator.EstimateTaskBilling(c, info)
+			if taskErr != nil {
+				return nil, taskErr
+			}
+			if standardTaskPrice == nil {
+				return nil, service.TaskErrorWrapperLocal(errors.New("provider billing estimate is empty"), "model_price_error", http.StatusInternalServerError)
+			}
+			c.Set(helper.AgencyRatioOverrideContextKey, float64(snapshot.SalesBPS)/10000)
+		}
+		info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
+		estimate, taskErr := estimator.EstimateTaskBilling(c, info)
+		if taskErr != nil {
+			return nil, taskErr
+		}
+		if estimate == nil {
+			return nil, service.TaskErrorWrapperLocal(errors.New("provider billing estimate is empty"), "model_price_error", http.StatusInternalServerError)
+		}
+		info.PriceData = estimate.PriceData
+		providerBilling = estimate.Snapshot
+		if managed {
+			if err := service.AttachAgencyQuote(info, snapshot, int64(standardTaskPrice.PriceData.Quota)); err != nil {
+				return nil, service.TaskErrorWrapperLocal(err, "agency_pricing_unavailable", http.StatusServiceUnavailable)
+			}
+		}
+	} else if !useTiered {
+		var err error
+		if managed {
+			c.Set(helper.AgencyRatioOverrideContextKey, float64(1))
+			standardPriceData, err = helper.ModelPriceHelperPerCall(c, info)
+			if err != nil {
+				return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest)
+			}
+			c.Set(helper.AgencyRatioOverrideContextKey, float64(snapshot.SalesBPS)/10000)
+		}
+		priceData, err := helper.ModelPriceHelperPerCall(c, info)
+		if err != nil {
+			return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest)
+		}
+		info.PriceData = priceData
+	}
+
+	// 5. 计费估算：让适配器根据用户请求提供 OtherRatios（时长、分辨率等）
+	//    必须在 ModelPriceHelperPerCall 之后调用（它会重建 PriceData）。
+	//    ResolveOriginTask 可能已在 remix 路径中预设了 OtherRatios，此处合并。
+	if !hasProviderBilling {
+		if estimatedRatios := adaptor.EstimateBilling(c, info); len(estimatedRatios) > 0 {
+			for k, v := range estimatedRatios {
+				info.PriceData.AddOtherRatio(k, v)
+				if managed {
+					standardPriceData.AddOtherRatio(k, v)
+				}
+			}
+		}
+	}
+
+	// 6. 将 OtherRatios 应用到基础额度（饱和转换，防止溢出成负数）
+	if info.TieredBillingSnapshot == nil && !common.StringsContains(constant.TaskPricePatches, modelName) {
+		quotaWithRatios := info.PriceData.ApplyOtherRatiosToFloat(float64(info.PriceData.Quota))
+		quota, clamp := common.QuotaFromFloatChecked(quotaWithRatios)
+		info.PriceData.Quota = quota
+		noteTaskQuotaClamp(info, clamp)
+	}
+	if managed && !hasProviderBilling && !useTiered {
+		standardQuotaWithRatios, clamp := common.QuotaFromFloatChecked(standardPriceData.ApplyOtherRatiosToFloat(float64(standardPriceData.Quota)))
+		if clamp != nil {
+			noteTaskQuotaClamp(info, clamp)
+		}
+		if err := service.AttachAgencyQuote(info, snapshot, int64(standardQuotaWithRatios)); err != nil {
+			return nil, service.TaskErrorWrapperLocal(err, "agency_pricing_unavailable", http.StatusServiceUnavailable)
+		}
+	}
+
+	return providerBilling, nil
 }
 
 func priceTaskUsageExpression(c *gin.Context, info *relaycommon.RelayInfo, agency *agencycontract.PricingSnapshot, modelName, exprStr string, facts map[string]any) error {

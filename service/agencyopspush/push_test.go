@@ -194,6 +194,118 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 				require.NoError(t, model.MigrateAgency(db))
 			}
 			require.True(t, db.Migrator().HasIndex(&model.AgencyOpsEvent{}, "idx_agency_ops_event_due"))
+			t.Run("reviewed bodies require exact scoped proof and survive replay", func(t *testing.T) {
+				t.Setenv("OPS_DISTRIBUTOR_OUTBOX_TENANT", "tenant-a")
+				t.Setenv("OPS_GATEWAY_ID", "local-fixture")
+				t.Setenv("OPS_DISTRIBUTOR_OUTBOX_D1", "false")
+				at := time.Now().UnixMilli()
+				cutoff := time.Now().Add(-31 * 24 * time.Hour).UnixMilli()
+				var original []model.AgencyOpsEvent
+				var proofs []model.AgencyOpsReview
+				for i, k := range []string{"journals", "allocations", "funding", "usage", "commission", "funding", "journals", "funding", "journals", "allocations"} {
+					id := fmt.Sprintf("proof-%d", i)
+					raw := fmt.Sprintf(`{"kind":%q,"eventId":%q,"objectId":12,"revision":%d,"record":{"id":12,"amount":100.00,"snapshot":%q}}`, k, id, i+1, strings.Repeat("历史-9", 180))
+					row := model.AgencyOpsEvent{EventID: id, Payload: model.AgencyOpsPayload(raw), PayloadHash: syncarchive.Digest([]byte(raw)), Status: "delivered", CreatedAtMS: cutoff - 200, DeliveredMS: cutoff - 100}
+					if i == 7 {
+						row.Status = "dead"
+						row.DeliveredMS = 0
+					}
+					if i == 8 {
+						row.LeaseToken = "busy"
+						row.LeaseUntil = at + 5000
+					}
+					require.NoError(t, db.Create(&row).Error)
+					original = append(original, row)
+					proofs = append(proofs, model.AgencyOpsReview{ID: row.ID, EventID: id, Hash: row.PayloadHash, OutboxD1: "tenant-a/local-fixture"})
+				}
+				ids := []int64{}
+				for _, r := range original {
+					ids = append(ids, r.ID)
+				}
+				t.Cleanup(func() { require.NoError(t, db.Where("id IN ?", ids).Delete(&model.AgencyOpsEvent{}).Error) })
+				assert.Empty(t, model.AgencyOpsReviewScope())
+				require.NoError(t, model.AcknowledgeAgencyOpsReview(db, proofs[9:], at))
+				t.Setenv("OPS_DISTRIBUTOR_OUTBOX_D1", "true")
+				require.Equal(t, proofs[0].OutboxD1, model.AgencyOpsReviewScope())
+				proofs[5].OutboxD1 = "tenant-b/local-fixture"
+				proofs[6].OutboxD1 = ""
+				proofs[6].EventID = ""
+				bad := proofs[1]
+				bad.Hash = strings.Repeat("b", 64)
+				bad.OutboxD1 = ""
+				require.Error(t, model.AcknowledgeAgencyOpsReview(db, []model.AgencyOpsReview{proofs[0], bad}, at))
+				var check model.AgencyOpsEvent
+				require.NoError(t, db.First(&check, ids[0]).Error)
+				require.Equal(t, original[0], check)
+				bad = proofs[0]
+				bad.EventID = "different"
+				require.Error(t, model.AcknowledgeAgencyOpsReview(db, []model.AgencyOpsReview{bad}, at))
+				require.Error(t, model.AcknowledgeAgencyOpsReview(db, []model.AgencyOpsReview{proofs[0], proofs[0]}, at))
+				for range 2 {
+					require.NoError(t, model.AcknowledgeAgencyOpsReview(db, proofs, at))
+				}
+				var stored []model.AgencyOpsEvent
+				require.NoError(t, db.Order("id").Find(&stored).Error)
+				require.Len(t, stored, len(original))
+				for i, row := range stored {
+					original[i].ReviewedAtMS = at
+					if i < 3 {
+						require.Less(t, len(row.Payload), len(original[i].Payload))
+						require.True(t, row.StoredAgencyBody())
+						raw, err := row.OriginalAgencyPayload()
+						require.NoError(t, err)
+						row.Payload = model.AgencyOpsPayload(raw)
+					}
+					require.Equal(t, original[i], row)
+				}
+				preview, _, err := model.ReadAgencyOpsStorage(db, cutoff, 0)
+				require.NoError(t, err)
+				require.Equal(t, "already_compressed", preview.Items[0].Reason)
+				candidates, _, err := model.ReadAgencyOpsRetention(db, cutoff, 0)
+				require.NoError(t, err)
+				for _, item := range candidates {
+					require.Greater(t, item.ID, ids[2])
+				}
+				_, _, err = model.RestoreAgencyOpsInline(db, 0, true)
+				require.Error(t, err)
+				t.Setenv("OPS_DISTRIBUTOR_OUTBOX_D1", "false")
+				t.Setenv("OPS_GATEWAY_ID", "other")
+				_, _, err = model.RestoreAgencyOpsInline(db, 0, true)
+				require.Error(t, err)
+				t.Setenv("OPS_GATEWAY_ID", "local-fixture")
+				tampered := stored[0]
+				tampered.Payload = tampered.Payload[:len(tampered.Payload)-7] + `AAAAA"}`
+				_, err = tampered.OriginalAgencyPayload()
+				require.Error(t, err)
+				n, _, err := model.RestoreAgencyOpsInline(db, 0, false)
+				require.NoError(t, err)
+				require.Equal(t, 3, n)
+				require.NoError(t, db.Model(&stored[0]).Update("status", "retry").Error)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					b, e := io.ReadAll(r.Body)
+					assert.NoError(t, e)
+					assert.Equal(t, `{"schemaVersion":"1","events":[`+string(original[0].Payload)+`]}`, string(b))
+					_, _ = w.Write([]byte(`{"data":{"durable":true,"accepted":["proof-0"]}}`))
+				}))
+				defer server.Close()
+				sender, err := New(db, server.URL, "local-fixture", "local-fixture")
+				require.NoError(t, err)
+				_, err = sender.Step(t.Context())
+				require.NoError(t, err)
+				n, _, err = model.RestoreAgencyOpsInline(db, 0, true)
+				require.NoError(t, err)
+				require.Equal(t, 3, n)
+				n, _, err = model.RestoreAgencyOpsInline(db, 0, true)
+				require.NoError(t, err)
+				require.Zero(t, n)
+				var restored []model.AgencyOpsEvent
+				require.NoError(t, db.Order("id").Find(&restored).Error)
+				require.Len(t, restored, len(original))
+				require.Equal(t, original[1:], restored[1:])
+				require.Equal(t, original[0].Payload, restored[0].Payload)
+				require.Equal(t, "delivered", restored[0].Status)
+				require.Equal(t, 1, restored[0].Attempts)
+			})
 			t.Run("mixed queue and lease expiry", func(t *testing.T) {
 				now := time.UnixMilli(1700000000000)
 				ms := now.UnixMilli()

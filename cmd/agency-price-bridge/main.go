@@ -72,7 +72,7 @@ func run() error {
 		return err
 	}
 	review := input.Action == "events-stats-flush" || input.Action == "events-retention-restore" || input.Action == "events-retention-read" || input.Action == "events-retention-compact" || input.Action == "events-review" || input.Action == "events-review-ack" || input.Action == "withdrawal-create" || input.Action == "withdrawal-action" || input.Action == "identity" || input.Action == "reconciliation-read" || input.Action == "platform-read" || input.Action == "platform-apply"
-	review = review || input.Action == "events-storage-preview"
+	review = review || input.Action == "events-storage-preview" || input.Action == "events-inline-restore"
 	many := input.Action == "read-many" || input.Action == "directory-read" || input.Action == "customers-read" || input.Action == "payout-read" || input.Action == "distributor-provision" || input.Action == "credential-apply" || review
 	if (input.AgencyID <= 0 && !many) || (!review && input.Action != "read" && input.Action != "read-many" && input.Action != "apply" && input.Action != "directory-read" && input.Action != "directory-apply" && input.Action != "customers-read" && input.Action != "customer-transfer" && input.Action != "payout-read" && input.Action != "payout-apply" && input.Action != "customer-provision" && input.Action != "distributor-provision" && input.Action != "credential-apply") || len(input.Customers) > 1000 || len(input.Children) > 1000 {
 		return fmt.Errorf("invalid bounded bridge request")
@@ -138,6 +138,11 @@ func run() error {
 		var count int
 		count, err = model.FlushAgencyOpsStats(model.DB.WithContext(ctx), time.Now().UnixMilli(), input.StatsForce)
 		result = map[string]any{"emitted": count}
+	} else if input.Action == "events-inline-restore" {
+		var count int
+		var next int64
+		count, next, err = model.RestoreAgencyOpsInline(model.DB.WithContext(ctx), input.RetentionAfterID, input.RetentionApply)
+		result = map[string]any{"restored": count, "next": next, "applied": input.RetentionApply}
 	} else if input.Action == "events-retention-restore" {
 		var count int
 		var next int64
@@ -162,7 +167,11 @@ func run() error {
 		for _, event := range events {
 			items = append(items, map[string]any{"id": event.ID, "hash": event.PayloadHash, "payload": string(event.Payload)})
 		}
-		result = map[string]any{"items": items}
+		reply := map[string]any{"items": items}
+		if scope := model.AgencyOpsReviewScope(); scope != "" {
+			reply["outboxD1"] = scope
+		}
+		result = reply
 	} else if input.Action == "events-review-ack" {
 		err = model.AcknowledgeAgencyOpsReview(model.DB.WithContext(ctx), input.Reviews, input.ReviewAtMS)
 		result = map[string]any{"reviewed": len(input.Reviews)}

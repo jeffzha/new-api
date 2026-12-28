@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/pkg/syncarchive"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/schema"
@@ -71,8 +70,10 @@ type AgencyOpsSenderLease struct {
 func (AgencyOpsSenderLease) TableName() string { return AgencyTablePrefix + "ops_sender_lease" }
 
 type AgencyOpsReview struct {
-	ID   int64  `json:"id"`
-	Hash string `json:"hash"`
+	EventID  string `json:"eventId,omitempty"`
+	OutboxD1 string `json:"outboxD1,omitempty"`
+	ID       int64  `json:"id"`
+	Hash     string `json:"hash"`
 }
 
 // Each immutable event is reviewed once, not every business row every night.
@@ -88,7 +89,7 @@ func ReadAgencyOpsReview(db *gorm.DB, beforeMS int64) ([]AgencyOpsEvent, error) 
 	}
 	size, count := 0, 0
 	for i := range rows {
-		body, err := syncarchive.Resolve(os.Getenv("OPS_DISTRIBUTOR_ARCHIVE_DIR"), []byte(rows[i].Payload))
+		body, err := rows[i].OriginalAgencyPayload()
 		if err != nil {
 			return nil, err
 		}
@@ -107,13 +108,23 @@ func AcknowledgeAgencyOpsReview(db *gorm.DB, rows []AgencyOpsReview, atMS int64)
 	if len(rows) == 0 || len(rows) > 100 || atMS <= 0 || atMS > time.Now().Add(time.Minute).UnixMilli() {
 		return fmt.Errorf("invalid Ops review acknowledgement")
 	}
+	packed, err := prepareReviewEncoding(db, rows, atMS)
+	if err != nil {
+		return err
+	}
 	return db.Transaction(func(tx *gorm.DB) error {
 		for _, row := range rows {
 			if row.ID <= 0 || len(row.Hash) != 64 {
 				return fmt.Errorf("invalid Ops review identity")
 			}
-			result := tx.Model(&AgencyOpsEvent{}).Where("id = ? AND payload_hash = ? AND reviewed_at_ms = ?", row.ID, row.Hash, 0).
-				Update("reviewed_at_ms", atMS)
+			query := tx.Model(&AgencyOpsEvent{}).Where("id = ? AND payload_hash = ? AND reviewed_at_ms = ?", row.ID, row.Hash, 0)
+			updates := map[string]any{"reviewed_at_ms": atMS}
+			if encoded, ok := packed[row.ID]; ok {
+				source := encoded.source
+				query = query.Where("event_id = ? AND payload = ? AND delivered_ms = ? AND status = 'delivered' AND lease_until = 0 AND lease_token = '' AND error_code = ''", source.EventID, source.Payload, source.DeliveredMS)
+				updates["payload"] = encoded.packed
+			}
+			result := query.Updates(updates)
 			if result.Error != nil {
 				return result.Error
 			}

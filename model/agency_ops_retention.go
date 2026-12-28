@@ -27,7 +27,7 @@ func ReadAgencyOpsRetention(db *gorm.DB, beforeMS, afterID int64) ([]AgencyOpsEv
 			afterID = row.ID
 			continue
 		}
-		if syncarchive.IsReference([]byte(row.Payload)) || len(row.Payload) <= len(`{"_syncArchiveV1":"`)+129+2 {
+		if row.StoredAgencyBody() || len(row.Payload) <= len(`{"_syncArchiveV1":"`)+129+2 {
 			afterID = row.ID
 			continue
 		}
@@ -59,8 +59,8 @@ func CompactAgencyOpsEvents(db *gorm.DB, beforeMS int64, proofs []AgencyOpsRevie
 		if row.PayloadHash != proof.Hash || row.Status != "delivered" || row.DeliveredMS <= 0 || row.DeliveredMS >= beforeMS || row.CreatedAtMS >= beforeMS || row.ReviewedAtMS <= 0 {
 			return fmt.Errorf("Ops retention receipt mismatch")
 		}
-		if syncarchive.IsReference([]byte(row.Payload)) {
-			body, err := syncarchive.Resolve(root, []byte(row.Payload))
+		if row.StoredAgencyBody() {
+			body, err := row.OriginalAgencyPayload()
 			if err != nil {
 				return err
 			}
@@ -101,6 +101,15 @@ func CompactAgencyOpsEvents(db *gorm.DB, beforeMS int64, proofs []AgencyOpsRevie
 // RestoreAgencyOpsEvents materializes archived bodies before an old-binary
 // rollback. It never changes delivery state, hashes or business accounting.
 func RestoreAgencyOpsEvents(db *gorm.DB, afterID int64, apply bool) (int, int64, error) {
+	return restoreAgencyOpsEvents(db, afterID, apply, false)
+}
+
+// RestoreAgencyOpsInline leaves external archive packs and references alone.
+func RestoreAgencyOpsInline(db *gorm.DB, afterID int64, apply bool) (int, int64, error) {
+	return restoreAgencyOpsEvents(db, afterID, apply, true)
+}
+
+func restoreAgencyOpsEvents(db *gorm.DB, afterID int64, apply, inlineOnly bool) (int, int64, error) {
 	if afterID < 0 {
 		return 0, afterID, fmt.Errorf("invalid Ops restore cursor")
 	}
@@ -110,24 +119,28 @@ func RestoreAgencyOpsEvents(db *gorm.DB, afterID int64, apply bool) (int, int64,
 	}
 	count := 0
 	for _, row := range rows {
+		previous := afterID
 		afterID = row.ID
-		if !syncarchive.IsReference([]byte(row.Payload)) {
+		if !row.inline() && (inlineOnly || !syncarchive.IsReference([]byte(row.Payload))) {
 			continue
 		}
-		body, err := syncarchive.Resolve(os.Getenv("OPS_DISTRIBUTOR_ARCHIVE_DIR"), []byte(row.Payload))
+		if apply && row.inline() && AgencyOpsReviewScope() != "" {
+			return count, previous, fmt.Errorf("disable outbox D1 writes before restore")
+		}
+		body, err := row.OriginalAgencyPayload()
 		if err != nil {
-			return count, afterID, err
+			return count, previous, err
 		}
 		if syncarchive.Digest(body) != row.PayloadHash {
-			return count, afterID, fmt.Errorf("Ops restore hash mismatch")
+			return count, previous, fmt.Errorf("Ops restore hash mismatch")
 		}
 		if apply {
 			result := db.Model(&AgencyOpsEvent{}).Where("id = ? AND payload = ? AND payload_hash = ?", row.ID, row.Payload, row.PayloadHash).Update("payload", AgencyOpsPayload(body))
 			if result.Error != nil {
-				return count, afterID, result.Error
+				return count, previous, result.Error
 			}
 			if result.RowsAffected != 1 {
-				return count, afterID, fmt.Errorf("Ops restore concurrent change")
+				return count, previous, fmt.Errorf("Ops restore concurrent change")
 			}
 		}
 		count++

@@ -323,7 +323,7 @@ func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 		}
 		size := 0
 		for _, row := range candidates {
-			if row.ErrorCode == "delivery_isolate" && len(leased) > 0 {
+			if (row.ErrorCode == "delivery_isolate" || row.StoredAgencyBody()) && len(leased) > 0 {
 				break
 			}
 			if size+len(row.Payload) > 500*1024 && len(leased) > 0 {
@@ -341,7 +341,7 @@ func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 				leased = append(leased, row)
 				size += len(row.Payload)
 			}
-			if row.ErrorCode == "delivery_isolate" {
+			if row.ErrorCode == "delivery_isolate" || row.StoredAgencyBody() {
 				break
 			}
 		}
@@ -384,6 +384,14 @@ func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 		}
 		return wait, nil
 	}
+	// A manually requeued stored event must leave the database transaction
+	// before any archive I/O. Never transmit a locator or a compressed envelope.
+	var restoreErr error
+	if len(leased) == 1 && leased[0].StoredAgencyBody() {
+		var raw []byte
+		raw, restoreErr = leased[0].OriginalAgencyPayload()
+		leased[0].Payload = model.AgencyOpsPayload(raw)
+	}
 	var body bytes.Buffer
 	body.WriteString(`{"schemaVersion":"1","events":[`)
 	for i, row := range leased {
@@ -414,7 +422,11 @@ func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 	}
 	request.Header.Set("X-Gateway-Id", s.Gateway)
 	request.Header.Set("X-Gateway-Key", s.Key)
-	response, sendErr := s.Client.Do(request)
+	var response *http.Response
+	sendErr := restoreErr
+	if sendErr == nil {
+		response, sendErr = s.Client.Do(request)
+	}
 	s.peerGzip.Store(false)
 	ack := map[string]bool{}
 	invalid := false

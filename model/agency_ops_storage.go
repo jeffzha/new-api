@@ -20,6 +20,7 @@ type AgencyOpsStorageItem struct {
 	CreatedAtMS  int64  `json:"createdAtMs"`
 	DeliveredMS  int64  `json:"-"`
 	ReviewedAtMS int64  `json:"-"`
+	Compressed   bool   `json:"-"`
 	Archived     bool   `json:"-"`
 }
 
@@ -42,7 +43,7 @@ func ReadAgencyOpsStorage(db *gorm.DB, beforeMS, afterID int64) (*AgencyOpsStora
 	}
 	prefix := `{"_syncArchiveV1":"`
 	var rows []AgencyOpsStorageItem
-	err := db.Model(&AgencyOpsEvent{}).Select("id,event_id,status AS state,created_at_ms,delivered_ms,reviewed_at_ms,"+sizeSQL+" AS body_bytes,substr(payload,1,?)=? AS archived", len(prefix), prefix).Where("id > ?", afterID).Order("id").Limit(101).Scan(&rows).Error
+	err := db.Model(&AgencyOpsEvent{}).Select("id,event_id,status AS state,created_at_ms,delivered_ms,reviewed_at_ms,"+sizeSQL+" AS body_bytes,substr(payload,1,?)=? AS archived,substr(payload,1,?)=? AS compressed", len(prefix), prefix, len(outboxPrefix), outboxPrefix).Where("id > ?", afterID).Order("id").Limit(101).Scan(&rows).Error
 	if err != nil {
 		return nil, nil, err
 	}
@@ -59,6 +60,8 @@ func ReadAgencyOpsStorage(db *gorm.DB, beforeMS, afterID int64) (*AgencyOpsStora
 		row := &page.Items[i]
 		page.Next = row.ID
 		switch {
+		case row.Compressed:
+			row.Reason = "already_compressed"
 		case row.Archived:
 			row.Reason = "already_archived"
 		case row.State != "delivered":

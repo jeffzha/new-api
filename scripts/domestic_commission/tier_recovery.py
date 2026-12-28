@@ -1,5 +1,6 @@
 """Offline build input for one approved Hub recovery. Never invokes Docker or SQL."""
 import hashlib
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -28,32 +29,71 @@ PRICING_SOURCES = {
 }
 
 
-def _verify_pricing_pair(repo, slots, hub):
-    if not hub or any(rev != PRICING or sha != PRICING_BINARY for rev, _, sha in slots.values()):
-        raise ValueError('pricing requires three identical reviewed producers and the matching Hub')
-    rows = subprocess.check_output(['git', '--no-replace-objects', 'ls-tree', '-z', PRICING,
-                                    '--', *PRICING_SOURCES], cwd=repo).decode('ascii').split('\0')
+# Independent offline review of the CN outbox + paid-after-trial build. Not a
+# routing approval. Once D1 or v2 is in use the old fleet is NOT a read fallback.
+OUTBOX = 'da1308232561cbf266d6e1653ffae2cf77de08e5'
+OUTBOX_REVIEW = '61edc6758359f05aa69829e69e31abbf93c9681fe43ef37ddae937560b3065cb'
+
+
+def _verify_sources(repo, revision, sources):
+    rows = subprocess.check_output(['git', '--no-replace-objects', 'ls-tree', '-z', revision,
+                                    '--', *sources], cwd=repo).decode('ascii').split('\0')
     expected = {('100644 blob ' if name.endswith('.go') else '040000 tree ') + oid + '\t' + name
-                for name, oid in PRICING_SOURCES.items()}
+                for name, oid in sources.items()}
     if len(rows) != len(expected) + 1 or rows[-1] or set(rows[:-1]) != expected:
         raise ValueError('unreviewed tier refund sources')
-    with Path(hub).open('rb') as src:
-        if hashlib.file_digest(src, 'sha256').hexdigest() != PRICING_HUB:
-            raise ValueError('unreviewed pricing Hub artifact')
 
 
-def refund_fleet_ldflag(repo, slots, *, pricing_hub=None):
+def _verify_outbox_pair(repo, slots, hub, bridge, indexes, review, scope):
+    if not all((hub, bridge, indexes, review)) or scope != 'tenant_37d7eee224105e97/gateway-production':
+        raise ValueError('complete domestic outbox pair and independent review required')
+    raw = Path(review).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != OUTBOX_REVIEW:
+        raise ValueError('unreviewed outbox release')
+    record = json.loads(raw)
+    site = record['site']
+    tree = subprocess.check_output(['git', '--no-replace-objects', 'rev-parse', OUTBOX + '^{tree}'],
+                                   cwd=repo).decode('ascii').strip()
+    if (record['schema'] != 'domestic-finance-paired28-independent-v1' or record['commit'] != OUTBOX
+            or record['base'] != PRICING or record['fixAncestor'] != FIX or record['tree'] != tree
+            or site['tenant'] + '/' + site['gateway'] != scope or record['previousSources'] != PRICING_SOURCES
+            or record['sources'].keys() != PRICING_SOURCES.keys()):
+        raise ValueError('outbox review does not match the product checkout')
+    _verify_sources(repo, OUTBOX, record['sources'])
+    artifacts = record['artifacts']
+    if any(rev != OUTBOX or sha != artifacts['new-api'] for rev, _, sha in slots.values()):
+        raise ValueError('three matching outbox producers required')
+    for name, path in (('agency-hub', hub), ('agency-price-bridge', bridge), ('agency-queue-indexes', indexes)):
+        with Path(path).open('rb') as src:
+            if hashlib.file_digest(src, 'sha256').hexdigest() != artifacts[name]:
+                raise ValueError('unreviewed outbox artifact: ' + name)
+
+
+def refund_fleet_ldflag(repo, slots, *, pricing_hub=None, outbox_review=None, outbox_scope=None,
+                        outbox_bridge=None, outbox_indexes=None):
     """Supply the verified product checkout and three independently approved release artifacts.
 
     Each role maps to (commit, extracted executable, manifest sha256). The release
     process must verify manifest provenance and handle deployment locking separately.
-    For PRICING only, supply pricing_hub extracted from the paired ordinary Hub image.
+    PRICING and OUTBOX require pricing_hub from the paired ordinary Hub image.
+    OUTBOX also requires the pinned independent review, tenant/gateway scope,
+    bridge and index binaries. Never install this recovery build as the worker.
     """
     if set(slots) != set(ROLES):
         raise ValueError('exactly three reviewed product Gateway slots required')
     pricing = any(rev == PRICING for rev, _, _ in slots.values())
-    if pricing:
-        _verify_pricing_pair(repo, slots, pricing_hub)
+    outbox = any(rev == OUTBOX for rev, _, _ in slots.values())
+    if outbox:
+        _verify_outbox_pair(repo, slots, pricing_hub, outbox_bridge, outbox_indexes, outbox_review, outbox_scope)
+    elif any(x is not None for x in (outbox_review, outbox_scope, outbox_bridge, outbox_indexes)):
+        raise ValueError('outbox evidence requires its exact Gateway release')
+    elif pricing:
+        if not pricing_hub or any(rev != PRICING or sha != PRICING_BINARY for rev, _, sha in slots.values()):
+            raise ValueError('pricing requires three identical reviewed producers and the matching Hub')
+        _verify_sources(repo, PRICING, PRICING_SOURCES)
+        with Path(pricing_hub).open('rb') as src:
+            if hashlib.file_digest(src, 'sha256').hexdigest() != PRICING_HUB:
+                raise ValueError('unreviewed pricing Hub artifact')
     elif pricing_hub is not None:
         raise ValueError('pricing Hub requires its exact Gateway release')
     pins = []
@@ -62,7 +102,7 @@ def refund_fleet_ldflag(repo, slots, *, pricing_hub=None):
         if not re.fullmatch('[0-9a-f]{40}', revision) or not re.fullmatch('[0-9a-f]{64}', expected):
             raise ValueError('full release identities required')
         subprocess.run(['git', '--no-replace-objects', 'merge-base', '--is-ancestor', FIX, revision], cwd=repo, check=True)
-        if not pricing:
+        if not pricing and not outbox:
             paths = ['pkg/agencycontract']
             if revision == PAID_REPLAY and expected != PAID_REPLAY_BINARY:
                 raise ValueError('unreviewed paid replay build')

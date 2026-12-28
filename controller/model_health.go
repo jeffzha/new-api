@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/service/modelhealth"
 	"github.com/gin-gonic/gin"
@@ -61,7 +62,14 @@ func RegisterModelHealthRoutes(r *gin.RouterGroup, guard func(authz.Permission) 
 			limit = 20
 		}
 		result, err := modelhealth.List(c.Request.Context(), modelhealth.Filter{Search: c.Query("q"), Channel: c.Query("channel"), Kind: c.Query("type"), Group: c.Query("group"), Endpoint: c.Query("endpoint"), State: c.Query("state"), From: modelHealthNumber(c, "from"), To: modelHealthNumber(c, "to"), Page: int(modelHealthNumber(c, "page")), Limit: limit})
-		modelHealthReply(c, result, err)
+		visible := map[int][]string{}
+		for _, row := range result.Rows {
+			visible[row.ChannelID] = append(visible[row.ChannelID], row.Model)
+		}
+		modelHealthReply(c, struct {
+			modelhealth.Overview
+			Routes map[int][]service.RouteStatus `json:"route_states"`
+		}{result, service.RouteStatuses(visible)}, err)
 	})
 	reads.GET("/capabilities", func(c *gin.Context) {
 		id, role := c.GetInt("id"), c.GetInt("role")

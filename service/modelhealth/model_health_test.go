@@ -963,6 +963,30 @@ func TestModelMockChannelIsExcludedFromHealthMonitoring(t *testing.T) {
 	assert.Equal(t, Outcomes{UserCount: 2, UserOK: 2}, result.Outcomes)
 }
 
+func TestAutoDisabledRouteIsVisibleOnlyForReview(t *testing.T) {
+	db := healthDB(t)
+	migrateHealth(t, db)
+	sel, _ := seedHealth(t, db, "llm")
+	ctx := context.Background()
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", sel.Channel).Update("status", common.ChannelStatusAutoDisabled).Error)
+	result, err := List(ctx, Filter{Channel: fmt.Sprint(sel.Channel), Limit: 20})
+	require.NoError(t, err)
+	require.Len(t, result.Rows, 1)
+	assert.True(t, result.Rows[0].Paused)
+	for _, ep := range result.Rows[0].Details {
+		assert.Zero(t, ep.NextAt)
+	}
+	_, err = GetPlan(ctx, sel)
+	assert.True(t, IsValidation(err))
+	targets, err := catalog(db, sel.Channel)
+	require.NoError(t, err)
+	assert.Empty(t, targets)
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", sel.Channel).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	result, err = List(ctx, Filter{Channel: fmt.Sprint(sel.Channel), Limit: 20})
+	require.NoError(t, err)
+	assert.Empty(t, result.Rows)
+}
+
 func TestQueuedDetectionIsNotSubmittedAfterTargetIsRetired(t *testing.T) {
 	for _, retired := range []string{"channel disabled", "channel deleted", "channel excluded", "model disabled", "model removed"} {
 		t.Run(retired, func(t *testing.T) {

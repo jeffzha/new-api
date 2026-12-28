@@ -96,6 +96,7 @@ import {
   type CodexUsageDialogData,
 } from './dialogs/codex-usage-dialog'
 import { NumericSpinnerInput } from './numeric-spinner-input'
+import { RouteIndicator } from './route-status'
 
 function parseIonetMeta(otherInfo: string | null | undefined): null | {
   source?: string
@@ -990,7 +991,8 @@ export function useChannelsColumns(
               ? `${t(config.label)} (${enabledCount}/${keySize})`
               : t(config.label)
 
-          // Auto-disabled: show reason and time tooltip
+          const route = <RouteIndicator states={channel.routeStates} />
+          // Keep the original disable reason and timestamp available on hover.
           if (status === 3) {
             let statusReason = ''
             let statusTime = ''
@@ -1013,12 +1015,16 @@ export function useChannelsColumns(
                 <TooltipProvider delay={100}>
                   <Tooltip>
                     <TooltipTrigger render={<span />}>
-                      <StatusBadge
-                        label={label}
-                        variant={config.variant}
-                        size='sm'
-                        copyable={false}
-                      />
+                      {channel.routeStates?.length ? (
+                        route
+                      ) : (
+                        <StatusBadge
+                          label={label}
+                          variant={config.variant}
+                          size='sm'
+                          copyable={false}
+                        />
+                      )}
                     </TooltipTrigger>
                     <TooltipContent side='top' className='max-w-xs'>
                       <div className='space-y-1 text-xs'>
@@ -1041,12 +1047,17 @@ export function useChannelsColumns(
           }
 
           return (
-            <StatusBadge
-              label={label}
-              variant={config.variant}
-              size='sm'
-              copyable={false}
-            />
+            <div className='grid justify-items-start gap-0.5'>
+              {!(status === 3 && channel.routeStates?.length) && (
+                <StatusBadge
+                  label={label}
+                  variant={config.variant}
+                  size='sm'
+                  copyable={false}
+                />
+              )}
+              {route}
+            </div>
           )
         },
         filterFn: (row, id, value) => {

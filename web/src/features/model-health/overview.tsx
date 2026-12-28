@@ -28,6 +28,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { TableScrollArea } from '@/components/ui/table-scroll-area'
+import { RouteIndicator } from '@/features/channels/components/route-status'
 import { CompactDateTimeRangePicker } from '@/features/usage-logs/components/compact-date-time-range-picker'
 import { toIntlLocale } from '@/i18n/languages'
 import dayjs from '@/lib/dayjs'
@@ -157,6 +158,8 @@ export function HealthOverview(props: {
       )
     },
     staleTime: 20000,
+    refetchInterval: (q) =>
+      Object.keys(q.state.data?.route_states ?? {}).length ? 15000 : false,
     placeholderData: keepPreviousData,
   })
   const { table } = useDataTable({
@@ -375,7 +378,7 @@ export function HealthOverview(props: {
                 </span>
               </h2>
               <span className='text-muted-foreground text-xs'>
-                {t('Enabled channels and models only')}
+                {t('Enabled and auto-disabled channels')}
               </span>
             </div>
             <div
@@ -414,6 +417,17 @@ export function HealthOverview(props: {
                             {r.channel}{' '}
                             <span className='opacity-60'>#{r.channel_id}</span>
                           </div>
+                          <RouteIndicator
+                            states={
+                              query.data?.route_states === null
+                                ? null
+                                : query.data?.route_states?.[
+                                    r.channel_id
+                                  ]?.filter(
+                                    (s) => !s.model || s.model === r.model
+                                  )
+                            }
+                          />
                         </div>
                       ),
                     },
@@ -489,7 +503,7 @@ export function HealthOverview(props: {
                       header: <div className='text-right'>{t('Actions')}</div>,
                       cell: (r) => (
                         <div className='flex justify-end'>
-                          {props.access.probe && r.details[0] && (
+                          {props.access.probe && !r.paused && r.details[0] && (
                             <Button
                               variant='outline'
                               size='sm'
@@ -603,7 +617,7 @@ export function HealthOverview(props: {
                 </div>
               </dl>
               <div className='flex flex-wrap gap-2'>
-                {props.access.probe && (
+                {props.access.probe && !row.paused && (
                   <Button
                     onClick={() =>
                       setProbe({
@@ -616,7 +630,7 @@ export function HealthOverview(props: {
                     {t('Run detection')}
                   </Button>
                 )}
-                {props.access.rules && (
+                {props.access.rules && !row.paused && (
                   <Button
                     variant='outline'
                     onClick={() => {
@@ -729,6 +743,11 @@ function ProbeDialog(props: {
     queryFn: ({ signal }) => loadHealth<Plan>('/plan', selection, signal),
     retry: false,
     staleTime: 0,
+    refetchInterval: (query) =>
+      query.state.data?.blocked.length === 1 &&
+      query.state.data.blocked[0] === 'Monitoring queue is at capacity'
+        ? 5000
+        : false,
   })
   const mutation = useMutation({
     mutationFn: (p: Plan) =>

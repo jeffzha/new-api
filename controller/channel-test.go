@@ -958,13 +958,19 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 		testModel = common.GetContextKeyString(result.context, constant.ContextKeyOriginalModel)
 	}
 	if allowDisable && isChannelEnabled && shouldBanChannel && channel.GetAutoBan() {
-		processChannelError(result.context, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, usingKey, channel.GetAutoBan()), newAPIError, nil)
-		summary.Disabled++
+		// The summary counts committed status changes, not failed probes.
+		chErr := *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, usingKey, false)
+		processChannelError(result.context, chErr, newAPIError, nil)
+		chErr.AutoBan = true
+		if newAPIError.StatusCode == http.StatusUnauthorized && service.DisableChannel(chErr, newAPIError.MaskSensitiveErrorWithStatusCode()) {
+			summary.Disabled++
+		}
 	}
 
 	if result.localErr == nil && !isChannelEnabled && service.ShouldEnableChannel(newAPIError, channel.Status) {
-		service.EnableChannel(channel.Id, usingKey, channel.Name)
-		summary.Enabled++
+		if service.EnableChannel(channel.Id, usingKey, channel.Name) {
+			summary.Enabled++
+		}
 	}
 
 	if testModel == "" {
@@ -1118,6 +1124,11 @@ func runChannelTestTask(ctx context.Context, mode string, notify bool, report fu
 		mode = operation_setting.GetMonitorSetting().ChannelTestMode
 	}
 	selected := selectChannelsForAutomaticTest(channels, mode)
+	if !notify {
+		selected = lo.Filter(selected, func(ch *model.Channel, _ int) bool {
+			return !service.IsMediaRoute(ch) && (mode != operation_setting.ChannelTestModePassiveRecovery || common.AutomaticEnableChannelEnabled)
+		})
+	}
 	allowDisable := mode != operation_setting.ChannelTestModePassiveRecovery
 	concurrency := operation_setting.GetMonitorSetting().ChannelTestConcurrency
 	summary := performChannelTests(ctx, selected, testUserID, allowDisable, concurrency, report)

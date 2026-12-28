@@ -23,11 +23,12 @@ const (
 )
 
 type workerState struct {
-	Owner       string   `json:"owner"`
-	ExpiresAt   int64    `json:"expires_at"`
-	Credentials []string `json:"credentials"`
-	Receivers   []string `json:"receivers"`
-	BindingMode string   `json:"binding_mode,omitempty"`
+	Owner       string            `json:"owner"`
+	ExpiresAt   int64             `json:"expires_at"`
+	Credentials []string          `json:"credentials"`
+	ProbeIssues map[string]string `json:"probe_issues,omitempty"`
+	Receivers   []string          `json:"receivers"`
+	BindingMode string            `json:"binding_mode,omitempty"`
 }
 
 func (s workerState) active(now int64) bool {
@@ -43,6 +44,24 @@ func (s workerState) hasProbe(p Template, t Target) bool {
 		return slices.Contains(s.Credentials, probeTargetBinding(p, t, u.Host))
 	}
 	return slices.Contains(s.Credentials, hash(p.Credential, "https://"+u.Host))
+}
+
+// Only publish fixed, non-sensitive diagnostics for this exact template and
+// target. Older executors have no diagnostics and retain the generic message.
+func (s workerState) probeIssue(p Template, t Target) string {
+	if u, err := checkedURL(t.base); err == nil && s.BindingMode == "platform-target-v2" {
+		switch s.ProbeIssues[probeTargetBinding(p, t, u.Host)] {
+		case "quota":
+			return "Dedicated monitoring token quota exhausted"
+		case "expired":
+			return "Dedicated monitoring token expired"
+		case "disabled":
+			return "Dedicated monitoring token disabled"
+		case "model":
+			return "Model not allowed by the dedicated monitoring token"
+		}
+	}
+	return "Dedicated probe credential missing or not bound to this upstream"
 }
 
 // Gateway credentials authorize a particular template revision. An unsupported
@@ -70,7 +89,8 @@ func workerBindings(db *gorm.DB) (workerState, error) {
 	if os.Getenv("MODEL_HEALTH_GATEWAY_URL") != "" {
 		s.BindingMode = "platform-target-v2"
 		var err error
-		s.Credentials, err = gatewayProbeBindings(db)
+		s.ProbeIssues = make(map[string]string)
+		s.Credentials, err = gatewayProbeBindings(db, s.ProbeIssues)
 		if err != nil {
 			return workerState{}, err
 		}
@@ -137,7 +157,7 @@ func checkProbeWorker(db *gorm.DB, p Template, t Target, now int64) error {
 		return invalid("Monitoring worker is disabled")
 	}
 	if !s.hasProbe(p, t) {
-		return invalid("Dedicated probe credential missing or not bound to this upstream")
+		return invalid(s.probeIssue(p, t))
 	}
 	return nil
 }

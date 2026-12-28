@@ -197,6 +197,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		channel, channelErr := getChannel(c, relayInfo, retryParam)
 		if channelErr != nil {
+			if channelErr.GetErrorCode() == "upstream_retry_after" && newAPIError != nil {
+				break
+			}
 			logger.LogError(c, channelErr.Error())
 			newAPIError = channelErr
 			break
@@ -246,6 +249,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 		attempt.FinishRelay(newAPIError)
+		service.FinishRoute(c, newAPIError)
 		service.ObserveOPSReservationAttempt(relayInfo, newAPIError)
 
 		if newAPIError == nil {
@@ -258,7 +262,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
-		if service.OPSReservationRequiresReconciliation(relayInfo) || !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
+		if c.Writer.Written() || service.OPSReservationRequiresReconciliation(relayInfo) || !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
 			break
 		}
 	}
@@ -357,14 +361,19 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 			autoBanInt = 0
 		}
 		return &model.Channel{
-			Id:      c.GetInt("channel_id"),
-			Type:    c.GetInt("channel_type"),
-			Name:    c.GetString("channel_name"),
-			AutoBan: &autoBanInt,
+			Id:          c.GetInt("channel_id"),
+			ChannelInfo: model.ChannelInfo{IsMultiKey: common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey)},
+			Type:        c.GetInt("channel_type"),
+			Name:        c.GetString("channel_name"),
+			AutoBan:     &autoBanInt,
 		}, nil
 	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
 	if err != nil {
+		if wait := service.RouteWaitSeconds(err); wait > 0 {
+			c.Header("Retry-After", fmt.Sprint(wait))
+			return nil, types.NewErrorWithStatusCode(err, "upstream_retry_after", http.StatusTooManyRequests, types.ErrOptionWithSkipRetry())
+		}
 		return nil, types.NewError(fmt.Errorf("获取分组 %s 下模型 %s 的可用渠道失败（retry）: %s", selectGroup, info.OriginModelName, err.Error()), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	if channel == nil {
@@ -381,7 +390,7 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 }
 
 func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
-	if openaiErr == nil {
+	if openaiErr == nil || c.GetBool("image_submission_uncertain") || service.GetChannelConstraints(c).SuppressesRetry() {
 		return false
 	}
 	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {
@@ -394,9 +403,6 @@ func shouldRetry(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) b
 		return false
 	}
 	if retryTimes <= 0 {
-		return false
-	}
-	if service.GetChannelConstraints(c).SuppressesRetry() {
 		return false
 	}
 	code := openaiErr.StatusCode
@@ -416,11 +422,7 @@ func processChannelError(c *gin.Context, channelError types.ChannelError, err *t
 	logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.Error())))
 	// 不要使用context获取渠道信息，异步处理时可能会出现渠道信息不一致的情况
 	// do not use context to get channel info, there may be inconsistent channel info when processing asynchronously
-	if service.ShouldDisableChannel(err) && channelError.AutoBan {
-		gopool.Go(func() {
-			service.DisableChannel(channelError, err.ErrorWithStatusCode())
-		})
-	}
+	service.HandleRouteDisable(c, channelError, err)
 
 	other := model.NewLogOther()
 	balanceAlert := upstreamalerts.AppendRelayError(other, err, c.GetString(common.RequestIdKey), channelError.ChannelId)
@@ -667,6 +669,9 @@ func executeTaskSubmissionWith(
 		if lockedCh, ok := relayInfo.LockedChannel.(*model.Channel); ok && lockedCh != nil {
 			channel = lockedCh
 			if retryParam.GetRetry() > 0 {
+				if _, err := service.PreparePreferredRoute(c, channel, "", relayInfo.OriginModelName, true); err != nil {
+					break
+				}
 				if setupErr := middleware.SetupContextForSelectedChannel(c, channel, relayInfo.OriginModelName); setupErr != nil {
 					taskErr = service.TaskErrorWrapperLocal(setupErr.Err, "setup_locked_channel_failed", http.StatusInternalServerError)
 					break
@@ -676,6 +681,9 @@ func executeTaskSubmissionWith(
 			var channelErr *types.NewAPIError
 			channel, channelErr = getChannel(c, relayInfo, retryParam)
 			if channelErr != nil {
+				if channelErr.GetErrorCode() == "upstream_retry_after" && taskErr != nil {
+					break
+				}
 				logger.LogError(c, channelErr.Error())
 				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", http.StatusInternalServerError)
 				break
@@ -705,6 +713,15 @@ func executeTaskSubmissionWith(
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		result, taskErr = submit(c, relayInfo)
 		attempt.FinishTask(taskErr)
+		var taskAPIError *types.NewAPIError
+		if taskErr != nil {
+			taskAPIError = types.WithOpenAIError(types.OpenAIError{Code: taskErr.Code, Message: taskErr.Message}, taskErr.StatusCode)
+		}
+		if taskErr != nil && (taskErr.LocalError || !c.GetBool("ops_task_ambiguous") && !c.GetBool("ops_task_rejected")) {
+			service.ReleaseRoute(c)
+		} else {
+			service.FinishRoute(c, taskAPIError)
+		}
 		if taskErr != nil && service.OPSReservationActive(relayInfo) {
 			code := types.ErrorCodeDoRequestFailed
 			if c.GetBool("ops_task_rejected") && !c.GetBool("ops_task_ambiguous") {
@@ -725,9 +742,8 @@ func executeTaskSubmissionWith(
 		}
 		// Record a financial provider rejection before task ownership guards
 		// stop retries. Those guards must not hide the failed upstream.
-		taskAPIError := types.WithOpenAIError(types.OpenAIError{Code: taskErr.Code, Message: taskErr.Message}, taskErr.StatusCode)
 		balanceFailure := !taskErr.LocalError && upstreamalerts.FromRelayError(taskAPIError) != nil
-		if balanceFailure {
+		if balanceFailure || !taskErr.LocalError && taskErr.StatusCode == 401 {
 			processChannelError(c,
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
@@ -756,11 +772,11 @@ func executeTaskSubmissionWith(
 			break
 		}
 
-		if !taskErr.LocalError && !balanceFailure {
+		if !taskErr.LocalError && !balanceFailure && taskErr.StatusCode != 401 {
 			processChannelError(c,
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
-				types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode),
+				taskAPIError,
 				relayInfo)
 		}
 
@@ -1000,7 +1016,7 @@ func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 }
 
 func shouldRetryTaskRelay(c *gin.Context, channelId int, taskErr *taskdto.TaskError, retryTimes int) bool {
-	if taskErr == nil || taskErr.NoRetry {
+	if taskErr == nil || taskErr.NoRetry || c.GetBool("ops_task_ambiguous") {
 		return false
 	}
 	if service.ShouldSkipRetryAfterChannelAffinityFailure(c) {

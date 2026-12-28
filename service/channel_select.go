@@ -112,7 +112,6 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 	var err error
 	selectGroup := param.TokenGroup
 	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
-	filters := GetChannelConstraints(param.Ctx).Filters
 
 	if param.TokenGroup == "auto" {
 		autoGroups := GetRequestAutoGroups(param.Ctx, userGroup)
@@ -131,6 +130,10 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 		}
 
+		// With cross-group routing, check every authorized healthy group before
+		// falling back to a single controlled probe on a cooling route.
+		allowLast := !crossGroupRetry || len(autoGroups)-startGroupIndex <= 1
+		var waiting error
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
 			// Calculate priorityRetry for current group
@@ -143,13 +146,24 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-			channel, _ = model.GetRandomSatisfiedChannel(
-				autoGroup,
-				param.ModelName,
-				priorityRetry,
-				filters,
-			)
+			channel, err = routeForGroup(param.Ctx, autoGroup, param.ModelName, priorityRetry, nil, allowLast)
+			if crossGroupRetry && RouteWaitSeconds(err) > 0 {
+				if waiting == nil || RouteWaitSeconds(err) < RouteWaitSeconds(waiting) {
+					waiting = err
+				}
+				channel, err = nil, nil
+			}
+			if err != nil {
+				return nil, autoGroup, err
+			}
 			if channel == nil {
+				if waiting != nil && i == len(autoGroups)-1 {
+					if allowLast {
+						return nil, autoGroup, waiting
+					}
+					allowLast, waiting, i = true, nil, startGroupIndex-1
+					continue
+				}
 				// Current group has no available channel for this model, try next group
 				// 当前分组没有该模型的可用渠道，尝试下一个分组
 				logger.LogDebug(param.Ctx, "No available channel in group %s for model %s at priorityRetry %d, trying next group", autoGroup, param.ModelName, priorityRetry)
@@ -186,12 +200,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			break
 		}
 	} else {
-		channel, err = model.GetRandomSatisfiedChannel(
-			param.TokenGroup,
-			param.ModelName,
-			param.GetRetry(),
-			filters,
-		)
+		channel, err = routeForGroup(param.Ctx, param.TokenGroup, param.ModelName, param.GetRetry(), nil, true)
 		if err != nil {
 			return nil, param.TokenGroup, err
 		}

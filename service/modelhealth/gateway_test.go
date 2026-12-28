@@ -792,6 +792,70 @@ func TestGatewayProbeUsesPlatformKeyPublicModelAndPinnedChannel(t *testing.T) {
 	assert.Empty(t, probeCredential(p, Target{base: "https://provider.example"}))
 }
 
+func TestProbeReadinessRejectsInvalidPlatformTokenBeforeScheduling(t *testing.T) {
+	db := healthDB(t)
+	migrateHealth(t, db)
+	ctx := t.Context()
+	sel, original := seedHealth(t, db, "video")
+	require.NoError(t, db.AutoMigrate(&model.User{}))
+	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&model.User{})) })
+	t.Setenv("MODEL_HEALTH_GATEWAY_URL", "https://gateway.example")
+	t.Setenv("MODEL_HEALTH_KEY_FIXTURE_ORIGIN", "https://gateway.example")
+	t.Setenv("MODEL_HEALTH_KEY_FIXTURE", "fixturekey")
+	user := model.User{Username: "monitor", Role: common.RoleAdminUser, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&user).Error)
+	now := time.Now().Unix()
+	token := model.Token{UserId: user.Id, Name: "model-health/fixture", Key: "fixturekey", Status: common.TokenStatusEnabled, ExpiredTime: now + 3600, RemainQuota: 1000, ModelLimitsEnabled: true, ModelLimits: sel.Model}
+	require.NoError(t, db.Create(&token).Error)
+	target, err := findTarget(db, sel.Channel, sel.Model, sel.Endpoint)
+	require.NoError(t, err)
+	rule := recommendedRule("video")
+	rule.Enabled = true
+	require.NoError(t, SaveRule(ctx, "video", Selection{}, rule))
+	require.NoError(t, model.SaveModelHealthConfig(db, "s-"+hash(target.ID, sel.Endpoint)[:62], "media-schedule", now-86400))
+	refresh := func() Plan {
+		bindings, err := workerBindings(db)
+		require.NoError(t, err)
+		owned, err := acquireWorker(ctx, "fixture", bindings)
+		require.NoError(t, err)
+		require.True(t, owned)
+		plan, err := GetPlan(ctx, sel)
+		require.NoError(t, err)
+		return plan
+	}
+	require.True(t, refresh().Ready)
+	for _, tc := range []struct {
+		change map[string]any
+		why    string
+	}{
+		{map[string]any{"remain_quota": -1042, "model_limits": "other"}, "Dedicated monitoring token quota exhausted"},
+		{map[string]any{"remain_quota": 1000}, "Model not allowed by the dedicated monitoring token"},
+		{map[string]any{"model_limits": sel.Model, "expired_time": now - 1}, "Dedicated monitoring token expired"},
+		{map[string]any{"expired_time": now + 3600, "status": common.TokenStatusDisabled}, "Dedicated monitoring token disabled"},
+	} {
+		require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Updates(tc.change).Error)
+		// A token can change between heartbeat and admission.
+		_, err = admit(ctx, sel, "scheduled", "", 0, 0)
+		require.ErrorContains(t, err, "dedicated credential")
+		plan := refresh()
+		require.False(t, plan.Ready)
+		require.Equal(t, []string{tc.why}, plan.Blocked)
+		_, err = Enqueue(ctx, sel, original.Revision, original.Template.MaxMicro)
+		require.EqualError(t, err, tc.why)
+		schedule(ctx, now, map[string]int64{})
+		var count int64
+		require.NoError(t, db.Model(&model.ModelHealthRun{}).Count(&count).Error)
+		require.Zero(t, count)
+	}
+	require.NoError(t, db.Model(&model.Token{}).Where("id = ?", token.Id).Update("status", common.TokenStatusEnabled).Error)
+	require.True(t, refresh().Ready)
+	schedule(ctx, now, map[string]int64{})
+	var runs []model.ModelHealthRun
+	require.NoError(t, db.Find(&runs).Error)
+	require.Len(t, runs, 1)
+	require.Equal(t, "queued", runs[0].State)
+}
+
 func TestAutomaticTemplatesCoverExistingAndNewModelsWithoutEnablingSchedules(t *testing.T) {
 	db := healthDB(t)
 	migrateHealth(t, db)

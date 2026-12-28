@@ -175,7 +175,14 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	info.LockedChannel = ch
 
 	if originTask.ChannelId != info.ChannelId {
-		key, _, newAPIError := ch.GetNextEnabledKey()
+		service.ReleaseRoute(c)
+		if _, err := service.PreparePreferredRoute(c, ch, "", info.OriginModelName, true); err != nil {
+			if delay := service.RouteWaitSeconds(err); delay > 0 {
+				c.Header("Retry-After", strconv.Itoa(delay))
+			}
+			return service.TaskErrorWrapperLocal(err, "origin_route_unavailable", http.StatusTooManyRequests)
+		}
+		key, _, newAPIError := service.SelectedRouteKey(c, ch, info.OriginModelName)
 		if newAPIError != nil {
 			return service.TaskErrorWrapper(newAPIError, "channel_no_available_key", newAPIError.StatusCode)
 		}
@@ -469,6 +476,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		c.Set("cn_task_attempted", true)
 	}
 	resp, err := adaptor.DoRequest(c, info, requestBody)
+	service.RecordRouteResponse(c, resp)
 	if err != nil {
 		if cnTaskKey != "" {
 			_ = model.ResolveCNTaskSubmission(cnTaskKey, false)

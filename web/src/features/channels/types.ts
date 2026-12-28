@@ -34,6 +34,18 @@ export const channelInfoSchema = z.object({
 
 export type ChannelInfo = z.infer<typeof channelInfoSchema>
 
+export type RouteStatus = {
+  state: 'cooldown' | 'waiting' | 'probing' | 'disabled'
+  model: string
+  key_number?: number
+  reason?: 'auth' | 'rate_limit' | 'balance' | 'transient'
+  code?: number
+  until?: number
+  strict?: boolean
+}
+
+export type RouteStates = Record<number, RouteStatus[]> | null
+
 export const channelSchema = z.object({
   id: z.number(),
   type: z.number(),
@@ -73,7 +85,9 @@ export const channelSchema = z.object({
   settings: z.string().default('{}'), // other_settings JSON
 })
 
-export type Channel = z.infer<typeof channelSchema>
+export type Channel = z.infer<typeof channelSchema> & {
+  routeStates?: RouteStatus[] | null
+}
 
 // ============================================================================
 // Channel Settings Types
@@ -159,6 +173,7 @@ export interface GetChannelsResponse {
   message?: string
   data?: {
     items: Channel[]
+    route_states?: RouteStates
     total: number
     page: number
     page_size: number
@@ -171,6 +186,7 @@ export interface SearchChannelsResponse {
   message?: string
   data?: {
     items: Channel[]
+    route_states?: RouteStates
     total: number
     type_counts?: Record<string, number>
   }

@@ -20,7 +20,9 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -55,6 +57,10 @@ func TestShouldRetryTaskRelayHonorsPinRetryMode(t *testing.T) {
 
 	c := newPinRetryContext()
 	assert.True(t, shouldRetryTaskRelay(c, 1, taskErr, 1))
+	c.Set("ops_task_ambiguous", true)
+	assert.False(t, shouldRetryTaskRelay(c, 1, taskErr, 1), "transport loss must not duplicate a paid video")
+	c.Set("image_submission_uncertain", true)
+	assert.False(t, shouldRetry(c, types.NewOpenAIError(errors.New("lost response"), types.ErrorCodeBadResponse, 502), 1))
 
 	origin := newPinRetryContext()
 	service.GetChannelConstraints(origin).AddPin(dto.ChannelPin{
@@ -135,9 +141,19 @@ func TestControlledRelayFailoverChargesOnceAndRefundsExhaustedRetries(t *testing
 	require.NoError(t, model.ApplyAgencyQuotaDelta(int64(customer.Id), 1000, "admin_grant"))
 	var primaryCalls, fallbackCalls atomic.Int32
 	var fallbackFails atomic.Bool
+	var rateLimited, recovered atomic.Bool
 	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		primaryCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
+		if rateLimited.Load() {
+			w.WriteHeader(429)
+			_, _ = w.Write([]byte(`{"error":{"message":"busy","code":"rate_limit"}}`))
+			return
+		}
+		if recovered.Load() {
+			_, _ = w.Write([]byte(`{"id":"recovered","object":"chat.completion","model":"retry-acceptance","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`))
+			return
+		}
 		w.WriteHeader(503)
 		_, _ = w.Write([]byte(`{"error":{"message":"controlled upstream outage","type":"server_error","code":"unavailable"}}`))
 	}))
@@ -181,7 +197,7 @@ func TestControlledRelayFailoverChargesOnceAndRefundsExhaustedRetries(t *testing
 		common.SetContextKey(ctx, constant.ContextKeyOriginalModel, "retry-acceptance")
 		common.SetContextKey(ctx, constant.ContextKeyUserSetting, kitdto.UserSetting{BillingPreference: "wallet_only"})
 		common.SetContextKey(ctx, common.RequestIdKey, requestID)
-		selected, err := model.GetRandomSatisfiedChannel("default", "retry-acceptance", 0, nil)
+		selected, _, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{Ctx: ctx, TokenGroup: "default", ModelName: "retry-acceptance"})
 		require.NoError(t, err)
 		require.NotNil(t, selected)
 		require.Nil(t, middleware.SetupContextForSelectedChannel(ctx, selected, "retry-acceptance"))
@@ -240,4 +256,34 @@ func TestControlledRelayFailoverChargesOnceAndRefundsExhaustedRetries(t *testing
 	}, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, db.Model(&model.Log{}).Where("request_id = ? AND type = ?", "controlled-exhausted", model.LogTypeConsume).Count(&consumeCount).Error)
 	assert.Zero(t, consumeCount)
+
+	// Replay the controller flow with shared routing enabled and real HTTP
+	// responses from both providers, without making a paid probe.
+	oldRedis, oldEnabled := common.RDB, common.RedisEnabled
+	server := miniredis.RunT(t)
+	common.RDB, common.RedisEnabled = redis.NewClient(&redis.Options{Addr: server.Addr()}), true
+	t.Cleanup(func() { _ = common.RDB.Close(); common.RDB, common.RedisEnabled = oldRedis, oldEnabled })
+	fallbackFails.Store(false)
+	rateLimited.Store(true)
+	response, ctx = run("controlled-rate-limit")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Len(t, ctx.GetStringSlice("use_channel"), 2)
+	require.NoError(t, db.First(&customer, customer.Id).Error)
+	require.Equal(t, before-100, customer.Quota, "one debit for the accepted fallback")
+	visible := map[int][]string{channels[0].Id: {"retry-acceptance"}}
+	states := service.RouteStatuses(visible)
+	require.Len(t, states[channels[0].Id], 1)
+	require.Equal(t, 429, states[channels[0].Id][0].Code)
+	response, ctx = run("controlled-cooldown")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Equal(t, []string{fmt.Sprint(channels[1].Id)}, ctx.GetStringSlice("use_channel"))
+	require.EqualValues(t, 3, primaryCalls.Load())
+	require.True(t, model.UpdateChannelStatus(channels[1].Id, "", common.ChannelStatusManuallyDisabled, "manual"))
+	rateLimited.Store(false)
+	recovered.Store(true)
+	response, ctx = run("controlled-last-route")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Equal(t, []string{fmt.Sprint(channels[0].Id)}, ctx.GetStringSlice("use_channel"))
+	require.Empty(t, service.RouteStatuses(visible)[channels[0].Id])
+	require.EqualValues(t, 4, primaryCalls.Load())
 }

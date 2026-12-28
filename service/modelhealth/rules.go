@@ -486,6 +486,11 @@ func admit(ctx context.Context, s Selection, source, binding string, confirmed, 
 			if err := checkProbeWorker(tx, p, t, now); err != nil {
 				return err
 			}
+		} else if os.Getenv("MODEL_HEALTH_GATEWAY_URL") != "" {
+			// Never reserve the only queue slot for a probe the executor cannot send.
+			if gatewayProbeKey(tx, p, t) == "" {
+				return invalid("A validated template and dedicated credential are required")
+			}
 		} else if probeCredential(p, t) == "" {
 			return invalid("A validated template and dedicated credential are required")
 		}

@@ -213,6 +213,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 }
 
 func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState, create responsesWSCreateRequest) (apiErr *types.NewAPIError) {
+	defer service.ReleaseRoute(c)
 	modelName := create.Request.Model
 	var info *relaycommon.RelayInfo
 	billingPrepared := false
@@ -302,6 +303,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			adaptor.Init(info)
 			var target *websocket.Conn
 			target, apiErr = dialResponsesWebSocketUpstream(c, adaptor, info)
+			service.FinishRoute(c, apiErr)
 			if apiErr != nil {
 				apiErr = service.NormalizeViolationFeeError(apiErr)
 				service.ResetStatusCode(apiErr, c.GetString("status_code_mapping"))
@@ -790,6 +792,7 @@ func dialResponsesWebSocketUpstream(c *gin.Context, adaptor relaychannel.Adaptor
 		dialer.Proxy = http.ProxyURL(proxyURL)
 	}
 	targetConn, resp, err := dialer.DialContext(c.Request.Context(), fullRequestURL, targetHeader)
+	service.RecordRouteResponse(c, resp)
 	if err != nil {
 		statusCode := http.StatusInternalServerError
 		if resp != nil {
@@ -871,6 +874,9 @@ func selectResponsesWSChannel(c *gin.Context, modelName string, retryParam *serv
 		if ok, kind := appmodel.ChannelSatisfiesFilters(channel, modelName, constraints.Filters); !ok {
 			return nil, types.NewErrorWithStatusCode(errors.New("specified channel does not satisfy request constraints"), types.ErrorCode(kind), http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
+		if _, err := service.PreparePreferredRoute(c, channel, "", modelName, true); err != nil {
+			return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeGetChannelFailed, 429, types.ErrOptionWithSkipRetry())
+		}
 		if err := middleware.SetupContextForSelectedChannel(c, channel, modelName); err != nil {
 			return nil, err
 		}
@@ -895,19 +901,11 @@ func selectResponsesWSChannel(c *gin.Context, modelName string, retryParam *serv
 					for _, g := range service.GetRequestAutoGroups(c, userGroup) {
 						if appmodel.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
 							common.SetContextKey(c, appconstant.ContextKeyAutoGroup, g)
-							service.MarkChannelAffinityUsed(c, g, preferred.Id)
-							if err := middleware.SetupContextForSelectedChannel(c, preferred, modelName); err != nil {
-								return nil, err
-							}
-							return preferred, nil
+							return preferredWSRoute(c, preferred, g, modelName)
 						}
 					}
 				} else if appmodel.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
-					service.MarkChannelAffinityUsed(c, usingGroup, preferred.Id)
-					if err := middleware.SetupContextForSelectedChannel(c, preferred, modelName); err != nil {
-						return nil, err
-					}
-					return preferred, nil
+					return preferredWSRoute(c, preferred, usingGroup, modelName)
 				}
 			}
 		}
@@ -915,6 +913,9 @@ func selectResponsesWSChannel(c *gin.Context, modelName string, retryParam *serv
 
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
 	if err != nil {
+		if service.RouteWaitSeconds(err) > 0 {
+			return nil, types.NewErrorWithStatusCode(err, "upstream_retry_after", 429, types.ErrOptionWithSkipRetry())
+		}
 		return nil, types.NewError(fmt.Errorf("获取分组 %s 下模型 %s 的可用渠道失败（retry）: %s", selectGroup, modelName, err.Error()), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	if channel == nil {
@@ -930,6 +931,17 @@ func selectResponsesWSChannel(c *gin.Context, modelName string, retryParam *serv
 		return nil, err
 	}
 	return channel, nil
+}
+
+func preferredWSRoute(c *gin.Context, preferred *appmodel.Channel, group, name string) (*appmodel.Channel, *types.NewAPIError) {
+	ch, err := service.PreparePreferredRoute(c, preferred, group, name, false)
+	if err != nil {
+		return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeGetChannelFailed, 429, types.ErrOptionWithSkipRetry())
+	}
+	if ch != nil && ch.Id == preferred.Id {
+		service.MarkChannelAffinityUsed(c, group, ch.Id)
+	}
+	return ch, middleware.SetupContextForSelectedChannel(c, ch, name)
 }
 
 func addResponsesWSUsedChannel(c *gin.Context, channelId int) {

@@ -1,3 +1,4 @@
+import type { RouteStates } from '@/features/channels/types'
 import { api } from '@/lib/http-client'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -63,6 +64,7 @@ export type Row = {
   details: Endpoint[]
 }
 export type Overview = {
+  route_states?: RouteStates
   rows: Row[]
   total: number
   counts: Record<string, number>

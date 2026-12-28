@@ -204,6 +204,11 @@ func (channel *Channel) GetKeys() []string {
 }
 
 func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
+	return channel.NextRouteKey(nil)
+}
+
+// NextRouteKey applies a request-local allowlist without changing stored key status or indexes.
+func (channel *Channel) NextRouteKey(allowed map[int]bool) (string, int, *types.NewAPIError) {
 	// If not in multi-key mode, return the original key string directly.
 	if !channel.ChannelInfo.IsMultiKey {
 		return channel.Key, 0, nil
@@ -223,6 +228,9 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 	statusList := channel.ChannelInfo.MultiKeyStatusList
 	// helper to get key status, default to enabled when missing
 	getStatus := func(idx int) int {
+		if allowed != nil && !allowed[idx] {
+			return common.ChannelStatusAutoDisabled
+		}
 		if statusList == nil {
 			return common.ChannelStatusEnabled
 		}

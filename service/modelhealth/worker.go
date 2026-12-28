@@ -212,6 +212,14 @@ func schedule(ctx context.Context, now int64, covered map[string]int64) {
 	if err != nil || b.Run == 0 {
 		return
 	}
+	var worker workerState
+	platform := os.Getenv("MODEL_HEALTH_GATEWAY_URL") != ""
+	if platform {
+		worker, err = readWorkerState(db)
+		if err != nil || !worker.active(now) || len(worker.Credentials) == 0 {
+			return
+		}
+	}
 	var rules int64
 	if db.Model(&model.ModelHealthConfig{}).Where("kind = ?", "rule").Count(&rules).Error != nil || rules == 0 {
 		return
@@ -247,7 +255,7 @@ func schedule(ctx context.Context, now int64, covered map[string]int64) {
 				continue
 			}
 			p, err := readTemplate(db, t, ep)
-			if err != nil || !p.validFor(t, ep) {
+			if err != nil || !p.validFor(t, ep) || (platform && !worker.hasProbe(p, t)) {
 				continue
 			}
 			var slot int64

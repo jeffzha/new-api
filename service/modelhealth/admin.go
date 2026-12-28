@@ -61,7 +61,7 @@ func GetPlan(ctx context.Context, s Selection) (Plan, error) {
 		}
 	} else {
 		if online && !worker.hasProbe(p, t) {
-			blocked = append(blocked, "Dedicated probe credential missing or not bound to this upstream")
+			blocked = append(blocked, worker.probeIssue(p, t))
 		}
 		b, err := readBudget(db)
 		if err != nil {

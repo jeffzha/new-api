@@ -292,11 +292,19 @@ export function ChannelsTable() {
       }
     },
     placeholderData: (previousData) => previousData,
+    refetchInterval: (query) =>
+      Object.keys(query.state.data?.data?.route_states ?? {}).length
+        ? 15000
+        : false,
   })
 
   // Apply tag aggregation if tag mode is enabled
   const channels = useMemo(() => {
-    const rawChannels = data?.data?.items || []
+    const states = data?.data?.route_states
+    const rawChannels = (data?.data?.items ?? []).map((channel) => ({
+      ...channel,
+      routeStates: states === null ? null : states?.[channel.id],
+    }))
 
     if (enableTagMode && rawChannels.length > 0) {
       return aggregateChannelsByTag(rawChannels)

@@ -1,7 +1,6 @@
 package model
 
 import (
-	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -144,11 +143,30 @@ func GetRandomSatisfiedChannel(
 	retry int,
 	filters []dto.ChannelFilter,
 ) (*Channel, error) {
-	ensureChannelRevision()
-	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
 		return GetChannel(group, model, retry, filters)
 	}
+	candidates, err := RouteCandidates(group, model, filters)
+	if err != nil {
+		return nil, err
+	}
+	return PickRoute(candidates, retry), nil
+}
+
+// RouteCandidates releases the catalog lock before the caller consults Redis.
+func RouteCandidates(group, model string, filters []dto.ChannelFilter) ([]*Channel, error) {
+	if !common.MemoryCacheEnabled {
+		var channels []*Channel
+		ids := DB.Model(&Ability{}).Select("channel_id").Where(commonGroupCol+" = ? AND model = ? AND enabled = ?", group, model, true)
+		if err := DB.Where("status = ? AND id IN (?)", common.ChannelStatusEnabled, ids).Find(&channels).Error; err != nil {
+			return nil, err
+		}
+		return slices.DeleteFunc(channels, func(ch *Channel) bool {
+			ok, _ := ChannelSatisfiesFilters(ch, model, filters)
+			return !ok
+		}), nil
+	}
+	ensureChannelRevision()
 
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
@@ -162,24 +180,27 @@ func GetRandomSatisfiedChannel(
 		channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], model, filters)
 	}
 
-	if len(channels) == 0 {
-		return nil, nil
-	}
-
-	if len(channels) == 1 {
-		if channel, ok := channelsIDM[channels[0]]; ok {
-			return channel, nil
-		}
-		return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channels[0])
-	}
-
-	uniquePriorities := make(map[int]bool)
+	candidates := make([]*Channel, 0, len(channels))
 	for _, channelId := range channels {
 		if channel, ok := channelsIDM[channelId]; ok {
-			uniquePriorities[int(channel.GetPriority())] = true
+			candidates = append(candidates, channel)
 		} else {
 			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channelId)
 		}
+	}
+	return candidates, nil
+}
+
+func PickRoute(candidates []*Channel, retry int) *Channel {
+	if len(candidates) == 0 {
+		return nil
+	}
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+	uniquePriorities := make(map[int]bool)
+	for _, channel := range candidates {
+		uniquePriorities[int(channel.GetPriority())] = true
 	}
 	var sortedUniquePriorities []int
 	for priority := range uniquePriorities {
@@ -195,26 +216,21 @@ func GetRandomSatisfiedChannel(
 	// get the priority for the given retry number
 	var sumWeight = 0
 	var targetChannels []*Channel
-	for _, channelId := range channels {
-		if channel, ok := channelsIDM[channelId]; ok {
-			if channel.GetPriority() == targetPriority {
-				sumWeight += channel.GetWeight()
-				targetChannels = append(targetChannels, channel)
-			}
-		} else {
-			return nil, fmt.Errorf("数据库一致性错误，渠道# %d 不存在，请联系管理员修复", channelId)
+	for _, channel := range candidates {
+		if channel.GetPriority() == targetPriority {
+			sumWeight += channel.GetWeight()
+			targetChannels = append(targetChannels, channel)
 		}
-	}
-
-	if len(targetChannels) == 0 {
-		return nil, errors.New(fmt.Sprintf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
 	}
 
 	// smoothing factor and adjustment
 	smoothingFactor := 1
 	smoothingAdjustment := 0
 
-	if sumWeight == 0 {
+	if !common.MemoryCacheEnabled {
+		smoothingAdjustment = 10
+		sumWeight += len(targetChannels) * 10
+	} else if sumWeight == 0 {
 		// when all channels have weight 0, set sumWeight to the number of channels and set smoothing adjustment to 100
 		// each channel's effective weight = 100
 		sumWeight = len(targetChannels) * 100
@@ -234,11 +250,11 @@ func GetRandomSatisfiedChannel(
 	for _, channel := range targetChannels {
 		randomWeight -= channel.GetWeight()*smoothingFactor + smoothingAdjustment
 		if randomWeight < 0 {
-			return channel, nil
+			return channel
 		}
 	}
 	// return null if no channel is not found
-	return nil, errors.New("channel not found")
+	return nil
 }
 
 func CacheGetChannel(id int) (*Channel, error) {

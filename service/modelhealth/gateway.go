@@ -60,27 +60,41 @@ func gatewayProbePath(p Template, t Target) bool {
 // Read each dedicated credential once per executor heartbeat, regardless of
 // how many models share it. The execution path always rechecks immediately.
 func gatewayProbeToken(db *gorm.DB, p Template, t Target) *model.Token {
+	token, _ := inspectGatewayToken(db, p, t)
+	return token
+}
+
+func inspectGatewayToken(db *gorm.DB, p Template, t Target) (*model.Token, string) {
 	key := strings.TrimPrefix(probeCredential(p, t), "sk-")
 	if key == "" || strings.ContainsAny(key, "- \r\n\t") {
-		return nil
+		return nil, ""
 	}
 	var token model.Token
 	// GORM error logging must never render a query containing the usable key.
-	if db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Where(clause.Eq{Column: "key", Value: key}).Take(&token).Error != nil || token.Status != common.TokenStatusEnabled ||
-		!strings.HasPrefix(token.Name, "model-health/") || token.UnlimitedQuota || token.RemainQuota <= 0 ||
-		token.ExpiredTime <= time.Now().Unix() || !token.ModelLimitsEnabled ||
+	if db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Where(clause.Eq{Column: "key", Value: key}).Take(&token).Error != nil ||
+		!strings.HasPrefix(token.Name, "model-health/") || token.UnlimitedQuota || !token.ModelLimitsEnabled ||
 		token.CrossGroupRetry || token.Group == "auto" {
-		return nil
+		return nil, ""
 	}
 	var user model.User
 	if db.Select("id", "role", "status").Where("id = ?", token.UserId).Take(&user).Error != nil ||
 		user.Role != common.RoleAdminUser || user.Status != common.UserStatusEnabled {
-		return nil
+		return nil, ""
 	}
-	return &token
+	switch {
+	case token.Status == common.TokenStatusDisabled:
+		return nil, "disabled"
+	case token.Status == common.TokenStatusExpired || token.ExpiredTime <= time.Now().Unix():
+		return nil, "expired"
+	case token.Status == common.TokenStatusExhausted || token.RemainQuota <= 0:
+		return nil, "quota"
+	case token.Status != common.TokenStatusEnabled:
+		return nil, ""
+	}
+	return &token, ""
 }
 
-func gatewayProbeBindings(db *gorm.DB) ([]string, error) {
+func gatewayProbeBindings(db *gorm.DB, issues map[string]string) ([]string, error) {
 	rows, err := catalog(db, 0)
 	if err != nil {
 		return nil, err
@@ -94,7 +108,11 @@ func gatewayProbeBindings(db *gorm.DB) ([]string, error) {
 		return nil, err
 	}
 	var bindings []string
-	credentials := map[string]*model.Token{}
+	type credential struct {
+		token *model.Token
+		issue string
+	}
+	credentials := map[string]credential{}
 	for _, config := range configs {
 		var p Template
 		if common.UnmarshalJsonStr(config.Value, &p) != nil {
@@ -107,17 +125,24 @@ func gatewayProbeBindings(db *gorm.DB) ([]string, error) {
 		if !p.validFor(t, p.Endpoint) || !gatewayProbePath(p, t) {
 			continue
 		}
-		token, loaded := credentials[p.Credential]
-		if !loaded {
-			token = gatewayProbeToken(db, p, t)
-			credentials[p.Credential] = token
-		}
-		if token == nil || !token.GetModelLimitsMap()[t.Model] {
+		u, err := checkedURL(t.base)
+		if err != nil {
 			continue
 		}
-		u, err := checkedURL(t.base)
-		if err == nil {
-			binding := probeTargetBinding(p, t, u.Host)
+		binding := probeTargetBinding(p, t, u.Host)
+		cred, loaded := credentials[p.Credential]
+		if !loaded {
+			cred.token, cred.issue = inspectGatewayToken(db, p, t)
+			credentials[p.Credential] = cred
+		}
+		switch {
+		case cred.issue != "":
+			issues[binding] = cred.issue
+		case cred.token == nil:
+			continue
+		case !cred.token.GetModelLimitsMap()[t.Model]:
+			issues[binding] = "model"
+		default:
 			bindings = append(bindings, binding)
 		}
 	}

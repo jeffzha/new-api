@@ -195,3 +195,72 @@ func TestInferencePresetSettingsAndDatabaseRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoStatusPreservesLastRouteAndManualStop(t *testing.T) {
+	for _, name := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(name, func(t *testing.T) {
+			db := agencyDialectDB(t, name)
+			if db == nil {
+				t.Skip("external test database not configured")
+			}
+			pool, err := db.DB()
+			require.NoError(t, err)
+			defer pool.Close()
+			if name == "sqlite" {
+				pool.SetMaxOpenConns(1)
+			}
+			old, kind, cache, redis := DB, common.MainDatabaseType(), common.MemoryCacheEnabled, common.RedisEnabled
+			defer func() {
+				DB = old
+				common.SetMainDatabaseType(kind)
+				initCol()
+				common.MemoryCacheEnabled, common.RedisEnabled = cache, redis
+			}()
+			common.SetMainDatabaseType(common.DatabaseType(name))
+			initCol()
+			DB = db
+			common.RedisEnabled = false
+			common.MemoryCacheEnabled = false
+			require.False(t, db.Migrator().HasTable(&Channel{}), "requires empty isolated database")
+			require.False(t, db.Migrator().HasTable(&Ability{}))
+			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}))
+			defer func() { require.NoError(t, db.Migrator().DropTable(&Ability{}, &Channel{})) }()
+			var version string
+			if name == "sqlite" {
+				require.NoError(t, db.Raw("SELECT sqlite_version()").Scan(&version).Error)
+			} else {
+				require.NoError(t, db.Raw("SELECT version()").Scan(&version).Error)
+			}
+			t.Log(version)
+			allowed := func(ch *Channel, backup []*Channel) bool { return len(backup) > 0 }
+			ch1 := &Channel{Name: "A", Key: "a", Type: 1, Models: "only", Group: "default"}
+			ch2 := &Channel{Name: "B", Key: "b", Type: 1, Models: "only", Group: "default"}
+			require.NoError(t, ch1.Insert())
+			assert.False(t, AutoChannelStatus(ch1.Id, "a", "401", false, allowed))
+			require.NoError(t, ch2.Insert())
+			assert.False(t, AutoChannelStatus(ch1.Id, "stale", "401", false, allowed))
+			result := make(chan bool, 2)
+			for _, ch := range []*Channel{ch1, ch2} {
+				go func() { result <- AutoChannelStatus(ch.Id, ch.Key, "401", false, allowed) }()
+			}
+			require.NotEqual(t, <-result, <-result)
+			candidates, err := RouteCandidates("default", "only", nil)
+			require.NoError(t, err)
+			require.Len(t, candidates, 1)
+			disabled := ch1
+			if candidates[0].Id == ch1.Id {
+				disabled = ch2
+			}
+			require.True(t, AutoChannelStatus(disabled.Id, disabled.Key, "", true, nil))
+			candidates, err = RouteCandidates("default", "only", nil)
+			require.NoError(t, err)
+			require.Len(t, candidates, 2)
+			require.True(t, AutoChannelStatus(disabled.Id, disabled.Key, "401", false, allowed))
+			require.True(t, UpdateChannelStatus(disabled.Id, "", common.ChannelStatusManuallyDisabled, "manual"))
+			assert.False(t, AutoChannelStatus(disabled.Id, disabled.Key, "", true, nil))
+			candidates, err = RouteCandidates("default", "only", nil)
+			require.NoError(t, err)
+			require.Len(t, candidates, 1)
+		})
+	}
+}

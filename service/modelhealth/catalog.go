@@ -114,11 +114,15 @@ func targetFor(ch *model.Channel, name string) Target {
 }
 
 func catalog(db *gorm.DB, channelID int) ([]Target, error) {
+	return catalogForStatuses(db, channelID, []int{common.ChannelStatusEnabled})
+}
+
+func catalogForStatuses(db *gorm.DB, channelID int, statuses []int) ([]Target, error) {
 	q := db.Model(&model.Channel{}).Select("id", "type", "status", "name", "base_url", "models", "group", "model_mapping", "settings", "setting").Order("id")
 	if channelID > 0 {
 		q = q.Where("id = ?", channelID)
 	}
-	q = q.Where("status = ?", common.ChannelStatusEnabled)
+	q = q.Where("status IN ?", statuses)
 	var channels []model.Channel
 	if err := q.Find(&channels).Error; err != nil {
 		return nil, err
@@ -430,7 +434,9 @@ func summarize(name string, rows []Sample, r Rule, now int64) Endpoint {
 
 func List(ctx context.Context, f Filter) (Overview, error) {
 	db := model.DB.WithContext(ctx)
-	rows, err := catalog(db, 0)
+	// Only the read-only overview includes auto-disabled targets. Workers,
+	// templates and manual probe authorization still require enabled routes.
+	rows, err := catalogForStatuses(db, 0, []int{common.ChannelStatusEnabled, common.ChannelStatusAutoDisabled})
 	result := Overview{Rows: []Row{}, Counts: map[string]int{}}
 	if err != nil {
 		return result, err

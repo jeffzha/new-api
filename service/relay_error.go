@@ -13,7 +13,6 @@ import (
 	"github.com/QuantumNous/new-api/service/upstreamalerts"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
-	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 )
 
@@ -54,12 +53,7 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err *t
 		return
 	}
 	logger.LogError(c, fmt.Sprintf("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.MaskSensitiveErrorWithStatusCode())))
-	if ShouldDisableChannel(err) && channelError.AutoBan {
-		reason := err.MaskSensitiveErrorWithStatusCode()
-		gopool.Go(func() {
-			DisableChannel(channelError, reason)
-		})
-	}
+	HandleRouteDisable(c, channelError, err)
 
 	other := model.NewLogOther()
 	balanceAlert := upstreamalerts.AppendRelayError(other, err, c.GetString(common.RequestIdKey), channelError.ChannelId)

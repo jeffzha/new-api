@@ -36,6 +36,7 @@ type ModelRequest struct {
 
 func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
+		defer service.ReleaseRoute(c)
 		var channel *model.Channel
 		constraints := service.GetChannelConstraints(c)
 		constraints.AddFilter(taskdto.ChannelFilter{
@@ -201,7 +202,6 @@ func Distribute() func(c *gin.Context) {
 									common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
 									channel = preferred
 									affinityUsable = true
-									service.MarkChannelAffinityUsed(c, g, preferred.Id)
 									break
 								}
 							}
@@ -209,7 +209,6 @@ func Distribute() func(c *gin.Context) {
 							channel = preferred
 							selectGroup = usingGroup
 							affinityUsable = true
-							service.MarkChannelAffinityUsed(c, usingGroup, preferred.Id)
 						}
 					}
 					if !affinityUsable && !service.ShouldKeepChannelAffinityOnChannelDisabled() {
@@ -217,7 +216,14 @@ func Distribute() func(c *gin.Context) {
 					}
 				}
 
-				if channel == nil {
+				if channel != nil {
+					preferredID := channel.Id
+					channel, err = service.PreparePreferredRoute(c, channel, selectGroup, modelRequest.Model, false)
+					if err == nil && channel != nil && channel.Id == preferredID {
+						service.MarkChannelAffinityUsed(c, selectGroup, preferredID)
+					}
+				}
+				if channel == nil && err == nil {
 					channel, selectGroup, err = service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
 						Ctx:         c,
 						ModelName:   modelRequest.Model,
@@ -225,31 +231,34 @@ func Distribute() func(c *gin.Context) {
 						RequestPath: c.Request.URL.Path,
 						Retry:       common.GetPointer(0),
 					})
-					if err != nil {
-						showGroup := usingGroup
-						if usingGroup == "auto" {
-							showGroup = fmt.Sprintf("auto(%s)", selectGroup)
-						}
-						message := i18n.T(c, i18n.MsgDistributorGetChannelFailed, map[string]any{"Group": showGroup, "Model": modelRequest.Model, "Error": err.Error()})
-						// 如果错误，但是渠道不为空，说明是数据库一致性问题
-						//if channel != nil {
-						//	common.SysError(fmt.Sprintf("渠道不存在：%d", channel.Id))
-						//	message = "数据库一致性已被破坏，请联系管理员"
-						//}
-						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, message, types.ErrorCodeModelNotFound)
+				}
+				if err != nil {
+					if abortRouteWait(c, err) {
 						return
 					}
-					if channel == nil {
-						if rejectWrongModelEndpoint(c, nil, modelRequest.Model) {
-							return
-						}
-						if detail := rejectedAvailableTaskPluginDetail(c, usingGroup, modelRequest.Model); detail != "" {
-							abortWithOpenAiMessage(c, http.StatusBadRequest, detail, types.ErrorCode("plugin_request_invalid"))
-							return
-						}
-						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, noAvailableChannelMessage(c, usingGroup, modelRequest.Model), types.ErrorCodeModelNotFound)
+					showGroup := usingGroup
+					if usingGroup == "auto" {
+						showGroup = fmt.Sprintf("auto(%s)", selectGroup)
+					}
+					message := i18n.T(c, i18n.MsgDistributorGetChannelFailed, map[string]any{"Group": showGroup, "Model": modelRequest.Model, "Error": err.Error()})
+					// 如果错误，但是渠道不为空，说明是数据库一致性问题
+					//if channel != nil {
+					//	common.SysError(fmt.Sprintf("渠道不存在：%d", channel.Id))
+					//	message = "数据库一致性已被破坏，请联系管理员"
+					//}
+					abortWithOpenAiMessage(c, http.StatusServiceUnavailable, message, types.ErrorCodeModelNotFound)
+					return
+				}
+				if channel == nil {
+					if rejectWrongModelEndpoint(c, nil, modelRequest.Model) {
 						return
 					}
+					if detail := rejectedAvailableTaskPluginDetail(c, usingGroup, modelRequest.Model); detail != "" {
+						abortWithOpenAiMessage(c, http.StatusBadRequest, detail, types.ErrorCode("plugin_request_invalid"))
+						return
+					}
+					abortWithOpenAiMessage(c, http.StatusServiceUnavailable, noAvailableChannelMessage(c, usingGroup, modelRequest.Model), types.ErrorCodeModelNotFound)
+					return
 				}
 			}
 		}
@@ -265,13 +274,30 @@ func Distribute() func(c *gin.Context) {
 		if shouldSelectChannel && rejectWrongModelEndpoint(c, channel, modelRequest.Model) {
 			return
 		}
+		if _, pinned, _ := constraints.ResolvedPin(); pinned && shouldSelectChannel && channel != nil {
+			if _, err := service.PreparePreferredRoute(c, channel, "", modelRequest.Model, true); err != nil && abortRouteWait(c, err) {
+				return
+			}
+		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
+		if setupErr := SetupContextForSelectedChannel(c, channel, modelRequest.Model); channel != nil && setupErr != nil {
+			abortWithOpenAiMessage(c, http.StatusBadGateway, "Selected channel is unavailable", types.ErrorCodeGetChannelFailed)
+			return
+		}
 		c.Next()
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)
 		}
 	}
+}
+
+func abortRouteWait(c *gin.Context, err error) bool {
+	if seconds := service.RouteWaitSeconds(err); seconds > 0 {
+		c.Header("Retry-After", fmt.Sprint(seconds))
+		abortWithOpenAiMessage(c, http.StatusTooManyRequests, err.Error(), "upstream_retry_after")
+		return true
+	}
+	return false
 }
 
 // Check after access checks and route selection, but before key rotation,
@@ -918,7 +944,7 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	common.SetContextKey(c, constant.ContextKeyChannelModelMapping, channel.GetModelMapping())
 	common.SetContextKey(c, constant.ContextKeyChannelStatusCodeMapping, channel.GetStatusCodeMapping())
 
-	key, index, newAPIError := channel.GetNextEnabledKey()
+	key, index, newAPIError := service.SelectedRouteKey(c, channel, modelName)
 	if newAPIError != nil {
 		return newAPIError
 	}
@@ -928,6 +954,7 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	} else {
 		// 必须设置为 false，否则在重试到单个 key 的时候会导致日志显示错误
 		common.SetContextKey(c, constant.ContextKeyChannelIsMultiKey, false)
+		common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, 0)
 	}
 	// c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", key))
 	common.SetContextKey(c, constant.ContextKeyChannelKey, key)

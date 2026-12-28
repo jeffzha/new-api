@@ -90,6 +90,8 @@ func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {
 	constant.NotifyLimitCount = 10
 	channel := &model.Channel{Name: "relay-review", Key: "fixture-key", Type: 1, Status: common.ChannelStatusEnabled, Group: "default", Models: "test-model"}
 	require.NoError(t, channel.Insert())
+	backup := &model.Channel{Name: "relay-review-backup", Key: "fixture-backup", Type: 1, Status: common.ChannelStatusEnabled, Group: "default", Models: "test-model"}
+	require.NoError(t, backup.Insert())
 	notifications := make(chan []byte, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)

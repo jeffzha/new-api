@@ -172,6 +172,17 @@ func GetChannelDefaultBaseURLs(c *gin.Context) {
 	common.ApiSuccess(c, baseURLs)
 }
 
+func channelRouteStatuses(c *gin.Context, channels []*model.Channel) map[int][]service.RouteStatus {
+	if c.Query("ops_inventory") == "1" {
+		return nil
+	}
+	visible := map[int][]string{}
+	for _, ch := range channels {
+		visible[ch.Id] = ch.GetModels()
+	}
+	return service.RouteStatuses(visible)
+}
+
 func GetAllChannels(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	channelData := make([]*model.Channel, 0)
@@ -272,11 +283,12 @@ func GetAllChannels(c *gin.Context) {
 		typeCounts[r.Type] = r.Count
 	}
 	common.ApiSuccess(c, gin.H{
-		"items":       channelData,
-		"total":       total,
-		"page":        pageInfo.GetPage(),
-		"page_size":   pageInfo.GetPageSize(),
-		"type_counts": typeCounts,
+		"items":        channelData,
+		"route_states": channelRouteStatuses(c, channelData),
+		"total":        total,
+		"page":         pageInfo.GetPage(),
+		"page_size":    pageInfo.GetPageSize(),
+		"type_counts":  typeCounts,
 	})
 	return
 }
@@ -468,9 +480,10 @@ func SearchChannels(c *gin.Context) {
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"items":       pagedData,
-			"total":       total,
-			"type_counts": typeCounts,
+			"items":        pagedData,
+			"route_states": channelRouteStatuses(c, pagedData),
+			"total":        total,
+			"type_counts":  typeCounts,
 		},
 	})
 	return

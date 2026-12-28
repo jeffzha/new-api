@@ -384,6 +384,64 @@ function blockingDetectionFixture(state: string, rules = true) {
   return { run, data, access }
 }
 
+it('isolates live route details by model and prevents probes on auto-disabled routes', async () => {
+  const { data, access } = blockingDetectionFixture('waiting')
+  data.rows.push({
+    ...data.rows[0],
+    id: 'off',
+    channel_id: 8,
+    channel: 'Stopped',
+    paused: true,
+  })
+  data.route_states = {
+    7: [
+      {
+        model: 'kimi-k3',
+        key_number: 2,
+        state: 'cooldown',
+        reason: 'rate_limit',
+        code: 429,
+        until: Math.floor(Date.now() / 1000) + 30,
+        strict: true,
+      },
+      { model: 'other', key_number: 1, state: 'probing' },
+    ],
+    8: [{ model: '', state: 'disabled', reason: 'auth', code: 401 }],
+  }
+  api.defaults.adapter = async (config) => ({
+    data: { success: true, data },
+    status: 200,
+    statusText: 'OK',
+    headers: {},
+    config,
+  })
+  const client = new QueryClient()
+  clients.push(client)
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={client}>
+      <HealthOverview access={access} onRules={vi.fn()} />
+    </QueryClientProvider>
+  )
+  const trigger = await screen.findByRole('button', {
+    name: 'Temporary cooldown',
+  })
+  trigger.focus()
+  await user.keyboard('{Enter}')
+  const details = await screen.findByRole('dialog', { name: 'Route status' })
+  expect(details).toHaveTextContent('HTTP 429')
+  expect(details).toHaveTextContent('Key #2')
+  expect(details).toHaveTextContent('Upstream wait:')
+  expect(details).not.toHaveTextContent('other')
+  await user.keyboard('{Escape}')
+  const off = screen.getByRole('row', { name: /Stopped/ })
+  expect(
+    within(off).queryByRole('button', { name: 'Run detection' })
+  ).not.toBeInTheDocument()
+  await user.click(within(off).getByRole('button', { name: 'Auto Disabled' }))
+  expect(await screen.findByText('Manual review required')).toBeVisible()
+})
+
 it('shows chat failures separately from the image endpoint and links their evidence', async () => {
   const { data, access } = blockingDetectionFixture('waiting')
   const model = 'doubao-seedream-5.0-flash'
@@ -487,6 +545,50 @@ it('labels only the covered endpoint and keeps real probe history and manual det
   expect(
     within(sheet).getByText(/Automatic detection is skipped/)
   ).toHaveTextContent(new Date(userAt * 1000).toLocaleString())
+})
+
+it('shows the monitoring token block and only refreshes the plan when the queue frees up', async () => {
+  const { data, access } = blockingDetectionFixture('waiting')
+  const quota = 'Dedicated monitoring token quota exhausted'
+  const queue = 'Monitoring queue is at capacity'
+  let blocked = [quota, queue]
+  const posts: string[] = []
+  api.defaults.adapter = async (config) => {
+    if (config.method === 'post') posts.push(config.url ?? '')
+    return {
+      config,
+      status: 200,
+      statusText: 'OK',
+      headers: {},
+      data: {
+        success: true,
+        data: config.url?.endsWith('/plan')
+          ? { ready: !blocked.length, blocked, template: { body: {} } }
+          : data,
+      },
+    }
+  }
+  const client = new QueryClient()
+  clients.push(client)
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={client}>
+      <HealthOverview access={access} onRules={vi.fn()} />
+    </QueryClientProvider>
+  )
+  await user.click(await screen.findByRole('button', { name: 'Run detection' }))
+  const modal = within(await screen.findByRole('alertdialog'))
+  expect(await modal.findByText(quota)).toBeVisible()
+  const confirm = modal.getByRole('button', { name: 'Run detection' })
+  expect(confirm).toBeDisabled()
+  blocked = [queue]
+  await client.invalidateQueries({ queryKey: ['model-health', 'plan'] })
+  await waitFor(() => expect(modal.queryByText(quota)).toBeNull())
+  expect(confirm).toBeDisabled()
+  blocked = []
+  await client.invalidateQueries({ queryKey: ['model-health', 'plan'] })
+  await waitFor(() => expect(confirm).toBeEnabled())
+  expect(posts).toEqual([])
 })
 
 it('verifies the exact blocking record beside the warning and refreshes readiness without rerunning detection', async () => {

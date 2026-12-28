@@ -96,6 +96,8 @@ type report struct {
 	At              time.Time     `json:"at"`
 	Before          layout        `json:"before"`
 	Verified        layout        `json:"verified"`
+	AfterFailure    *layout       `json:"afterFailure,omitempty"`
+	FailureState    string        `json:"failureState,omitempty"`
 	Plan            []string      `json:"planned"`
 	Skipped         []string      `json:"skipped"`
 	Changed         []string      `json:"changed"`
@@ -190,7 +192,44 @@ func run(ctx context.Context, r *report, apply, evidence string) error {
 		return err
 	}
 	defer conn.Close(context.Background()) // session-scoped lock; never return to a pool
-	return execute(ctx, conn, r, apply, evidence)
+	err = execute(ctx, conn, r, apply, evidence)
+	if err != nil && apply != "" && (r.Stage == "ddl" || r.Stage == "recheck") {
+		r.observeFailure(conn)
+	}
+	return err
+}
+
+// Cancellation can race a commit, and a failed concurrent build can leave
+// an invalid index that still receives writes. Keep the failure and observe
+// once under the original session's maintenance lock. Never reconnect or retry.
+func (r *report) observeFailure(conn *pgx.Conn) {
+	r.FailureState = "unknown"
+	if conn.IsClosed() || conn.PgConn().IsBusy() || conn.PgConn().TxStatus() != 'I' {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	after, err := inspect(ctx, conn, r.Database)
+	if after.DatabaseID != r.Before.DatabaseID || after.TableID != r.Before.TableID || after.File != r.Before.File {
+		return
+	}
+	if len(after.Invalid) != 0 {
+		r.AfterFailure = &after
+		r.FailureState = "invalid_indexes"
+		return
+	}
+	if err != nil {
+		return
+	}
+	r.AfterFailure = &after
+	switch {
+	case after.identity() == r.Before.identity():
+		r.FailureState = "unchanged"
+	case matches(r.Before, after, r.operation):
+		r.FailureState = "planned_layout_observed"
+	default:
+		r.FailureState = "unexpected_layout"
+	}
 }
 
 func execute(ctx context.Context, conn *pgx.Conn, r *report, apply, evidence string) error {

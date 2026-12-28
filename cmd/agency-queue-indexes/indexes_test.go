@@ -74,12 +74,18 @@ func TestOnlineQueueIndexLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.Error(t, prepare.apply(ctx, c, dbname, initial))
 	require.NoError(t, hold.Rollback())
+	preview.observeFailure(c)
+	require.Equal(t, "invalid_indexes", preview.FailureState)
+	require.NotNil(t, preview.AfterFailure)
+	require.Len(t, preview.AfterFailure.Invalid, 1)
+	require.False(t, preview.Ready || preview.Applied)
 	blocked := report{Database: dbname, Expected: "full", operation: operation{Action: "check"}}
 	require.Error(t, execute(ctx, c, &blocked, "", ""))
 	require.Equal(t, "catalog", blocked.Stage)
 	require.Empty(t, blocked.PlanHash)
 	require.Len(t, blocked.Before.Invalid, 1)
 	residue := blocked.Before.Invalid[0]
+	require.Equal(t, residue, preview.AfterFailure.Invalid[0])
 	require.Equal(t, "idx_agency_ops_active_due", residue.Name)
 	require.False(t, residue.Valid)
 	require.True(t, residue.Ready && residue.Live)
@@ -119,8 +125,19 @@ func TestOnlineQueueIndexLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.Error(t, promote.apply(ctx, c, dbname, full))
 	require.NoError(t, blocker.Rollback())
+	failedSwap := report{Database: dbname, Before: full, operation: promote}
+	failedSwap.observeFailure(c)
+	require.Equal(t, "unchanged", failedSwap.FailureState)
 	require.Equal(t, full.identity(), get().identity())
 	apply(promote)
+	// The operator missed the commit receipt. A matching catalog after
+	// cancellation is evidence, not authorization to advance the release.
+	lost := report{Database: dbname, Before: full, operation: promote}
+	lost.observeFailure(c)
+	require.Equal(t, "planned_layout_observed", lost.FailureState)
+	require.NotNil(t, lost.AfterFailure)
+	require.True(t, lost.AfterFailure.ActiveOnly)
+	require.False(t, lost.Ready || lost.Applied)
 	require.True(t, get().ActiveOnly)
 	// A known layout does not imply compatibility with the intended sender.
 	check := report{Database: dbname, Expected: "full", operation: operation{Action: "check"}}

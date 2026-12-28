@@ -79,6 +79,8 @@ LEGACY_RESERVE = 'new-api-pricing-reserve'
 # Bind only the four reviewed domestic emergency / static destinations. This
 # transformation produces an offline proposal, never a Caddy reload or a grant.
 RESERVE_BASE = '563635a53b862daf6c04b3ff4ae815c24dc1160e6a4da63f8b951df58f9dfc7b'
+OUTBOX_BASE = '458ac68de30900b3d24d560c08a4f2a1a5b5acafe107528d9d446a9140374f97'
+OUTBOX_PAIR = ('7266dc24c6d73db3c627d0f7f6aa0d762ce51834', 'da1308232561cbf266d6e1653ffae2cf77de08e5')
 
 
 def _reserve_name(pin):
@@ -117,6 +119,54 @@ def reserve_proposal(source, pin):
     raw = json.dumps(source, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
     require(hashlib.sha256(raw).hexdigest() == RESERVE_BASE, 'unreviewed reserve baseline')
     return _reserve_config(source, LEGACY_RESERVE, _reserve_name(pin))
+
+
+def outbox_entry_proposal(source, *, reverse=False):
+    """Propose destinations for a separate entry, never reload the serving edge.
+
+    The domestic price pool and its generation-five finance routes are part of
+    the pin. Only the four reserve proxies and four Hub pools can be changed.
+    Reverse validates the entire reconstructed predecessor before returning.
+    Neither direction checks D1/refund data compatibility or grants traffic.
+    """
+    require(type(reverse) is bool, 'missing transition direction')
+    old, new = OUTBOX_PAIR[::-1] if reverse else OUTBOX_PAIR
+
+    def canonical(doc):
+        return json.dumps(doc, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
+
+    def pool(revision):
+        return [{'dial': f'cn-agency-{revision[:9]}-state-{color}:3201'} for color in ('blue', 'green')]
+
+    raw = canonical(source)
+    require(reverse or hashlib.sha256(raw).hexdigest() == OUTBOX_BASE, 'unreviewed outbox routing baseline')
+    result = _reserve_config(source, f'cn-gateway-{old[:9]}-reserve', f'cn-gateway-{new[:9]}-reserve')
+    previous, following = pool(old), pool(new)
+    require(all(raw.count(p['dial'].encode()) == 4 for p in previous)
+            and all(p['dial'].encode() not in raw for p in following), 'mixed or incomplete Hub routing')
+    changed = 0
+
+    def visit(item):
+        nonlocal changed
+        if isinstance(item, list):
+            for child in item:
+                visit(child)
+        elif isinstance(item, dict):
+            if item.get('upstreams') == previous:
+                require(item.get('handler') == 'reverse_proxy' and 'dynamic_upstreams' not in item
+                        and item.get('load_balancing', {}).get('selection_policy') == {
+                            'policy': 'weighted_round_robin', 'weights': [50, 50]}
+                        and item.get('health_checks', {}).get('active', {}).get('interval') == 10_000_000_000
+                        and item.get('stream_close_delay') == 300_000_000_000, 'unexpected Hub pool')
+                item['upstreams'] = pool(new)
+                changed += 1
+            for child in item.values():
+                visit(child)
+
+    visit(result['apps']['http']['servers'])
+    require(changed == 4 and (not reverse or hashlib.sha256(canonical(result)).hexdigest() == OUTBOX_BASE),
+            'outbox entry does not round-trip to approved baseline')
+    return result
 
 
 def reserve(doc, edge, node, docker, active):

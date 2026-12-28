@@ -129,6 +129,31 @@ class ProtectedRouting(unittest.TestCase):
         with self.assertRaises(ValueError):
             fleet._reserve_config(doc, fleet.LEGACY_RESERVE, alias)
 
+    def test_outbox_entry_preserves_finance_and_rejects_a_stale_return(self):
+        reserve = dict(handler='reverse_proxy', upstreams=[dict(dial='cn-gateway-7266dc24c-reserve:3000')])
+        active = dict(active=dict(interval=10_000_000_000))
+        hub = dict(handler='reverse_proxy', health_checks=active, stream_close_delay=300_000_000_000,
+                   load_balancing=dict(selection_policy=dict(policy='weighted_round_robin', weights=[50, 50])),
+                   upstreams=[dict(dial='cn-agency-7266dc24c-state-'+s+':3201') for s in ('blue', 'green')])
+        routes = [reserve, dict(reserve, health_checks=active), hub, hub] * 2
+        doc = dict(apps=dict(http=dict(servers=dict(gateway=routes))), finance=dict(generation=5))
+        prior = copy.deepcopy(doc)
+        digest = hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        with patch.object(fleet, 'OUTBOX_BASE', digest):
+            plan = fleet.outbox_entry_proposal(doc)
+            self.assertEqual(doc, prior)
+            self.assertEqual(plan['finance'], prior['finance'])
+            pools = plan['apps']['http']['servers']['gateway']
+            self.assertEqual(pools[0]['upstreams'][0]['dial'], 'cn-gateway-da1308232-reserve:3000')
+            self.assertEqual(pools[2]['upstreams'][1]['dial'], 'cn-agency-da1308232-state-green:3201')
+            self.assertEqual(fleet.outbox_entry_proposal(plan, reverse=True), prior)
+            with self.assertRaises(ValueError):
+                fleet.outbox_entry_proposal(plan)
+            for obj, patch_data in [(plan['finance'], {'generation': 6}), (pools[0], reserve),
+                                    (pools[2], hub), (pools[6], {'stream_close_delay': 0})]:
+                with patch.dict(obj, patch_data), self.assertRaises(ValueError):
+                    fleet.outbox_entry_proposal(plan, reverse=True)
+
     def test_named_fallback_must_not_silently_use_legacy_approval(self):
         active = b'{"dial":"cn-gateway-bbbbbbbbb-reserve:3000"}'
         self.mark['caddyConfigSha256'] = self.doc['caddyConfigSha256'] = hashlib.sha256(active).hexdigest()

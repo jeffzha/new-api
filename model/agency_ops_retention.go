@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"time"
@@ -23,7 +24,7 @@ func ReadAgencyOpsRetention(db *gorm.DB, beforeMS, afterID int64) ([]AgencyOpsEv
 	items := make([]AgencyOpsEvent, 0, len(rows))
 	size := 0
 	for _, row := range rows {
-		if row.CreatedAtMS >= beforeMS || row.Status != "delivered" || row.DeliveredMS <= 0 || row.DeliveredMS >= beforeMS || row.ReviewedAtMS <= 0 {
+		if row.CreatedAtMS >= beforeMS || row.Status != "delivered" || row.DeliveredMS <= 0 || row.DeliveredMS >= beforeMS || row.ReviewedAtMS <= 0 || row.LeaseUntil != 0 || row.LeaseToken != "" || row.ErrorCode != "" {
 			afterID = row.ID
 			continue
 		}
@@ -45,18 +46,45 @@ func ReadAgencyOpsRetention(db *gorm.DB, beforeMS, afterID int64) ([]AgencyOpsEv
 // checking its receipt, current projection and resolved review issue. Legacy
 // review ACKs alone never call this action. Event identity/hash remain durable.
 func CompactAgencyOpsEvents(db *gorm.DB, beforeMS int64, proofs []AgencyOpsReview) error {
+	return compactAgencyOpsEvents(db, beforeMS, proofs, "")
+}
+
+// AgencyOpsArchiveScope is independent of the D1 write switch.
+func AgencyOpsArchiveScope() string {
+	if os.Getenv("OPS_DISTRIBUTOR_ARCHIVE_DIR") == "" {
+		return ""
+	}
+	return outboxScope()
+}
+
+// CompactAgencyOpsPage is a separate bridge action: older bridges must reject
+// the request rather than silently ignoring the scope or expected pack.
+func CompactAgencyOpsPage(db *gorm.DB, beforeMS int64, proofs []AgencyOpsReview, scope, pack string) error {
+	if scope == "" || scope != AgencyOpsArchiveScope() || len(pack) != 64 {
+		return fmt.Errorf("invalid Ops archive target")
+	}
+	return compactAgencyOpsEvents(db, beforeMS, proofs, pack)
+}
+
+func compactAgencyOpsEvents(db *gorm.DB, beforeMS int64, proofs []AgencyOpsReview, pack string) error {
 	if len(proofs) < 1 || len(proofs) > 100 || beforeMS <= 0 || beforeMS > time.Now().Add(-30*24*time.Hour).UnixMilli() {
 		return fmt.Errorf("invalid Ops retention proof")
 	}
 	root := os.Getenv("OPS_DISTRIBUTOR_ARCHIVE_DIR")
 	var pending []AgencyOpsEvent
 	var bodies [][]byte
+	var lastID int64
+	remaining := 500 * 1024
 	for _, proof := range proofs {
+		if proof.ID <= lastID {
+			return fmt.Errorf("invalid Ops retention ordering")
+		}
+		lastID = proof.ID
 		var row AgencyOpsEvent
 		if err := db.First(&row, proof.ID).Error; err != nil {
 			return err
 		}
-		if row.PayloadHash != proof.Hash || row.Status != "delivered" || row.DeliveredMS <= 0 || row.DeliveredMS >= beforeMS || row.CreatedAtMS >= beforeMS || row.ReviewedAtMS <= 0 {
+		if row.PayloadHash != proof.Hash || row.Status != "delivered" || row.DeliveredMS <= 0 || row.DeliveredMS >= beforeMS || row.CreatedAtMS >= beforeMS || row.ReviewedAtMS <= 0 || row.LeaseUntil != 0 || row.LeaseToken != "" || row.ErrorCode != "" || (pack != "" && (row.EventID != proof.EventID || row.StoredAgencyBody())) {
 			return fmt.Errorf("Ops retention receipt mismatch")
 		}
 		if row.StoredAgencyBody() {
@@ -72,30 +100,44 @@ func CompactAgencyOpsEvents(db *gorm.DB, beforeMS int64, proofs []AgencyOpsRevie
 		if syncarchive.Digest([]byte(row.Payload)) != row.PayloadHash {
 			return fmt.Errorf("Ops retention content mismatch")
 		}
+		remaining -= len(row.Payload)
+		if pack != "" && (remaining < 0 || len(row.Payload) <= len(`{"_syncArchiveV1":"`)+129+2) {
+			return fmt.Errorf("invalid Ops archive page size")
+		}
 		pending = append(pending, row)
 		bodies = append(bodies, []byte(row.Payload))
 	}
 	if len(pending) == 0 {
 		return nil
 	}
-	refs, err := syncarchive.StoreBatch(root, bodies)
+	refs, err := syncarchive.StoreCheckedBatch(root, bodies, pack)
 	if err != nil {
 		return err
 	}
-	for i, row := range pending {
-		ref := refs[i]
-		if len(ref) >= len(row.Payload) {
-			return fmt.Errorf("Ops retention reference does not save space")
+	// The immutable file is durable and verified before opening the short
+	// write transaction. A concurrent retry or status change aborts the page.
+	update := func(tx *gorm.DB) error {
+		for i, row := range pending {
+			ref := refs[i]
+			if len(ref) >= len(row.Payload) {
+				return fmt.Errorf("Ops retention reference does not save space")
+			}
+			result := tx.Model(&AgencyOpsEvent{}).Where("id = ? AND event_id = ? AND payload_hash = ? AND payload = ? AND status = 'delivered' AND reviewed_at_ms = ? AND delivered_ms = ? AND created_at_ms = ? AND lease_until = 0 AND coalesce(lease_token,'') = '' AND coalesce(error_code,'') = ''", row.ID, row.EventID, row.PayloadHash, row.Payload, row.ReviewedAtMS, row.DeliveredMS, row.CreatedAtMS).Update("payload", AgencyOpsPayload(ref))
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return fmt.Errorf("Ops retention concurrent change")
+			}
 		}
-		result := db.Model(&AgencyOpsEvent{}).Where("id = ? AND payload_hash = ? AND payload = ? AND status = ? AND reviewed_at_ms > ? AND delivered_ms > ? AND delivered_ms < ? AND created_at_ms < ?", row.ID, row.PayloadHash, row.Payload, "delivered", 0, 0, beforeMS, beforeMS).Update("payload", AgencyOpsPayload(ref))
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return fmt.Errorf("Ops retention concurrent change")
-		}
+		return nil
 	}
-	return nil
+	if pack == "" {
+		return update(db)
+	}
+	ctx, cancel := context.WithTimeout(db.Statement.Context, time.Second)
+	defer cancel()
+	return db.WithContext(ctx).Transaction(update)
 }
 
 // RestoreAgencyOpsEvents materializes archived bodies before an old-binary

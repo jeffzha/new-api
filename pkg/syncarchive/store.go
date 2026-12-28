@@ -101,6 +101,12 @@ func Resolve(root string, raw []byte) ([]byte, error) {
 // StoreBatch packs a bounded page into one immutable archive, avoiding one
 // filesystem inode per event. Each reference checks both pack and entry hashes.
 func StoreBatch(root string, bodies [][]byte) ([][]byte, error) {
+	return StoreCheckedBatch(root, bodies, "")
+}
+
+// StoreCheckedBatch can pin the exact pack measured by the operator before
+// creating any files. Legacy callers use StoreBatch without this condition.
+func StoreCheckedBatch(root string, bodies [][]byte, expectedPack string) ([][]byte, error) {
 	if !filepath.IsAbs(root) || len(bodies) < 1 || len(bodies) > 100 {
 		return nil, errors.New("invalid sync archive batch")
 	}
@@ -133,6 +139,9 @@ func StoreBatch(root string, bodies [][]byte) ([][]byte, error) {
 		return nil, err
 	}
 	pack := Digest(buffer.Bytes())
+	if expectedPack != "" && (pack != expectedPack || size <= buffer.Len()+len(bodies)*(len(prefix)+129+2)) {
+		return nil, errors.New("sync archive changed or does not save space")
+	}
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}

@@ -22,6 +22,7 @@ type AgencyOpsStorageItem struct {
 	ReviewedAtMS int64  `json:"-"`
 	Compressed   bool   `json:"-"`
 	Archived     bool   `json:"-"`
+	Unsettled    bool   `json:"-"`
 }
 
 type AgencyOpsStoragePage struct {
@@ -43,7 +44,7 @@ func ReadAgencyOpsStorage(db *gorm.DB, beforeMS, afterID int64) (*AgencyOpsStora
 	}
 	prefix := `{"_syncArchiveV1":"`
 	var rows []AgencyOpsStorageItem
-	err := db.Model(&AgencyOpsEvent{}).Select("id,event_id,status AS state,created_at_ms,delivered_ms,reviewed_at_ms,"+sizeSQL+" AS body_bytes,substr(payload,1,?)=? AS archived,substr(payload,1,?)=? AS compressed", len(prefix), prefix, len(outboxPrefix), outboxPrefix).Where("id > ?", afterID).Order("id").Limit(101).Scan(&rows).Error
+	err := db.Model(&AgencyOpsEvent{}).Select("id,event_id,status AS state,created_at_ms,delivered_ms,reviewed_at_ms,"+sizeSQL+" AS body_bytes,substr(payload,1,?)=? AS archived,substr(payload,1,?)=? AS compressed, (lease_until <> 0 OR coalesce(lease_token,'') <> '' OR coalesce(error_code,'') <> '') AS unsettled", len(prefix), prefix, len(outboxPrefix), outboxPrefix).Where("id > ?", afterID).Order("id").Limit(101).Scan(&rows).Error
 	if err != nil {
 		return nil, nil, err
 	}
@@ -64,7 +65,7 @@ func ReadAgencyOpsStorage(db *gorm.DB, beforeMS, afterID int64) (*AgencyOpsStora
 			row.Reason = "already_compressed"
 		case row.Archived:
 			row.Reason = "already_archived"
-		case row.State != "delivered":
+		case row.State != "delivered" || row.Unsettled:
 			row.Reason = "delivery_incomplete"
 		case row.CreatedAtMS >= beforeMS || row.DeliveredMS <= 0 || row.DeliveredMS >= beforeMS:
 			row.Reason = "retention_window"

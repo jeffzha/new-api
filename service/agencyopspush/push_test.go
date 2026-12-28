@@ -27,6 +27,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -621,6 +622,9 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			previewFixtures[5].PayloadHash = strings.Repeat("0", 64)
 			previewFixtures[6].Payload = model.AgencyOpsPayload(`{"large":"` + strings.Repeat("a", 500*1024) + `"}`)
 			previewFixtures[7].Payload = model.AgencyOpsPayload(`{"_syncArchiveV1":"` + strings.Repeat("a", 64) + `:` + strings.Repeat("b", 64) + `"}`)
+			previewFixtures[8].LeaseToken = "pending"
+			previewFixtures[9].ErrorCode = "unresolved"
+			previewFixtures[10].LeaseUntil = reviewAt
 			require.NoError(t, db.Create(&previewFixtures).Error)
 			storage, verifiedBodies, err := model.ReadAgencyOpsStorage(db, cutoff, previewFixtures[0].ID-1)
 			require.NoError(t, err)
@@ -631,7 +635,10 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			for i, reason := range []string{"needs_ops_verification", "delivery_incomplete", "retention_window", "review_missing", "no_space_gain", "content_mismatch", "verification_budget", "already_archived"} {
 				assert.Equal(t, reason, storage.Items[i].Reason)
 			}
-			assert.Len(t, verifiedBodies, 93)
+			assert.Len(t, verifiedBodies, 90)
+			for _, item := range storage.Items[8:11] {
+				assert.Equal(t, "delivery_incomplete", item.Reason)
+			}
 			lastPage, _, err := model.ReadAgencyOpsStorage(db, cutoff, storage.Next)
 			require.NoError(t, err)
 			require.Len(t, lastPage.Items, 1)
@@ -648,6 +655,45 @@ func TestDistributorEventsAcrossDatabases(t *testing.T) {
 			archiveFiles, err := os.ReadDir(archiveRoot)
 			require.NoError(t, err)
 			assert.Empty(t, archiveFiles)
+			t.Setenv("OPS_DISTRIBUTOR_OUTBOX_TENANT", "t1")
+			t.Setenv("OPS_GATEWAY_ID", "g1")
+			var selected []model.AgencyOpsReview
+			var bodies [][]byte
+			for _, item := range previewFixtures[11:21] {
+				selected = append(selected, model.AgencyOpsReview{ID: item.ID, EventID: item.EventID, Hash: item.PayloadHash})
+				bodies = append(bodies, []byte(item.Payload))
+			}
+			measured := t.TempDir()
+			require.NoError(t, os.Chmod(measured, 0700))
+			refs, err := syncarchive.StoreBatch(measured, bodies)
+			require.NoError(t, err)
+			packID, _, _ := strings.Cut(strings.TrimPrefix(string(refs[0]), `{"_syncArchiveV1":"`), ":")
+			require.Error(t, model.CompactAgencyOpsPage(db, cutoff, selected, "t1/g2", packID))
+			require.Error(t, model.CompactAgencyOpsPage(db, cutoff, selected, "t1/g1", strings.Repeat("0", 64)))
+			require.Error(t, model.CompactAgencyOpsPage(db, cutoff, selected[:1], "t1/g1", packID), "a single small body would increase storage")
+			archiveFiles, err = os.ReadDir(archiveRoot)
+			require.NoError(t, err)
+			require.Empty(t, archiveFiles)
+			// Fail the last compare-and-set after the other writes. Retrying
+			// the same page must reuse its pack without leaving partial rows.
+			writes := 0
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:outbox_page_change", func(tx *gorm.DB) {
+				writes++
+				if writes == len(selected) {
+					tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "1 = 0"}}})
+				}
+			}))
+			pageErr := model.CompactAgencyOpsPage(db, cutoff, selected, "t1/g1", packID)
+			require.NoError(t, db.Callback().Update().Remove("test:outbox_page_change"))
+			require.ErrorContains(t, pageErr, "concurrent change")
+			var intact []model.AgencyOpsEvent
+			require.NoError(t, db.Where("id BETWEEN ? AND ?", selected[0].ID, selected[len(selected)-1].ID).Order("id").Find(&intact).Error)
+			require.Equal(t, previewFixtures[11:21], intact)
+			require.NoError(t, model.CompactAgencyOpsPage(db, cutoff, selected, "t1/g1", packID))
+			require.Error(t, model.CompactAgencyOpsPage(db, cutoff, selected, "t1/g1", packID), "a previously applied page requires a fresh preview")
+			n, _, err := model.RestoreAgencyOpsEvents(db, selected[0].ID-1, true)
+			require.NoError(t, err)
+			require.Equal(t, len(selected), n)
 			require.NoError(t, db.Where("id >= ? AND id <= ?", previewFixtures[0].ID, previewFixtures[100].ID).Delete(&model.AgencyOpsEvent{}).Error)
 			proof := []model.AgencyOpsReview{{ID: retained.ID, Hash: retained.PayloadHash}}
 			require.Error(t, model.CompactAgencyOpsEvents(db, time.Now().UnixMilli(), proof))

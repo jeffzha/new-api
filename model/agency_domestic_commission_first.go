@@ -94,7 +94,17 @@ func (r FirstChatReview) checkScopedChat(ctx context.Context, db *gorm.DB, charg
 		if err := tx.Where("user_id = ?", p.UserID).Order("money_seq, event_index").Limit(int(want) + 1).Find(&rows).Error; err != nil {
 			return err
 		}
-		if int64(len(rows)) != want || rows[0].PayloadHash != r.FundingHash || rows[0].EventKind != "agency.topup_completed" {
+		var historicalUsed int64
+		offset := 0
+		if auto != nil {
+			var err error
+			historicalUsed, err = auto.trialUsage(tx, rows)
+			if err != nil {
+				return err
+			}
+			offset = int(auto.FundingSequence() - 1)
+		}
+		if int64(len(rows)) != want || len(rows) <= offset || rows[offset].PayloadHash != r.FundingHash || rows[offset].EventKind != "agency.topup_completed" {
 			return errors.New("first chat funding prefix mismatch")
 		}
 		var binding AgencyActiveUserBinding
@@ -102,12 +112,15 @@ func (r FirstChatReview) checkScopedChat(ctx context.Context, db *gorm.DB, charg
 			return errors.New("first chat binding mismatch")
 		}
 		var fact AgencyTopupFact
-		if err := tx.Where("source_operation_id = ?", rows[0].OperationID).Take(&fact).Error; err != nil || fact.BonusQuota != 0 || fact.PaidQuota <= 0 || fact.PaidQuota != fact.CreditedQuota {
+		if err := tx.Where("source_operation_id = ?", rows[offset].OperationID).Take(&fact).Error; err != nil || fact.BonusQuota != 0 || fact.PaidQuota <= 0 || fact.PaidQuota != fact.CreditedQuota {
 			return errors.New("first chat requires verified paid funding")
 		}
 		var charges []reviewedCharge
 		var used int64
-		if auto != nil && through > 1 {
+		if auto != nil && through == int64(offset+1) && prefix != "" {
+			return errors.New("unexpected first paid receipt")
+		}
+		if auto != nil && through > int64(offset+1) {
 			var err error
 			prior, err = auto.claims(tx, rows[:through])
 			if err != nil || len(prior) == 0 {
@@ -120,7 +133,7 @@ func (r FirstChatReview) checkScopedChat(ctx context.Context, db *gorm.DB, charg
 			if err != nil {
 				return err
 			}
-			used, err = r.checkPreviousPaidChats(tx, charges, rows[:through], prefix, binding, fact)
+			used, err = r.checkPreviousPaidChats(tx, charges, rows[:through], prefix, binding, fact, offset)
 			if err != nil {
 				return err
 			}
@@ -147,14 +160,14 @@ func (r FirstChatReview) checkScopedChat(ctx context.Context, db *gorm.DB, charg
 			// The durable wallet debits the lot at reservation time, before finalization.
 			if a.UserID != p.UserID || a.SegmentNo != 0 || a.ComponentID != "default" || a.Reserved != 0 || a.Consumed != journal.ReserveQuota || a.Released != 0 ||
 				a.Reversed != 0 || a.RevokedReservedDebt != 0 || a.NonpaidConsumed != 0 || a.DebtConsumed != 0 || a.LotID <= 0 ||
-				tx.Where("operation_id = ? AND entry_no = 0 AND lot_id = ?", rows[0].OperationID, a.LotID).Take(&entry).Error != nil {
+				tx.Where("operation_id = ? AND entry_no = 0 AND lot_id = ?", rows[offset].OperationID, a.LotID).Take(&entry).Error != nil {
 				return errors.New("first chat funding lot mismatch")
 			}
 		}
 		var token Token
 		if err := tx.Select("id", "status", "expired_time", "remain_quota", "used_quota", "unlimited_quota", "model_limits_enabled", "model_limits", "group", "cross_group_retry").
 			Where("id = ? AND user_id = ?", r.TokenID, p.UserID).Take(&token).Error; err != nil || token.Status != common.TokenStatusEnabled ||
-			token.ExpiredTime != -1 && token.ExpiredTime <= time.Now().Unix() || token.UnlimitedQuota || token.RemainQuota < 0 || journal.ReserveQuota > fact.PaidQuota-used || int64(token.UsedQuota) != used+journal.ReserveQuota ||
+			token.ExpiredTime != -1 && token.ExpiredTime <= time.Now().Unix() || token.UnlimitedQuota || token.RemainQuota < 0 || journal.ReserveQuota > fact.PaidQuota-used || int64(token.UsedQuota) < historicalUsed || int64(token.UsedQuota)-historicalUsed != used+journal.ReserveQuota ||
 			charge == "" && token.RemainQuota == 0 || !token.ModelLimitsEnabled || token.ModelLimits != r.Model || token.Group != "default" || token.CrossGroupRetry {
 			return errors.New("first chat requires an active dedicated limited token")
 		}
@@ -163,7 +176,7 @@ func (r FirstChatReview) checkScopedChat(ctx context.Context, db *gorm.DB, charg
 		}
 		p.ChargeID = charge
 		charges = append(charges, reviewedCharge{claim: DomesticCommissionClaim{UserID: p.UserID, ChargeID: charge}, plan: p, journal: journal, snapshot: snapshot})
-		if err := checkReviewedTimeline(tx, charges, rows, true); err != nil {
+		if err := checkReviewedTimeline(tx, charges, rows, true, offset); err != nil {
 			return err
 		}
 		if charge == "" {
@@ -178,7 +191,7 @@ func (r FirstChatReview) checkScopedChat(ctx context.Context, db *gorm.DB, charg
 
 // Only one paid lot is admissible. Reconcile the prior net usage against
 // frozen journals, actual source allocations, and the same scoped token.
-func (r FirstChatReview) checkPreviousPaidChats(tx *gorm.DB, prior []reviewedCharge, rows []AgencyBillingOutbox, prefix string, binding AgencyActiveUserBinding, fact AgencyTopupFact) (int64, error) {
+func (r FirstChatReview) checkPreviousPaidChats(tx *gorm.DB, prior []reviewedCharge, rows []AgencyBillingOutbox, prefix string, binding AgencyActiveUserBinding, fact AgencyTopupFact, offset int) (int64, error) {
 	// Leave room for the reservation, settlement and at least one late
 	// reversal at the maximum per-event size. This is an admission limit,
 	// never a reason to discard a refund or truncate the delivery prefix.
@@ -192,7 +205,7 @@ func (r FirstChatReview) checkPreviousPaidChats(tx *gorm.DB, prior []reviewedCha
 			return 0, errors.New("additional chat would exhaust reversal byte budget")
 		}
 		remaining -= len(row.Payload)
-		if i > 0 && row.EventKind == "agency.topup_completed" {
+		if i > offset && row.EventKind == "agency.topup_completed" {
 			return 0, errors.New("additional funding requires a separate review")
 		}
 		hashes.WriteString(row.PayloadHash)
@@ -201,7 +214,7 @@ func (r FirstChatReview) checkPreviousPaidChats(tx *gorm.DB, prior []reviewedCha
 		return 0, errors.New("previous chat receipt changed")
 	}
 	var entry AgencyFundingLedger
-	if err := tx.Where("operation_id = ? AND entry_no = 0", rows[0].OperationID).Take(&entry).Error; err != nil || entry.LotID == nil || *entry.LotID <= 0 {
+	if err := tx.Where("operation_id = ? AND entry_no = 0", rows[offset].OperationID).Take(&entry).Error; err != nil || entry.LotID == nil || *entry.LotID <= 0 {
 		return 0, errors.New("previous chat funding missing")
 	}
 	var used int64

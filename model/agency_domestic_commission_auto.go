@@ -18,6 +18,7 @@ import (
 // Keep the original policy for delivery and later refunds when admission stops.
 type DomesticAutoPolicy struct {
 	Tenant, Distributor, Model, Funding, Digest string
+	FirstHash, TrialHash                        string
 	Agency, User, Token, Binding, From, Until   int64
 	Sales, Settlement                           int
 }
@@ -30,7 +31,8 @@ func DomesticAutoScope() (DomesticAutoPolicy, error) {
 	raw := os.Getenv("AGENCY_DOMESTIC_AUTO_POLICY")
 	f := strings.Split(raw, "|")
 	invalid := errors.New("invalid domestic commission policy")
-	if len(f) != 15 || f[0] != "v1" || f[1] != "gateway-production" || os.Getenv("OPS_GATEWAY_ID") != f[1] || f[2] != os.Getenv("AGENCY_COMMISSION_OPS_TENANT") || !validCommissionDigest(f[11]) || !validCommissionDigest(f[14]) {
+	trial := len(f) == 17 && f[0] == "v2" && validCommissionDigest(f[15]) && validCommissionDigest(f[16])
+	if !trial && (len(f) != 15 || f[0] != "v1") || f[1] != "gateway-production" || os.Getenv("OPS_GATEWAY_ID") != f[1] || f[2] != os.Getenv("AGENCY_COMMISSION_OPS_TENANT") || !validCommissionDigest(f[11]) || !validCommissionDigest(f[14]) {
 		return DomesticAutoPolicy{}, invalid
 	}
 	for _, v := range f {
@@ -39,6 +41,10 @@ func DomesticAutoScope() (DomesticAutoPolicy, error) {
 		}
 	}
 	p := DomesticAutoPolicy{Tenant: f[2], Distributor: f[3], Model: f[8], Funding: f[11], Digest: AgencyComponentKey(raw)}
+	p.FirstHash = p.Funding
+	if trial {
+		p.FirstHash, p.TrialHash = f[15], f[16]
+	}
 	var sales, settlement int64
 	for i, n := range map[int]*int64{4: &p.Agency, 5: &p.User, 6: &p.Token, 7: &p.Binding, 9: &sales, 10: &settlement, 12: &p.From, 13: &p.Until} {
 		v, err := strconv.ParseInt(f[i], 10, 64)
@@ -67,11 +73,15 @@ func (p DomesticAutoPolicy) plan(charge string, seq int64) DomesticCommissionPla
 // legacy settlement belongs to OPS.
 func (p DomesticAutoPolicy) claims(tx *gorm.DB, rows []AgencyBillingOutbox) ([]DomesticCommissionClaim, error) {
 	var claims []DomesticCommissionClaim
-	if len(rows) == 0 || len(rows) > 64 || rows[0].PayloadHash != p.Funding || rows[0].EventKind != "agency.topup_completed" {
+	offset := int(p.FundingSequence() - 1)
+	if len(rows) <= offset || len(rows) > 64 || rows[offset].PayloadHash != p.Funding || rows[offset].EventKind != "agency.topup_completed" {
 		return nil, errors.New("unapproved funding prefix")
 	}
 	for i, row := range rows {
-		if i > 0 && row.EventKind == "agency.topup_completed" {
+		if i < offset {
+			continue
+		}
+		if i > offset && row.EventKind == "agency.topup_completed" {
 			return nil, errors.New("unapproved additional funding")
 		}
 		if row.EventKind != "agency.billing_finalized" {
@@ -81,7 +91,7 @@ func (p DomesticAutoPolicy) claims(tx *gorm.DB, rows []AgencyBillingOutbox) ([]D
 		if err := tx.Where("event_id = ?", row.EventID).Take(&c).Error; err != nil {
 			return nil, err
 		}
-		if i < 2 || rows[i-1].EventKind != "agency.billing_reserved" || c.CutoverVersion != autoVersionBase+int64(i) || c.EffectiveAtMS != p.From || c.EvidenceHash != p.plan(c.ChargeID, int64(i)).EvidenceHash || c.UserID != p.User {
+		if i < offset+2 || rows[i-1].EventKind != "agency.billing_reserved" || c.CutoverVersion != autoVersionBase+int64(i) || c.EffectiveAtMS != p.From || c.EvidenceHash != p.plan(c.ChargeID, int64(i)).EvidenceHash || c.UserID != p.User {
 			return nil, errors.New("commission policy assignment mismatch")
 		}
 		claims = append(claims, c)
@@ -93,7 +103,7 @@ func (p DomesticAutoPolicy) claims(tx *gorm.DB, rows []AgencyBillingOutbox) ([]D
 // delivery never call this entry point. A missed window leaves no assignment.
 func AutoEnrollDomesticChat(ctx context.Context, db *gorm.DB, charge string, seq int64, bodyHash string, confirmed int64, prefix string) error {
 	p, err := DomesticAutoScope()
-	if err != nil || os.Getenv("AGENCY_DOMESTIC_AUTO_ADMIT") != "1" || DomesticCommissionPlanningEnabled() || os.Getenv("AGENCY_DOMESTIC_FIRST_CHAT_DIR") != "" || common.GetEnvOrDefaultBool("AGENCY_COMPONENT_BILLING_ENABLED", false) || charge == "" || seq < 2 || seq > 62 || seq == 3 || confirmed != seq-1 || (seq > 2 && !validCommissionDigest(prefix)) {
+	if err != nil || os.Getenv("AGENCY_DOMESTIC_AUTO_ADMIT") != "1" || DomesticCommissionPlanningEnabled() || os.Getenv("AGENCY_DOMESTIC_FIRST_CHAT_DIR") != "" || common.GetEnvOrDefaultBool("AGENCY_COMPONENT_BILLING_ENABLED", false) || charge == "" || seq <= p.FundingSequence() || seq > 62 || seq == p.FundingSequence()+2 || confirmed != seq-1 || (seq > p.FundingSequence()+1 && !validCommissionDigest(prefix)) {
 		return errors.New("automatic commission admission unavailable")
 	}
 	plan := p.plan(charge, seq)
@@ -121,7 +131,7 @@ func (p DomesticAutoPolicy) paidSettlement(tx *gorm.DB, plan DomesticCommissionP
 		return false, err
 	}
 	var first AgencyBillingOutbox
-	if err := tx.Where("user_id=? AND money_seq=1 AND event_index=0", p.User).Take(&first).Error; err != nil {
+	if err := tx.Where("user_id=? AND money_seq=? AND event_index=0", p.User, p.FundingSequence()).Take(&first).Error; err != nil {
 		return false, err
 	}
 	if first.PayloadHash != p.Funding || first.PayloadHash != AgencyComponentKey(first.Payload) {
@@ -157,12 +167,12 @@ func (p DomesticAutoPolicy) Delivery(ctx context.Context, db *gorm.DB) ([]Agency
 	if err := tx.Where("user_id=?", p.User).Order("money_seq,event_index").Limit(65).Find(&rows).Error; err != nil {
 		return nil, err
 	}
-	if len(rows) < 3 {
+	if int64(len(rows)) < p.FundingSequence()+2 {
 		return nil, nil
 	}
 	claims, err := p.claims(tx, rows)
 	if err != nil || len(claims) == 0 || len(claims) > 31 {
 		return nil, errors.New("automatic commission series requires review")
 	}
-	return domesticReviewedBatch(ctx, db, claims, p.Agency, p.Token)
+	return domesticBatchWithPolicy(ctx, db, claims, p.Agency, p.Token, &p)
 }

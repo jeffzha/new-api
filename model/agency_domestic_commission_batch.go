@@ -36,6 +36,10 @@ type reviewedCharge struct {
 }
 
 func domesticReviewedBatch(ctx context.Context, db *gorm.DB, claims []DomesticCommissionClaim, agency, token int64) ([]AgencyBillingOutbox, error) {
+	return domesticBatchWithPolicy(ctx, db, claims, agency, token, nil)
+}
+
+func domesticBatchWithPolicy(ctx context.Context, db *gorm.DB, claims []DomesticCommissionClaim, agency, token int64, policy *DomesticAutoPolicy) ([]AgencyBillingOutbox, error) {
 	user := claims[0].UserID
 	if db == nil || agency <= 0 || token <= 0 || user <= 0 || DomesticCommissionChatScope() != fmt.Sprintf("%d:%d:%d", agency, user, token) {
 		return nil, errors.New("domestic commission batch requires the exact approved scope")
@@ -56,7 +60,23 @@ func domesticReviewedBatch(ctx context.Context, db *gorm.DB, claims []DomesticCo
 		if err != nil {
 			return err
 		}
-		return checkReviewedTimeline(tx, charges, out, false)
+		offset := 0
+		if policy != nil {
+			if _, err := policy.trialUsage(tx, out); err != nil {
+				return err
+			}
+			offset = int(policy.FundingSequence() - 1)
+			current, err := policy.claims(tx, out)
+			if err != nil || len(current) != len(claims) {
+				return errors.New("commission policy history changed")
+			}
+			for i := range claims {
+				if claims[i] != current[i] {
+					return errors.New("commission policy assignment changed")
+				}
+			}
+		}
+		return checkReviewedTimeline(tx, charges, out, false, offset)
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -101,7 +121,7 @@ func reviewedCharges(tx *gorm.DB, claims []DomesticCommissionClaim, user, agency
 
 // money_seq is account-wide. Journal revisions and reversal limits belong
 // to the individual charge, including a late reversal after a later sale.
-func checkReviewedTimeline(tx *gorm.DB, charges []reviewedCharge, rows []AgencyBillingOutbox, beforeSettlement bool) error {
+func checkReviewedTimeline(tx *gorm.DB, charges []reviewedCharge, rows []AgencyBillingOutbox, beforeSettlement bool, offset int) error {
 	first := charges[0]
 	byID := make(map[string]*reviewedCharge, len(charges))
 	for i := range charges {
@@ -116,6 +136,9 @@ func checkReviewedTimeline(tx *gorm.DB, charges []reviewedCharge, rows []AgencyB
 	var size int
 	for i, row := range rows {
 		size += len(row.Payload)
+		if i < offset {
+			continue
+		}
 		var e agencycontract.BillingEvent
 		if len(row.Payload) > 65536 || size > 256<<10 || row.UserID != first.claim.UserID || row.MoneySeq != int64(i+1) ||
 			AgencyComponentKey(row.Payload) != row.PayloadHash || common.UnmarshalJsonStr(row.Payload, &e) != nil ||

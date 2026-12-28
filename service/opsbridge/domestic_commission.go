@@ -126,6 +126,7 @@ type automaticReadiness struct {
 	Policy  string
 	Through int64
 	Checked int64
+	Opening int64 `json:",omitempty"`
 }
 
 func ReadAutomaticAdmission(dir, policy string, seq int64) (int64, string, error) {
@@ -135,8 +136,8 @@ func ReadAutomaticAdmission(dir, policy string, seq int64) (int64, string, error
 	if err != nil || common.Unmarshal(raw, &proof) != nil || proof.Policy != policy || proof.Checked <= 0 || now < proof.Checked || now-proof.Checked > 30000 || proof.Through != seq-1 {
 		return 0, "", errors.New("automatic writer proof unavailable")
 	}
-	if seq == 2 {
-		return 1, "", nil
+	if seq == 2 || seq == 6 && proof.Opening == 5 {
+		return seq - 1, "", nil
 	}
 	n, prefix, err := ReadDomesticConfirmation(dir, policy)
 	if err != nil || n != proof.Through {
@@ -146,10 +147,16 @@ func ReadAutomaticAdmission(dir, policy string, seq int64) (int64, string, error
 }
 
 func (b *Bridge) ProbeAutomaticAdmission(ctx context.Context, scope DomesticReceiptScope, policy string, through int64) error {
+	return b.ProbeAutomaticOpening(ctx, scope, policy, through, 1)
+}
+
+// After a reviewed trial, an empty OPS receipt is only valid for the first paid
+// reservation. It is not an acknowledgement for any of the historical events.
+func (b *Bridge) ProbeAutomaticOpening(ctx context.Context, scope DomesticReceiptScope, policy string, through, opening int64) error {
 	b.deliveryMu.Lock()
 	defer b.deliveryMu.Unlock()
 	invalid := errors.New("automatic admission not ready")
-	if scope.Gateway != "gateway-production" || scope.Gateway != b.cfg.GatewayID || len(policy) != 64 || len(scope.FirstHash) != 64 || through < 1 || through == 2 || through > 61 {
+	if scope.Gateway != "gateway-production" || scope.Gateway != b.cfg.GatewayID || len(policy) != 64 || len(scope.FirstHash) != 64 || (opening != 1 && opening != 5) || through < opening || through == opening+1 || through > 61 {
 		return invalid
 	}
 	var result struct {
@@ -164,7 +171,7 @@ func (b *Bridge) ProbeAutomaticAdmission(ctx context.Context, scope DomesticRece
 	if err := b.request(ctx, http.MethodPost, "agency-center/domestic-commission/receipt", "", request, &result); err != nil || result.DomesticReceiptScope != scope || result.Policy != policy {
 		return invalid
 	}
-	if through == 1 {
+	if through == opening {
 		if result.Confirmed != 0 || result.PrefixHash != hash(nil) {
 			return invalid
 		}
@@ -179,7 +186,7 @@ func (b *Bridge) ProbeAutomaticAdmission(ctx context.Context, scope DomesticRece
 			return invalid
 		}
 	}
-	data, err := common.Marshal(automaticReadiness{policy, through, time.Now().UnixMilli()})
+	data, err := common.Marshal(automaticReadiness{Policy: policy, Through: through, Checked: time.Now().UnixMilli(), Opening: opening})
 	if err != nil {
 		return err
 	}

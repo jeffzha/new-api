@@ -179,9 +179,10 @@ func (a *App) pollAutomaticDelivery(ctx context.Context, p model.DomesticAutoPol
 		tick, stop := context.WithTimeout(ctx, 8*time.Second)
 		var account model.AgencyFundingAccount
 		err := a.db.WithContext(tick).Select("money_seq").Where("user_id=?", p.User).Take(&account).Error
-		changed := account.MoneySeq >= 3 && sent != account.MoneySeq
+		opening := p.FundingSequence()
+		changed := account.MoneySeq >= opening+2 && sent != account.MoneySeq
 		now := time.Now()
-		probe := (account.MoneySeq == 1 || account.MoneySeq >= 3 && account.MoneySeq <= 61) && now.UnixMilli() < p.Until && now.UnixMilli() >= p.From-30000 && (changed || !now.Before(nextProbe))
+		probe := (account.MoneySeq == opening || account.MoneySeq >= opening+2 && account.MoneySeq <= 61) && now.UnixMilli() < p.Until && now.UnixMilli() >= p.From-30000 && (changed || !now.Before(nextProbe))
 		if err == nil && (changed || probe) {
 			var b *opsbridge.Bridge
 			b, err = opsbridge.Open(cfg)
@@ -190,8 +191,8 @@ func (a *App) pollAutomaticDelivery(ctx context.Context, p model.DomesticAutoPol
 					err = a.deliverAutomaticCommission(tick, p, b)
 				}
 				if err == nil && probe {
-					scope := opsbridge.DomesticReceiptScope{Tenant: p.Tenant, Gateway: "gateway-production", Distributor: p.Distributor, Agency: strconv.FormatInt(p.Agency, 10), User: strconv.FormatInt(p.User, 10), FirstHash: p.Funding}
-					if b.ProbeAutomaticAdmission(tick, scope, p.Digest, account.MoneySeq) != nil {
+					scope := opsbridge.DomesticReceiptScope{Tenant: p.Tenant, Gateway: "gateway-production", Distributor: p.Distributor, Agency: strconv.FormatInt(p.Agency, 10), User: strconv.FormatInt(p.User, 10), FirstHash: p.FirstHash}
+					if b.ProbeAutomaticOpening(tick, scope, p.Digest, account.MoneySeq, opening) != nil {
 						common.SysError("automatic admission paused: OPS writer readiness unconfirmed")
 					}
 					nextProbe = now.Add(12 * time.Second)

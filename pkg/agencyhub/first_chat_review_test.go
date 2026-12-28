@@ -204,6 +204,10 @@ func TestDomesticFirstChatSingleUse(t *testing.T) {
 
 func paidChatFixture(t *testing.T, dialect string) (*gorm.DB, model.User, model.Token, model.AgencyBillingOutbox) {
 	t.Helper()
+	return paidChatAfterTrial(t, dialect, false)
+}
+func paidChatAfterTrial(t *testing.T, dialect string, trial bool) (*gorm.DB, model.User, model.Token, model.AgencyBillingOutbox) {
+	t.Helper()
 	db := reconciliationConcurrentDB(t, dialect)
 	if dialect == "sqlite" {
 		var version string
@@ -234,18 +238,47 @@ func paidChatFixture(t *testing.T, dialect string) (*gorm.DB, model.User, model.
 	t.Setenv("AGENCY_DOMESTIC_COMMISSION_CHAT_SCOPE", fmt.Sprintf("7:%d:%d", uid, tid))
 	require.NoError(t, tx.Create(&model.AgencyActiveUserBinding{UserID: uid, BindingID: uid, AgencyID: 7, Revision: 1}).Error)
 	require.NoError(t, tx.Create(&model.AgencyFundingAccount{UserID: uid, Version: 1}).Error)
+	if trial {
+		require.NoError(t, tx.Model(&user).Update("quota", 0).Error)
+		require.NoError(t, model.ApplyAgencyQuotaDeltaTx(tx, uid, 6849, "admin_adjustment"))
+		id := common.NewRequestId()
+		q := agencycontract.PricingSnapshot{AgencyID: 7, BindingID: uid, BindingRevision: 1, CommissionEligible: true, CurrencyCode: "CNY", QuotaPerUnit: "1000000", ExchangeRate: "1", OriginModelName: "fixture", SalesBPS: 10000, SettlementBPS: 6000, Hierarchy: []agencycontract.PricingTierNode{{AgencyID: 7, Depth: 1, CostBPS: 6000}}}
+		_, err := model.TryReserveAgencyWalletAndTokenWithSnapshot(user.Id, token.Id, 55, token.Key, id, 55, false, &q)
+		require.NoError(t, err)
+		e, err := model.AgencyCommitWalletCharge(agencycontract.BillingEvent{FinancialChargeID: id, EventType: "agency.billing_finalized", UserID: uid, TokenID: &tid, BusinessStatus: "success", Endpoint: "/v1/chat/completions", BillingBasis: `{"version":"gateway-basis-v1"}`, StandardQuota: 51, ChargedTotalQuota: 51, CommissionableQuota: 51, SettlementCostQuota: 31, TheoreticalCommissionQuota: 20}, token.Key)
+		require.NoError(t, err)
+		require.EqualValues(t, 51, e.NonpaidAllocatedQuota)
+		require.Zero(t, e.CommissionAmountMicros)
+		require.NoError(t, model.ApplyAgencyQuotaDeltaTx(tx, uid, -6798, "admin_adjustment"))
+		require.NoError(t, tx.Model(&user).Update("quota", 400).Error)
+	}
 	require.NoError(t, model.RecordAgencyTopup(tx, uid, "payment_self", key, "payment_callback", 400, 0, &model.TopupFundingSnapshot{Payment: &model.TopupPaymentSnapshot{PaymentReference: key, ActualMoney: "1", CurrencyCode: "CNY"}}))
 	var initial model.AgencyBillingOutbox
 	require.NoError(t, tx.Where("user_id = ? AND money_seq = 1", uid).Take(&initial).Error)
 	return tx, user, token, initial
 }
-func TestDomesticAutomaticCommission(t *testing.T) {
+func TestDomesticAutomaticCommission(t *testing.T)          { testAutomaticSeries(t, false) }
+func TestDomesticAutomaticCommissionAfterGift(t *testing.T) { testAutomaticSeries(t, true) }
+func testAutomaticSeries(t *testing.T, trial bool) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
-			tx, user, token, first := paidChatFixture(t, dialect)
+			tx, user, token, first := paidChatAfterTrial(t, dialect, trial)
 			uid, tid := int64(user.Id), int64(token.Id)
 			now := time.Now().UnixMilli()
 			rawPolicy := fmt.Sprintf("v1|gateway-production|t1|d1|7|%d|%d|%d|fixture|10000|6000|%s|%d|%d|%s", uid, tid, uid, first.PayloadHash, now-60000, now+60000, model.AgencyComponentKey("local review"))
+			offset := int64(0)
+			if trial {
+				var history []model.AgencyBillingOutbox
+				require.NoError(t, tx.Where("user_id=?", uid).Order("money_seq").Find(&history).Error)
+				require.Len(t, history, 5)
+				var hashes strings.Builder
+				for _, h := range history[:4] {
+					hashes.WriteString(h.PayloadHash)
+				}
+				rawPolicy = strings.Replace(rawPolicy, "v1|", "v2|", 1)
+				rawPolicy = strings.Replace(rawPolicy, first.PayloadHash, history[4].PayloadHash, 1) + "|" + first.PayloadHash + "|" + model.AgencyComponentKey(hashes.String())
+				offset = 4
+			}
 			t.Setenv("AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED", "false")
 			t.Setenv("AGENCY_DOMESTIC_FIRST_CHAT_DIR", "")
 			t.Setenv("AGENCY_COMMISSION_OPS_TENANT", "t1")
@@ -320,7 +353,7 @@ func TestDomesticAutomaticCommission(t *testing.T) {
 				require.NoError(t, app.deliverAutomaticCommission(t.Context(), p, b))
 			}
 			var ids []string
-			for i, seq := range []int64{2, 4} {
+			for i, seq := range []int64{2 + offset, 4 + offset} {
 				_, _, err = opsbridge.ReadAutomaticAdmission(dir, p.Digest, seq)
 				require.Error(t, err)
 				poll(seq)
@@ -342,6 +375,28 @@ func TestDomesticAutomaticCommission(t *testing.T) {
 				n, prefix, err = opsbridge.ReadAutomaticAdmission(dir, p.Digest, seq)
 				require.NoError(t, err)
 				require.Equal(t, seq-1, n)
+				if trial && i == 0 {
+					bad := strings.Split(rawPolicy, "|")
+					bad[16] = model.AgencyComponentKey("other prefix")
+					t.Setenv("AGENCY_DOMESTIC_AUTO_POLICY", strings.Join(bad, "|"))
+					require.Error(t, enroll())
+					t.Setenv("AGENCY_DOMESTIC_AUTO_POLICY", rawPolicy)
+					require.Error(t, model.AutoEnrollDomesticChat(t.Context(), tx, id, seq, model.AgencyComponentKey("fixture"), n, model.AgencyComponentKey("false confirmation")))
+					// Changing the final release and the matching revocation by the
+					// same unit preserves all running balances but not the charge.
+					require.NoError(t, tx.SavePoint("trial_delta").Error)
+					for _, amendment := range []struct {
+						kind         string
+						seq          int
+						delta, after int64
+					}{{"billing_finalize", 3, 5, 6799}, {"admin_adjustment", 4, -6799, 0}} {
+						result := tx.Model(&model.AgencyFundingLedger{}).Where("user_id=? AND money_seq=? AND source_kind=?", uid, amendment.seq, amendment.kind).Updates(map[string]any{"nonpaid_delta": amendment.delta, "nonpaid_after": amendment.after})
+						require.NoError(t, result.Error)
+						require.EqualValues(t, 1, result.RowsAffected)
+					}
+					require.ErrorContains(t, enroll(), "unverified domestic nonpaid trial history")
+					require.NoError(t, tx.RollbackTo("trial_delta").Error)
+				}
 				require.NoError(t, enroll())
 				require.NoError(t, enroll())
 				charge := int64(100)
@@ -370,12 +425,12 @@ func TestDomesticAutomaticCommission(t *testing.T) {
 				send()
 				send()
 			}
-			require.Len(t, accepted, 8)
+			require.Len(t, accepted, 8+int(offset))
 			require.Equal(t, 5, posts)
 			// A missing attempt file must not cause an acknowledged suffix
 			// to be sent again after a rollback of the remote cursor.
 			require.NoError(t, os.Remove(filepath.Join(dir, "commission-attempt.json")))
-			accepted = accepted[:7]
+			accepted = accepted[:7+offset]
 			b, err := opsbridge.Open(cfg)
 			require.NoError(t, err)
 			require.Error(t, app.deliverAutomaticCommission(t.Context(), p, b))
@@ -386,7 +441,7 @@ func TestDomesticAutomaticCommission(t *testing.T) {
 				require.NoError(t, tx.Model(table).Where("event_id IN (?)", tx.Model(&model.AgencyBillingOutbox{}).Select("event_id").Where("user_id=?", uid)).Count(&count).Error)
 				require.Zero(t, count)
 			}
-			t.Log("automatic series: 2 original charges, 3 refunds after admission stopped, 8 confirmed events, 0 gateway commission jobs/entries")
+			t.Logf("2 paid originals, 3 refunds after admission stopped, %d confirmed events, 0 gateway commission jobs/entries", 8+offset)
 		})
 	}
 }

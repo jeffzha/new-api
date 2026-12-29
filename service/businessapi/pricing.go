@@ -7,6 +7,7 @@ import (
 )
 
 type Pricing struct {
+	DirectBPS       int      `json:"-"`
 	SalesMultiplier *float64 `json:"sales_multiplier"`
 	Status          string   `json:"status"`
 	Version         *string  `json:"version"`
@@ -32,7 +33,7 @@ func PlatformPricing(names []string) (map[string]Pricing, error) {
 			continue
 		}
 		multiplier := float64(price.DefaultSalesBPS) / 10000
-		prices[price.OriginModelName] = Pricing{SalesMultiplier: &multiplier, Status: "active", Version: &version}
+		prices[price.OriginModelName] = Pricing{DirectBPS: price.DirectRetailBPS, SalesMultiplier: &multiplier, Status: "active", Version: &version}
 	}
 	return prices, nil
 }

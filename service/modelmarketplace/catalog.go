@@ -107,16 +107,17 @@ type Endpoint struct {
 // Price is the public square's base-price snapshot, never a customer discount.
 // Config retains complex tiers and usage schemas without flattening them to a misleading headline price.
 type Price struct {
-	Scope              string      `json:"scope"`
-	Source             string      `json:"source"`
-	Status             string      `json:"status"`
-	Currency           string      `json:"currency"`
-	USDExchangeRate    float64     `json:"usd_exchange_rate"`
-	RatioUSDPerMillion float64     `json:"ratio_usd_per_million"`
-	Version            string      `json:"version,omitempty"`
-	Stale              bool        `json:"stale"`
-	Config             *PriceRules `json:"config,omitempty"`
-	DisplayRows        any         `json:"display_rows,omitempty"`
+	Scope              string       `json:"scope"`
+	Source             string       `json:"source"`
+	Status             string       `json:"status"`
+	Currency           string       `json:"currency"`
+	USDExchangeRate    float64      `json:"usd_exchange_rate"`
+	RatioUSDPerMillion float64      `json:"ratio_usd_per_million"`
+	Version            string       `json:"version,omitempty"`
+	Stale              bool         `json:"stale"`
+	Config             *PriceRules  `json:"config,omitempty"`
+	DirectBPS          int          `json:"-"`
+	DisplayRows        []DisplayRow `json:"display_rows,omitempty"`
 }
 
 // PriceRules deliberately lists display fields. Adding a private field to the
@@ -150,18 +151,19 @@ type PriceVariant struct {
 var PriceProjection func([]model.Pricing, bool) map[string]Price
 
 type Item struct {
-	ID          string              `json:"id"`
-	Object      string              `json:"object"`
-	DisplayName string              `json:"display_name"`
-	ModelType   string              `json:"model_type"`
-	Description string              `json:"description"`
-	Icon        string              `json:"icon"`
-	Tags        []string            `json:"tags"`
-	Vendor      model.PricingVendor `json:"vendor"`
-	Endpoints   []Endpoint          `json:"endpoints"`
-	Groups      []string            `json:"groups"`
-	PricingType string              `json:"pricing_type"`
-	Pricing     Price               `json:"pricing"`
+	RetailPricing *Retail             `json:"retail_pricing,omitempty"`
+	ID            string              `json:"id"`
+	Object        string              `json:"object"`
+	DisplayName   string              `json:"display_name"`
+	ModelType     string              `json:"model_type"`
+	Description   string              `json:"description"`
+	Icon          string              `json:"icon"`
+	Tags          []string            `json:"tags"`
+	Vendor        model.PricingVendor `json:"vendor"`
+	Endpoints     []Endpoint          `json:"endpoints"`
+	Groups        []string            `json:"groups"`
+	PricingType   string              `json:"pricing_type"`
+	Pricing       Price               `json:"pricing"`
 }
 
 type Page struct {

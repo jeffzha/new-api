@@ -261,3 +261,65 @@ func TestModelMarketplaceDatabaseMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestModelMarketplaceRetail(t *testing.T) {
+	initModelListColumnNames(t)
+	db := businessDatabaseFixture(t)
+	publishBusinessPricing(t, db, 42)
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) { c.Set("id", 1); common.SetContextKey(c, constant.ContextKeyUserGroup, "default") })
+	engine.GET("/v1/models", func(c *gin.Context) { ListModels(c, constant.ChannelTypeOpenAI) })
+	engine.GET("/v1/model-marketplace", ModelMarketplace)
+	engine.GET("/v1/model-marketplace/detail", ModelMarketplace)
+	get := func(path, version, tag string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("X-Pricing-Version", version)
+		req.Header.Set("If-None-Match", tag)
+		engine.ServeHTTP(w, req)
+		return w
+	}
+	const models = "/v1/models?include=pricing"
+	const detail = "/v1/model-marketplace/detail?model=hy3"
+	const list = "/v1/model-marketplace?q=hy3"
+	old := get(models, "", "")
+	require.Equal(t, 200, old.Code)
+	assert.NotContains(t, old.Body.String(), "retail_pricing")
+	assert.Contains(t, old.Body.String(), `"sales_multiplier":0.8`)
+	current := get(models, "1.12", "")
+	assert.Contains(t, current.Body.String(), `"multiplier":null`, "legacy suggested sales are not direct retail")
+	assert.NotContains(t, get("/v1/models", "1.12", "").Body.String(), "retail_pricing")
+	oldPage := get(list, "", "")
+	require.Equal(t, 200, oldPage.Code)
+	assert.NotContains(t, oldPage.Body.String(), "retail_pricing")
+	page := get(list, "1.12", oldPage.Header().Get("ETag"))
+	require.Equal(t, 200, page.Code)
+	assert.Contains(t, page.Header().Get("Vary"), "X-Pricing-Version")
+	assert.Equal(t, 304, get(list, "1.12", page.Header().Get("ETag")).Code)
+	assert.Contains(t, get(detail, "1.12", "").Body.String(), `"multiplier":null`)
+}
+func TestModelMarketplaceRetailUnits(t *testing.T) {
+	for _, tc := range []struct {
+		kind, key, amount, label, sale string
+		bps                            int
+		show                           bool
+	}{
+		{"speech2text", "per_second", "0.00022", "语音识别时长", "0.000264", 12000, false},
+		{"video", "per_second", "0.5", "生成视频时长", "0.5", 10000, false},
+		{"image", "per_reference_image", "0.02", "参考图片", "0.012", 6000, true},
+		{"llm", "input_per_million", "0.8", "输入", "0.816", 10200, false},
+	} {
+		price := modelmarketplace.Price{Status: "available", Source: "ops", Currency: "CNY", DisplayRows: []modelmarketplace.DisplayRow{{Prices: map[string]string{tc.key: tc.amount}}}}
+		q := price.RetailQuote(tc.kind, tc.bps, "ops", "v1", true)
+		require.Len(t, q.Rows, 1)
+		assert.Equal(t, tc.label, q.Labels[tc.key])
+		assert.Equal(t, tc.sale, q.Rows[0].Sale[tc.key])
+		assert.Equal(t, tc.show, *q.ShowOriginal)
+	}
+	price := modelmarketplace.Price{Status: "available", Source: "gateway", Currency: "USD", RatioUSDPerMillion: 2, Config: &modelmarketplace.PriceRules{ModelRatio: 1, CompletionRatio: 4}}
+	q := price.RetailQuote("llm", 9000, "gateway", "25", true)
+	require.Len(t, q.Rows, 1)
+	assert.Equal(t, "7.2", q.Rows[0].Sale["output_per_million"])
+	price.Config.BillingMode = "tiered_expr"
+	assert.Nil(t, price.RetailQuote("llm", 9000, "gateway", "25", true).Multiplier)
+}

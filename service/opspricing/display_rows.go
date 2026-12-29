@@ -7,14 +7,12 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/service/modelmarketplace"
 )
 
 // DisplayRow is a display-only rule in OPS matching order. Prices are list CNY
 // prices, with default components inherited. It is never a billing setting.
-type DisplayRow struct {
-	When   map[string]any    `json:"when"`
-	Prices map[string]string `json:"prices"`
-}
+type DisplayRow = modelmarketplace.DisplayRow
 
 var displayComponents = map[string]bool{
 	"input_per_million": true, "output_per_million": true, "cache_read_per_million": true, "cache_write_per_million": true,

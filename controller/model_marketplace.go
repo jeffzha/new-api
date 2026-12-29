@@ -103,9 +103,27 @@ func ModelMarketplace(c *gin.Context) {
 			}
 		}
 	}
+	withRetail := c.GetHeader(pricingVersionHeader) == "1.12"
+	var local map[string]businessapi.Pricing
+	if withRetail && len(page.Data) > 0 {
+		names := make([]string, len(page.Data))
+		for i, item := range page.Data {
+			names[i] = item.ID
+		}
+		// If the policy is unavailable the standard price is still usable.
+		local, _ = businessapi.PlatformPricing(names)
+	}
 	for i := range page.Data {
 		page.Data[i].Pricing.USDExchangeRate = operation_setting.USDExchangeRate
 		page.Data[i].Pricing.RatioUSDPerMillion = 1000000 / common.QuotaPerUnit
+		if withRetail {
+			item := &page.Data[i]
+			p := item.Pricing
+			if p.Source == "gateway" && p.Config != nil && !detail {
+				p.Config = modelmarketplace.PublicPrice(byName[item.ID], true)
+			}
+			item.RetailPricing = publicRetail(p, local[item.ID], item.ModelType, true)
+		}
 	}
 	var response any = page
 	if detail {
@@ -119,7 +137,7 @@ func ModelMarketplace(c *gin.Context) {
 	tag := fmt.Sprintf(`"%x"`, sha256.Sum256(body))
 	// Authentication and caller filtering have already run, including on 304.
 	c.Header("Cache-Control", "private, no-cache")
-	c.Header("Vary", "Authorization, x-api-key, x-goog-api-key")
+	c.Header("Vary", "Authorization, x-api-key, x-goog-api-key, "+pricingVersionHeader)
 	c.Header("ETag", tag)
 	c.Header("Access-Control-Expose-Headers", common.RequestIdKey+", ETag")
 	for match := range strings.SplitSeq(c.GetHeader("If-None-Match"), ",") {

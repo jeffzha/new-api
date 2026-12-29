@@ -160,3 +160,27 @@ func TestPlatformPolicyRaisesInheritedSalesToMinimumSpread(t *testing.T) {
 	require.Equal(t, 8800, *effective.ModelOverrides[0].SettlementBPS)
 	require.Equal(t, 9300, *effective.ModelOverrides[0].SalesBPS)
 }
+
+func TestIndependentRetailAndDistributorPrices(t *testing.T) {
+	platform := PlatformPolicy{ModelPrices: []PlatformModelPrice{{
+		OriginModelName: "m", ChannelCosts: []PlatformChannelCost{{ChannelID: 1, PlatformCostBPS: 4500}, {ChannelID: 2, PlatformCostBPS: 5000}},
+		AgencyCostBPS: 10000, DefaultSalesBPS: 11000,
+	}}}
+	price := &platform.ModelPrices[0]
+	for _, direct := range []int{6000, 12000, 5000, 0} {
+		price.DirectRetailBPS = direct
+		require.NoError(t, ValidatePlatformPolicy(platform))
+		effective, err := ApplyPlatformPolicy(Policy{DefaultSalesBPS: 10000, MinSpreadBPS: 500}, platform)
+		require.NoError(t, err)
+		quote, err := Resolve(effective, "m")
+		require.NoError(t, err)
+		require.Equal(t, 10000, quote.SettlementBPS)
+		require.Equal(t, 11000, quote.SalesBPS)
+	}
+	price.DirectRetailBPS = 4999
+	require.Error(t, ValidatePlatformPolicy(platform))
+	price.DirectRetailBPS, price.AgencyCostBPS = 6000, 4999
+	require.Error(t, ValidatePlatformPolicy(platform))
+	price.AgencyCostBPS, price.DefaultSalesBPS = 10000, 9999
+	require.Error(t, ValidatePlatformPolicy(platform))
+}

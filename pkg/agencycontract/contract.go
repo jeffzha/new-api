@@ -238,7 +238,7 @@ func ValidatePlatformPolicy(policy PlatformPolicy) error {
 				}
 			}
 		}
-		if price.DirectRetailBPS != 0 && (!price.IsPricingConfirmed() || price.DirectRetailBPS < 1 || price.DirectRetailBPS > MaxCoefficientBPS || price.DirectRetailBPS != price.DefaultSalesBPS) {
+		if price.DirectRetailBPS != 0 && (!price.IsPricingConfirmed() || price.DirectRetailBPS < 1 || price.DirectRetailBPS > MaxCoefficientBPS) {
 			return fmt.Errorf("model %s has an invalid direct retail price", price.OriginModelName)
 		}
 		if !price.IsPricingConfirmed() {
@@ -292,6 +292,11 @@ func ValidatePlatformPolicy(policy PlatformPolicy) error {
 		floor := price.PlatformCostBPS
 		for _, route := range price.ChannelCosts {
 			floor = max(floor, route.PlatformCostBPS)
+		}
+		// A direct customer buys from the tenant, not from its distributors.
+		// Both offers must cover procurement; only distributor sales cover wholesale.
+		if price.DirectRetailBPS != 0 && (price.DirectRetailBPS < floor || price.AgencyCostBPS < floor) {
+			return fmt.Errorf("model %s retail or wholesale price is below channel procurement cost", price.OriginModelName)
 		}
 		if policy.TenantPolicy != nil {
 			quote, err := Resolve(*policy.TenantPolicy, price.OriginModelName)

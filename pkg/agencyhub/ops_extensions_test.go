@@ -69,7 +69,7 @@ func TestOpsExtensionsAcrossDatabases(t *testing.T) {
 				Policy: agencycontract.PlatformPolicy{Revision: before.Revision, TenantPolicy: &tenantPolicy,
 					ModelPrices: []agencycontract.PlatformModelPrice{{OriginModelName: "ops-model",
 						ChannelCosts:  []agencycontract.PlatformChannelCost{{ChannelID: channel.Id, PlatformCostBPS: 6000}},
-						AgencyCostBPS: 8500, DefaultSalesBPS: 10000, DirectRetailBPS: 10000}},
+						AgencyCostBPS: 8500, DefaultSalesBPS: 10000, DirectRetailBPS: 7500}},
 					RootAgencyCosts: []agencycontract.RootAgencyCost{{AgencyID: agency.ID, OriginModelName: "ops-model", SettlementBPS: 8000}}}}
 			initial, err := ReadOpsPriceSnapshot(db, agency.ID)
 			require.NoError(t, err)
@@ -77,13 +77,15 @@ func TestOpsExtensionsAcrossDatabases(t *testing.T) {
 			require.NoError(t, err)
 			saved, err := ReadOpsPlatformPriceSnapshot(db, int64(root.Id))
 			require.NoError(t, err)
-			require.Equal(t, 10000, saved.Policy.ModelPrices[0].DirectRetailBPS)
+			require.Equal(t, 7500, saved.Policy.ModelPrices[0].DirectRetailBPS)
+			require.Equal(t, 10000, saved.Policy.ModelPrices[0].DefaultSalesBPS)
 			fresh, err := ReadOpsPriceSnapshot(db, agency.ID)
 			require.NoError(t, err)
 			require.Equal(t, []inheritedPrice{{agency.ID, initial.Fingerprint, fresh.Fingerprint}}, receipt["inheritedPrices"])
 			quote, err := agencycontract.Resolve(fresh.Policy, "ops-model")
 			require.NoError(t, err)
 			assert.Equal(t, 8000, quote.SettlementBPS)
+			assert.Equal(t, 10000, quote.SalesBPS)
 			replay, err := ApplyOpsPlatformPrice(db, proposal)
 			require.NoError(t, err)
 			assert.EqualValues(t, receipt["revision"], replay["revision"])

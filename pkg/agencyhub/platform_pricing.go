@@ -429,7 +429,7 @@ func (a *App) publishPlatformPricing(c *gin.Context) {
 	for i := range request.ModelPrices {
 		row := &request.ModelPrices[i]
 		row.DirectRetailBPS = managed[row.OriginModelName]
-		if row.DirectRetailBPS != 0 && (row.DefaultSalesBPS != row.DirectRetailBPS || !row.IsPricingConfirmed()) {
+		if row.DirectRetailBPS != 0 && !row.IsPricingConfirmed() {
 			continue
 		}
 		delete(managed, row.OriginModelName)

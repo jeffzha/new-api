@@ -7223,6 +7223,7 @@
     "The first matching condition applies; other conditions use the default prices.": "La première condition correspondante s’applique ; sinon, les tarifs par défaut.",
     "Period times follow the operations platform configuration.": "Les horaires suivent la configuration de la plateforme.",
     "Price range; see details for conditions": "Fourchette de prix, conditions dans le détail",
+    "The model catalog shows current selling prices. Check your usage records for actual charges.": "Le catalogue affiche les prix de vente en vigueur. Consultez votre historique d’utilisation pour connaître les frais réels.",
     "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.": "Le catalogue affiche les prix avant remise. Les frais réels figurent dans les journaux d’utilisation.",
     "No operations fee for this call": "Cet appel ne relève pas de la facturation OPS",
     "Actual customer deduction (CNY)": "Débit réel du client (CNY)",

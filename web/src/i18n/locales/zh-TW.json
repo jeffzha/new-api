@@ -7224,6 +7224,7 @@
     "The first matching condition applies; other conditions use the default prices.": "依表格順序比對，採用首個符合條件的價格；未符合時採用其他條件價格。",
     "Period times follow the operations platform configuration.": "實際時段以營運平台設定為準。",
     "Price range; see details for conditions": "價格區間，適用條件見詳情",
+    "The model catalog shows current selling prices. Check your usage records for actual charges.": "模型廣場顯示目前適用的銷售價格，實際費用請以使用紀錄為準。",
     "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.": "模型廣場顯示未折扣的牌價，實際消費金額請查看使用紀錄。",
     "No operations fee for this call": "此呼叫未納入營運扣費",
     "Actual customer deduction (CNY)": "使用者實際扣款（人民幣）",

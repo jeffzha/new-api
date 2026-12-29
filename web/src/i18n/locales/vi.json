@@ -7223,6 +7223,7 @@
     "The first matching condition applies; other conditions use the default prices.": "Áp dụng điều kiện khớp đầu tiên theo thứ tự bảng; nếu không khớp, dùng giá mặc định.",
     "Period times follow the operations platform configuration.": "Khung giờ cụ thể theo cấu hình nền tảng vận hành.",
     "Price range; see details for conditions": "Khoảng giá; xem điều kiện trong chi tiết",
+    "The model catalog shows current selling prices. Check your usage records for actual charges.": "Danh mục mô hình hiển thị giá bán hiện áp dụng. Xem lịch sử sử dụng để biết số tiền thực tế đã trừ.",
     "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.": "Danh mục hiển thị giá niêm yết chưa giảm. Xem phí thực tế trong nhật ký sử dụng.",
     "No operations fee for this call": "Lượt gọi này không thuộc phạm vi tính phí OPS",
     "Actual customer deduction (CNY)": "Số tiền thực trừ của khách hàng (CNY)",

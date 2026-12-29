@@ -54,7 +54,7 @@ function AdminListPriceNotice(props: ListPriceNoticeProps) {
         <AlertDescription className='flex flex-wrap items-center gap-x-3 gap-y-2'>
           <span>
             {t(
-              'The model catalog shows list prices before discounts. Actual charges are shown in usage logs.'
+              'The model catalog shows current selling prices. Check your usage records for actual charges.'
             )}
           </span>
           <span className='text-muted-foreground'>

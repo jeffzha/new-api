@@ -7223,6 +7223,7 @@
     "The first matching condition applies; other conditions use the default prices.": "Применяется первое подходящее условие; иначе действуют цены по умолчанию.",
     "Period times follow the operations platform configuration.": "Время периодов задаётся в платформе управления.",
     "Price range; see details for conditions": "Диапазон цен; условия в подробностях",
+    "The model catalog shows current selling prices. Check your usage records for actual charges.": "В каталоге моделей указаны действующие цены продажи. Фактические списания смотрите в истории использования.",
     "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.": "В каталоге указаны цены до скидок. Фактические расходы — в журнале использования.",
     "No operations fee for this call": "Этот вызов не учитывается в списании OPS",
     "Actual customer deduction (CNY)": "Фактическое списание клиента (CNY)",

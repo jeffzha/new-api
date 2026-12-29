@@ -7223,6 +7223,7 @@
     "The first matching condition applies; other conditions use the default prices.": "表の順に最初に一致した条件を適用し、一致しない場合はその他の条件の料金を使います。",
     "Period times follow the operations platform configuration.": "時間帯は運営プラットフォームの設定に従います。",
     "Price range; see details for conditions": "料金範囲。適用条件は詳細を確認",
+    "The model catalog shows current selling prices. Check your usage records for actual charges.": "モデル広場には現在適用される販売価格が表示されます。実際の請求額は利用履歴でご確認ください。",
     "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.": "モデル一覧は割引前の定価です。実際の請求額は利用ログで確認できます。",
     "No operations fee for this call": "この呼び出しは運用側の課金対象外です",
     "Actual customer deduction (CNY)": "ユーザーの実際の引き落とし額（人民元）",

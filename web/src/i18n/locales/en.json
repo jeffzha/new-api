@@ -7385,6 +7385,7 @@
     "The first matching condition applies; other conditions use the default prices.": "The first matching condition applies; other conditions use the default prices.",
     "Period times follow the operations platform configuration.": "Period times follow the operations platform configuration.",
     "Price range; see details for conditions": "Price range; see details for conditions",
+    "The model catalog shows current selling prices. Check your usage records for actual charges.": "The model catalog shows current selling prices. Check your usage records for actual charges.",
     "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.": "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.",
     "No operations fee for this call": "No operations fee for this call",
     "Actual customer deduction (CNY)": "Actual customer deduction (CNY)",

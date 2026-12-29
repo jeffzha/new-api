@@ -7545,6 +7545,7 @@
     "The first matching condition applies; other conditions use the default prices.": "按表格顺序匹配，采用首个符合条件的价格；未匹配时采用其他条件价格。",
     "Period times follow the operations platform configuration.": "具体时段以运营平台的配置为准。",
     "Price range; see details for conditions": "价格区间，适用条件见详情",
+    "The model catalog shows current selling prices. Check your usage records for actual charges.": "模型广场展示当前适用的销售价格，实际消费金额请以使用记录为准。",
     "The model catalog shows list prices before discounts. Actual charges are shown in usage logs.": "模型广场展示未打折的标价，实际消费金额请查看使用日志。",
     "No operations fee for this call": "该调用未纳入运营扣费",
     "Actual customer deduction (CNY)": "用户实际扣款（人民币）",

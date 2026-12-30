@@ -41,6 +41,35 @@ def stage(root, manifest, *, pin, additions, guard, verify):
     Files already published are immutable: don't unlink a sibling release's
     files on rejection, or break a browser that has already fetched an entry.
     """
+    return _stage(root, manifest, pin, additions, guard, verify, retail=False)
+
+
+def stage_retail(root, manifest, *, additions, guard, verify):
+    """Only the independently reviewed retail set, including paired notices.
+
+    Check the entire inventory again on resume. No new manifest, generic path
+    allowance or arbitrary list of additions is accepted by this entry point.
+    """
+    pin = 'd486d4f7ec9cae412a0bf55e18f4c455903e0b2594822f1edd6ef76007a1d872'
+    expected = '99286e1ebb562e03838f3fd5cc9156724d3a9c13edc873cb7fd7027dbd2fe045'
+    additions = dict(additions)
+    _check(_sha(json.dumps(sorted(additions), separators=(',', ':')).encode()) == expected,
+           'unreviewed inventory')
+    _check(_sha(json.dumps(manifest, separators=(',', ':'), sort_keys=True).encode()) == pin,
+           'unreviewed retail package')
+    missing = {}
+    for name, body in additions.items():
+        _check(re.fullmatch(r'/static/(js/(async/)?[A-Za-z0-9_-]+\.[a-f0-9]{10}\.js(\.LICENSE\.txt)?|'
+                            r'css/(async/)?[A-Za-z0-9_-]+\.[a-f0-9]{10}\.css)', name)
+               and (not name.endswith('.LICENSE.txt') or name[:-12] in manifest['files'])
+               and isinstance(body, bytes) and 0 < len(body) < 16 << 20
+               and _sha(body) == manifest['files'][name], 'unapproved retail asset')
+        if not os.path.lexists(Path(root) / name[1:]):
+            missing[name] = body
+    return _stage(root, manifest, pin, missing, guard, verify, retail=True)
+
+
+def _stage(root, manifest, pin, additions, guard, verify, *, retail):
     root = Path(root)
     identity = _directory(root)
     raw = json.dumps(manifest, separators=(',', ':'), sort_keys=True).encode()
@@ -49,7 +78,7 @@ def stage(root, manifest, *, pin, additions, guard, verify):
     files = doc['files']
     _check(re.fullmatch('[0-9a-f]{40}', doc['release']) and files and doc['entries']
            and set(doc['entries']) <= files.keys() and set(additions) <= files.keys()
-           and 0 < len(additions) <= 16, 'wrong scope')
+           and (0 <= len(additions) <= 52 if retail else 0 < len(additions) <= 16), 'wrong scope')
     additions = dict(additions)
     paths = {}
     for i, (name, expected) in enumerate(files.items()):
@@ -60,8 +89,8 @@ def stage(root, manifest, *, pin, additions, guard, verify):
         path = root / name[1:]
         paths[name] = path, _directory(path.parent)
         if name in additions:
-            _check(re.fullmatch(r'/static/(js/(async/)?[A-Za-z0-9_-]+\.[a-f0-9]{8,64}\.js|'
-                                r'css/[A-Za-z0-9_-]+\.[a-f0-9]{8,64}\.css)', name)
+            _check((retail or re.fullmatch(r'/static/(js/(async/)?[A-Za-z0-9_-]+\.[a-f0-9]{8,64}\.js|'
+                                r'css/[A-Za-z0-9_-]+\.[a-f0-9]{8,64}\.css)', name))
                    and isinstance(additions[name], bytes) and not os.path.lexists(path) and 0 < len(additions[name]) < 16 << 20
                    and _sha(additions[name]) == expected, 'not an approved missing chunk')
         else:

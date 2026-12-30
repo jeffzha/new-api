@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from gateway_commission_assets import stage
+from gateway_commission_assets import stage, stage_retail
 
 
 def sha(data):
@@ -40,6 +40,22 @@ class CommissionAssets(unittest.TestCase):
         pin = sha(json.dumps(self.manifest, separators=(',', ':'), sort_keys=True).encode())
         return stage(self.root, self.manifest, pin=pin, additions=self.additions,
                      guard=self.guard, verify=self.check)
+
+    def test_retail_cannot_replace_generic_or_accept_unreviewed_files(self):
+        with self.assertRaisesRegex(ValueError, 'unreviewed inventory'):
+            stage_retail(self.root, self.manifest, additions=self.additions,
+                         guard=self.guard, verify=self.check)
+        self.assertFalse(self.path(self.entry).exists())
+        self.assertEqual(self.checked, [])
+
+    def test_regular_assets_still_reject_paired_notices(self):
+        notice = self.chunk + '.LICENSE.txt'
+        self.additions[notice] = b'notice'
+        self.manifest['files'][notice] = sha(b'notice')
+        with self.assertRaisesRegex(ValueError, 'not an approved missing chunk'):
+            self.publish()
+        self.assertFalse(self.path(notice).exists())
+        self.assertFalse(self.path(self.chunk).exists())
 
     def test_immutable_and_complete(self):
         old = self.path(self.old).stat().st_ino

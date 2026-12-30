@@ -221,3 +221,121 @@ class ProtectedRouting(unittest.TestCase):
             return 'epoch', 4, 5, '100'
         self.runtime.side_effect = drift
         self.reject('rollback')
+
+
+class JointCanary(unittest.TestCase):
+    def setUp(self):
+        import gateway_joint_canary as joint
+        self.joint = joint
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.identity = joint._directory(self.root)
+        before = (b'new-api\n10.2.0.1 50\n10.2.0.2 50\n',
+                  b'10.2.0.1 new-api\n10.2.0.2 new-api\n10.2.0.2 new-api-green\n10.2.0.3 archive\n')
+        for name, data in zip(('weights', 'hosts', 'Corefile'), (*before, b'core')):
+            cli.atomic(self.root / name, data.decode())
+        self.enterContext(patch.object(joint, 'CORE', hashlib.sha256(b'core').hexdigest()))
+        self.states = joint._states(before, ['10.2.0.1', '10.2.0.2'], '10.2.0.4')
+        self.snapshot = lambda: joint._snapshot(self.root, self.identity)
+
+    def cycle(self, *, forward=lambda: None, resolve=lambda phase: True, observe=lambda: True):
+        self.joint._cycle(self.root, self.identity, self.states, forward, lambda: None, resolve, observe)
+
+    def test_loss_of_candidate_does_not_prevent_rollback(self):
+        def observe():
+            self.assertIn(b'10.2.0.4 new-api\n', self.snapshot()[1])
+            raise TimeoutError('candidate lost')
+
+        phases = []
+        with self.assertRaises(TimeoutError):
+            self.cycle(resolve=lambda name: not phases.append((name, self.snapshot())), observe=observe)
+        self.assertEqual(self.snapshot(), self.states[0])
+        self.assertEqual(phases[-2:], [('withdraw', self.states[1]), ('restored', self.states[0])])
+
+    def test_lost_rename_receipt_at_each_boundary(self):
+        atomic = cli.atomic
+        for lost in range(1, 5):
+            writes = []
+
+            def write_once(path, text):
+                atomic(path, text)
+                writes.append(path.name)
+                if len(writes) == lost:
+                    raise OSError('rename acknowledgement lost')
+
+            with self.subTest(lost=lost), patch.object(cli, 'atomic', side_effect=write_once):
+                if lost <= 2:
+                    with self.assertRaises(OSError):
+                        self.cycle()
+                else:
+                    self.cycle()
+                self.assertEqual(self.snapshot(), self.states[0])
+
+    def test_drift_not_clobbered_and_return_can_resume_after_recovery(self):
+        def drift():
+            cli.atomic(self.root / 'hosts', 'external change\n')
+            return True
+
+        with self.assertRaisesRegex(ValueError, 'foreign'):
+            self.cycle(observe=drift)
+        self.assertEqual(self.snapshot()[1], b'external change\n')
+        cli.atomic(self.root / 'hosts', self.states[2][1].decode())
+        with self.assertRaisesRegex(ValueError, 'not confirmed'):
+            self.joint._restore(self.root, self.identity, self.states, lambda: None, lambda phase: False)
+        self.assertEqual(self.snapshot(), self.states[1])
+        self.joint._restore(self.root, self.identity, self.states, lambda: None, lambda phase: True)
+        self.assertEqual(self.snapshot(), self.states[0])
+
+    def test_cannot_expose_a_candidate_if_second_gate_fails(self):
+        checks = iter((True, False))
+        with self.assertRaisesRegex(ValueError, 'not ready'):
+            self.cycle(forward=lambda: self.joint._check(next(checks), 'not ready'),
+                       observe=lambda: self.fail('unapproved selection'))
+        self.assertEqual(self.snapshot(), self.states[0])
+
+    def test_joint_exercise_requires_two_enrollments_and_consumes_one_grant(self):
+        import time
+        joint = self.joint
+        path = self.root / 'domestic-dns-canary.json'
+        before = self.states[0]
+        baseline = ('a'*64, joint._sha(before[0]), joint._sha(before[1]))
+        grant = dict(scope='cn-http-5-percent-return', baseline=list(baseline), site='gateway-production',
+                     issuedAt=int(time.time()), writerGeneration=5, backgroundTransfer=False, d1=False,
+                     recovery=False, weights=before[0].decode(), hosts=before[1].decode(),
+                     candidateAddress='10.2.0.4', candidateMarker='b'*64)
+        digest = write(path, grant)
+
+        def group(offset):
+            pins = {role: dict(address='10.2.0.'+str(i), container=str(i), containerId=str(i)*64)
+                    for i, role in enumerate(fleet.SLOTS, offset)}
+            return dict(slots=pins, site=grant['site'], network='domestic', refundFix=fleet.FIX,
+                        dnsConfig=str(self.root) if offset == 1 else '/isolated', dnsId=offset, caddyId=offset)
+
+        old, new = group(1), group(4)
+        self.enterContext(patch.object(joint, 'BASELINE', baseline))
+        self.enterContext(patch.object(joint, '_locks'))
+        self.enterContext(patch.object(joint, '_enrolled', side_effect=lambda p, d, i: (old, new)[i]))
+        args = dict(handles=[], guard=lambda a, b: True, resolve=lambda phase: True,
+                    observe=lambda: self.snapshot() == self.states[2])
+        joint.exercise(path, digest, **args)
+        with self.assertRaises(FileExistsError):
+            joint.exercise(path, digest, **args)
+        other = self.root / 'other'
+        other.mkdir()
+        other_path = other / path.name
+        write(other_path, grant)
+        new['slots']['green']['containerId'] = old['slots']['fallback']['containerId']
+        with self.assertRaisesRegex(ValueError, 'overlapping'):
+            joint.exercise(other_path, digest, **args)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_open_handle_without_kernel_lock_is_not_authority(self):
+        import fcntl
+        paths = [self.root / str(i) for i in range(5)]
+        files = [self.enterContext(p.open('w')) for p in paths]
+        for handle in files:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with patch.object(self.joint, 'LOCKS', paths):
+            self.joint._locks(files)
+            fcntl.flock(files[2], fcntl.LOCK_UN)
+            with self.assertRaisesRegex(ValueError, 'lost release lock'):
+                self.joint._locks(files)

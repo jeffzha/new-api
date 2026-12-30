@@ -46,6 +46,13 @@
 2. 由可信发布控制器保管同版本 `gateway_private_dns.py`、`gateway_refund_fleet.py`、`gateway_commission_assets.py`。互斥内提供独立受保护的 `releases/domestic-refund-fleet.json` 和路由标记的 `refundFleetSha256`（文件原字节）。记录包含 `site=gateway-production`、`network=new-api-seedance_edge`、`dnsConfig`、`dnsId`、`corefileSha256`、`caddyId`、`caddyConfigSha256`、`refundFix` 完整提交、`approvedRefundFleet`（上述 `-X main.approvedRefundFleet=` 右侧完整值）和 `slots`。其键 `blue/green/fallback` 依次对应 Hub 的 `blue/green/standby`。每槽包含 `verify_bound` 的五项固定字段、`container`、`address`、`releaseDir`、`readyForTraffic=true`、`argsSha256`（预审 Docker Args，空为 `[]`，紧凑 JSON、默认 ASCII 编码）、`assetsSha256` 和 `indexesSha256`。后两项对应 `prepared[槽]` 或当前 `preparedBlue/Green/Fallback` 下的独立回执原字节。静态回执来自 `verify_bound`，索引回执须有 `ready=true`、同一 `site` 和完整 `revision`，另留原始索引报告。每次换版、重建或重启都需重新验收。保护记录与标记由发布方独立保管，不能同时撤除、回滚到旧脚本或改用另一目录规避核验。
 3. 已登记后 `split --green-percent <比例>` 在改文件前重新核实正权重槽和备用，`rollback` 只要求已核准的热备可用，不再依赖故障主槽在线。两者均检查入口实际 `getent hosts new-api-pricing-reserve`、静态覆盖及受保护程序和回执。未登记的旧环境保持原紧急回退行为，`check-refund` 拒绝；仅有记录或仅有标记摘要也拒绝切换。新旧交接前后检查两次真实入口健康周期、实际连接和持久源；二文件顺序发布不等于跨文件事务。任何结果不明先复核实际解析与流量，禁止重放财务 POST。不得删除回执、改路由记录强行复用不兼容回退包。
 
+#### 仅国内产品 7266dc24c → da1308232：保留原监听的受限验证
+
+- 仅供发布进程在既有五锁和持续监控下调用 `scripts/release/gateway_joint_canary.py` 的 `exercise`，无页面或常驻服务。继续使用 `gateway_private_dns` 原子更新；旧清单保持原路径、新清单绑定未发布端口的独立入口和解析器。两组各自执行上述完整登记和热备检查，不得混拼三槽、只凭临时验证标记就绪或将旁路清单替换到原入口。
+- 发布人独立固定原件与新清单的摘要，在新清单同目录封存 `domestic-dns-canary.json` 和外部摘要。限定 `scope=cn-http-5-percent-return`、站点、原标记及两文件摘要 `baseline`、原文 `weights/hosts`、目标标记摘要 `candidateMarker`、目标蓝槽地址 `candidateAddress`、签发秒 `issuedAt`、`writerGeneration=5`、`backgroundTransfer/d1/recovery=false`。每次只准一个受监督往返。上线前另验真实启动和重建、两组热备和 Hub、索引、静态资源、退款兼容、旧账可读、无新格式写入、无后台争抢和现网完整依赖。不可调用单笔恢复。
+- `guard(old,new)` 须在两次前进前核实这些证据及实时负载、原业务职责；`resolve(阶段)` 须验证实际重载、直连和容器解析及备用路径；`observe()` 限时核对公网唯一请求号和实际槽位、模型接口成功率和延迟、流与任务。钩子须显式返回 True；独立看护异常应立即触发回退。先发 95:95:10 权重，再加一个地址；只限制新蓝的选择权重，不能保证请求比例，内网同入口也会受到影响。撤回先撤地址，再恢复权重。保持监控及两组实例直到证实真实连接和异步任务排空。
+- 日志及回执留存至本次受保护发布目录。写入回执丢失或监督进程退出，在五锁下以原文件和原摘要调用 `recover`，仅从已知中间态退至原态，不依赖新组健康。漂移、锁丢失或旧组不健康时保留现场，走原已核准紧急回退流程。往返成功不等于后台租约、四项桥接、公网备用、财务写权或正式全量交接。
+
 #### 国内产品：旧备用网络保留时独立验证新版热备
 
 - 版本专属热备须显式设置 `AGENCY_COMMAND_WORKER_MODE=standby`，两正式槽设 `owner`，均为 `NODE_TYPE=slave`、`OPS_GATEWAY_ID=gateway-production`，`NODE_NAME` 与完整容器名一致。仅限发布人员配置，无页面按钮。待命模式不领取或回扫代理商命令；HTTP 回备不自动赋予此职责。无显式配置的历史普通节点仍逐实例轮询，不得把它们算作已交接。仅版本专属国内备用名缺配置即拒绝启动。

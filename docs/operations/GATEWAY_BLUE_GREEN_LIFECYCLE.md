@@ -62,6 +62,9 @@
 
 #### 国内产品主地址池分级切换（发布进程专用）
 
+- 交接前由国内产品发布进程在五锁内调用 `scripts/release/gateway_primary_recovery.py` 的 `inventory`，无页面或常驻进程。按当前入口、完整 ID、镜像、两张网络、挂载及配置摘要核对原三槽、两个 Hub 状态实例和唯一 worker；后台以 owner 文件、扫描器以数据库和定价交接回执、桥接以实际四份 manifest 及运行回执为准。历史 `agencyWorker`、`agencyBlue/Green`、`ordinaryScannerOwner` 和 `recreation` 可能滞后，不能据此启动旧容器。另用 `candidate=True` 验证新版三槽，禁止动态分配地址或关闭自动重启的短时实例成为常态主池。
+- `seal` 仅在本机受保护发布目录（0700）首次写入 `recreation.private.json`（0400），核对前后实况和原文摘要；配置含凭据，不得输出、传出或入库。对外回执只保留摘要、验证结果和运行身份。此文件是重建输入，不是投产授权。使用前须独立确认原镜像、具名卷、挂载源、两个地址未被其他实例占用、原执行者已安全交接且后台不重入；重建后按新 ID/PID 重新执行索引、资源、路由、租约、四项绑定和原账验收，不能复用旧进程的准入记录。
+
 - `scripts/release/gateway_primary_stages.py` 仅在已演练上述回退、双组三槽独立登记及全部真实准入检查通过后使用，无菜单、定时任务或常驻进程。保留原公网监听、证书、四处版本化备用、Hub 与五代写权。**只迁移 `new-api`、`new-api-green`，不能据此退役旧组或宣布完整交接。** 直连备用、版本化 Hub、快照、租约、后台、四项桥接、财务需分别验收。原 5% 批准不能复用。
 - 在受保护的新组标记目录保存 `domestic-primary-stages.json`，独立封存原始字节 SHA-256。沿用 `site/baseline/weights/hosts/candidateRevision/candidateMarker/issuedAt/writerGeneration/backgroundTransfer/d1/recovery`，另需 `scope=cn-retail-primary-stages-v1`、`entry`（原公开入口完整规范化摘要）、`review`（独立验收摘要）、`candidateAddresses`（新蓝、绿私网地址）、`shares=[0,0,5,25,50,100,100]`、`reload=false`、布尔 `retainPrimary`。60 秒内启用，300 秒内完成。仅限 `7266dc24c` 至 `9a7d999d1` 及固定双组，先预载权重，逐档确认，最后撤旧地址再收敛权重。百分比为选择权重，不保证精确请求比例。内部消费者也受影响。
 - 五锁下 `run(path,digest,handles=...,guard=...,resolve=...,observe=...,rollback_ready=...,accept=...)`。监督进程须独立持续监测，异常撤回。`rollback_ready(old,grant)` 实测旧组可回退、原职责和财务代次，`guard(step,old,new,grant)` 核对独立批准、鲜活索引、价格、退款、桥接、原账与资源。`resolve(step,(weights,hosts))` 验证原文件、两条解析链及备用；`observe(step,share)` 实测外部请求号与双组归属、在途流、接口错误及延迟、OPS 上报。仅返回 True 可继续。`retainPrimary=false` 必须省略 accept 并自动退回。保留新版主池必须独立批准、保证所有进程重建后仍使用新组并保留原组、完成外部监督与异常回退准备；`accept(digest,(weights,hosts))` 持久化并独立读回主池交接回执，不能直接把私网标记复制到公网。

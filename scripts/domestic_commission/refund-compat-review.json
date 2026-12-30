@@ -1,0 +1,71 @@
+{
+  "artifacts": {
+    "agency-hub": "cc2d962c6afc601282f25b060451879da749c7bf5b9360dafcdebc1c0a1a3fd6",
+    "agency-price-bridge": "63e3dde42c742b03e1a26712cbd053e08e117be06835b295ecceb0a5314734d4",
+    "agency-queue-indexes": "3ede09dbc8bf64b206da07605e329a1925919fa48e2f92f671e2f0c8fe293070",
+    "new-api": "c3d0d743feb8c30e30dc4fb43c41960bff12dc192f66cdf024e48ce5de1e0919"
+  },
+  "base": "7266dc24c6d73db3c627d0f7f6aa0d762ce51834",
+  "baseTree": "45149997e3d6c6f6d69721dc1ea050bdc45110f5",
+  "commit": "9a7d999d1a792ead371c2dc8a14746d39d32ff67",
+  "fixAncestor": "10ea488541f2e268270984638ea3ad911f72dbca",
+  "independentReview": "7b669290776f47c9b82d09b001830f9190dcddfe3dade768629cbb88e67a1b51",
+  "manifestSha256": "d486d4f7ec9cae412a0bf55e18f4c455903e0b2594822f1edd6ef76007a1d872",
+  "matrix": {
+    "complete": true,
+    "errors": [],
+    "missing": [],
+    "passedTopLevel": 383,
+    "requiredThreeEngineCases": 16,
+    "requiredTopLevel": 383,
+    "skips": []
+  },
+  "matrixLog": "4b7a8414b2960c5bccff39fecad6a6261dc9629d7e98e02da8f24490699d62b8",
+  "matrixReport": "561105adafc65279b9f7f7ad641b875cd6629a351d206bba324d80c7e1783784",
+  "previousSources": {
+    "model/agency_billing_journal.go": "b6aea46e56fa5eb6856054fc7d17c2eaa765f9b9",
+    "model/agency_component_refund.go": "d2374048c9d4599a805edf25664f0ce013765188",
+    "pkg/agencycontract": "76fdaeaa604efea83c5337726d558dd9ee927ad5",
+    "pkg/agencyhub": "af176fcdd2f065b9f7918e50e7a0a11e6e73f1a6",
+    "service/agency_billing_session.go": "da857e6dee6ebf1c0efbbb60d70c4cb3747ffa00",
+    "service/agency_gateway.go": "a2dc0d5644aa9a8ee54d1d45ed015c3aa931bbb9"
+  },
+  "referenceHead": "31389944ced7cb6c925a190ecb4e5c3cf352f024",
+  "rollback": {
+    "conditions": [
+      "No D1 or v2 records, pending work or unknown writer; old readers cannot handle post-trial v2.",
+      "No new direct retail policy where nonzero retail differs from default sales; verify actual policy in DB and station pairing again.",
+      "Use separately approved full trios, preserve original ledger receipts, no replay or mixed recovery; no real recovery while both trios run.",
+      "Verify exact fee and queue indexes, all assets, ingress readiness and sustained traffic observations. Move leases and financial responsibility separately."
+    ],
+    "liveRehearsal": false,
+    "previousCommit": "7266dc24c6d73db3c627d0f7f6aa0d762ce51834",
+    "previousGatewaySha256": "244e4d65caa1da89f2ad44afe1f0495c2d838fba4163ee1447c68f5a33bf4ab0",
+    "previousHubSha256": "6f8cf2411b6586b5d70c09b61dd5be9ef5eb0d4afe4d1bb594697c48a81516f4",
+    "roles": [
+      "blue",
+      "green",
+      "standby"
+    ]
+  },
+  "schema": "domestic-retail-refund-compat-v1",
+  "scope": "offline product refund producers only; no rollout, writer, or recovery authorization",
+  "site": {
+    "currency": "CNY",
+    "gateway": "gateway-production",
+    "levels": 1,
+    "tenant": "tenant_37d7eee224105e97",
+    "url": "https://gateway.nexus-reach.com",
+    "zone": "CN product only"
+  },
+  "sources": {
+    "model/agency_billing_journal.go": "b6aea46e56fa5eb6856054fc7d17c2eaa765f9b9",
+    "model/agency_component_refund.go": "d2374048c9d4599a805edf25664f0ce013765188",
+    "pkg/agencycontract": "141fe266cab44372afaaf19d261dd5e787163ecf",
+    "pkg/agencyhub": "198dde9a9249d340e1d3183952127f85a0832d5e",
+    "service/agency_billing_session.go": "d8c54c3fcfe25296368aac82e95e876f96ab92f5",
+    "service/agency_gateway.go": "a2dc0d5644aa9a8ee54d1d45ed015c3aa931bbb9"
+  },
+  "staticPackSha256": "2d1b141905a0a11fd143b3016bbb91c208525230ac6207cd8724182aa6192c2a",
+  "tree": "2302ee11fd790fdfc7c22d5df0222458321bbd33"
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -32,13 +33,6 @@ type liveModelChannel struct {
 	ChannelName string
 }
 
-type platformPricingAgencyPolicy struct {
-	AgencyID       int64
-	ParentAgencyID *int64
-	DisplayName    string
-	PolicyJSON     string
-}
-
 type platformPricingConflictError struct {
 	Conflicts []string
 }
@@ -47,20 +41,28 @@ func (e *platformPricingConflictError) Error() string {
 	return strings.Join(e.Conflicts, "；")
 }
 
-func platformPricingCandidates(db *gorm.DB, policy agencycontract.PlatformPolicy) (map[int64]agencycontract.Policy, []string, error) {
-	var activePolicies []platformPricingAgencyPolicy
-	if err := db.Table((model.Agency{}).TableName() + " AS agency").
-		Select("agency.id AS agency_id, agency.parent_agency_id, agency.display_name, version.policy_json").
-		Joins("JOIN " + (model.AgencyPricePolicyVersion{}).TableName() + " AS version ON version.id = agency.current_policy_version_id AND version.agency_id = agency.id").
-		Scan(&activePolicies).Error; err != nil {
-		return nil, nil, err
+// Use only policies read after the agency locks were acquired. Fetch customer
+// floors in bounded groups rather than issuing a query for each agency.
+func platformPricingCandidates(tx *gorm.DB, agencies []model.Agency, stored map[int64]agencycontract.Policy, policy agencycontract.PlatformPolicy) (map[int64]agencycontract.Policy, error) {
+	customers := make(map[int64][]model.AgencyCustomerSalesOverride)
+	for batch := range slices.Chunk(agencies, 500) {
+		ids := make([]int64, len(batch))
+		for i, agency := range batch {
+			ids[i] = agency.ID
+		}
+		var rows []model.AgencyCustomerSalesOverride
+		if err := tx.Select("agency_id, user_id, origin_model_name, sales_bps").Where("agency_id IN ?", ids).Order("id ASC").Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			customers[row.AgencyID] = append(customers[row.AgencyID], row)
+		}
 	}
-	candidates := make(map[int64]agencycontract.Policy, len(activePolicies))
-	paths := make(map[int64]string, len(activePolicies))
-	pending := append([]platformPricingAgencyPolicy(nil), activePolicies...)
-	conflicts := make([]string, 0)
+	candidates := make(map[int64]agencycontract.Policy, len(agencies))
+	paths := make(map[int64]string, len(agencies))
+	pending := agencies
 	for depth := 0; len(pending) > 0 && depth <= maxAgencyDepth; depth++ {
-		next := make([]platformPricingAgencyPolicy, 0)
+		next := make([]model.Agency, 0)
 		for _, row := range pending {
 			if row.ParentAgencyID != nil {
 				if _, ready := candidates[*row.ParentAgencyID]; !ready {
@@ -68,35 +70,31 @@ func platformPricingCandidates(db *gorm.DB, policy agencycontract.PlatformPolicy
 					continue
 				}
 			}
-			var agencyPolicy agencycontract.Policy
-			if err := common.Unmarshal([]byte(row.PolicyJSON), &agencyPolicy); err != nil {
-				return nil, nil, fmt.Errorf("代理商价格策略数据异常：%s", row.DisplayName)
-			}
+			agencyPolicy := stored[row.ID]
 			path := row.DisplayName
 			var validationErr error
 			effectivePolicy := agencyPolicy
 			if row.ParentAgencyID == nil {
-				effectivePolicy, validationErr = agencycontract.ApplyPlatformPolicyForAgency(agencyPolicy, policy, row.AgencyID)
+				effectivePolicy, validationErr = agencycontract.ApplyPlatformPolicyForAgency(agencyPolicy, policy, row.ID)
 			} else {
 				path = paths[*row.ParentAgencyID] + " → " + row.DisplayName
 				effectivePolicy, _, validationErr = synchronizeChildCostPolicy(candidates[*row.ParentAgencyID], agencycontract.ConfirmedModelPolicy(agencyPolicy, policy))
 			}
-			if validationErr == nil {
-				validationErr = validateCustomerSalesForPlatformTx(db, row.AgencyID, effectivePolicy, policy)
+			if validationErr == nil && len(customers[row.ID]) > 0 {
+				validationErr = validatePublishedCustomerSales(effectivePolicy, policy, customers[row.ID])
 			}
 			if validationErr != nil {
-				conflicts = append(conflicts, path+"："+pricingErrorMessage(validationErr)+" 修改位置：对应代理商 → 价格策略 / 客户管理 → 客户销售系数。")
-				return nil, conflicts, nil
+				return nil, &platformPricingConflictError{Conflicts: []string{path + "：" + pricingErrorMessage(validationErr) + " 修改位置：对应代理商 → 价格策略 / 客户管理 → 客户销售系数。"}}
 			}
-			candidates[row.AgencyID] = effectivePolicy
-			paths[row.AgencyID] = path
+			candidates[row.ID] = effectivePolicy
+			paths[row.ID] = path
 		}
 		pending = next
 	}
 	if len(pending) > 0 {
-		return nil, nil, errors.New("代理商层级存在循环、缺失上级或超过最大深度")
+		return nil, errors.New("代理商层级存在循环、缺失上级或超过最大深度")
 	}
-	return candidates, conflicts, nil
+	return candidates, nil
 }
 
 type PlatformPricingCatalogChannel struct {
@@ -599,17 +597,6 @@ func (a *App) publishPlatformPolicy(c *gin.Context, identity *Identity, expected
 		if lockErr := model.AgencyLockForUpdate(tx).Order("id ASC").Find(&agencies).Error; lockErr != nil {
 			return lockErr
 		}
-		_, previousPolicies, previousPlatform, err := loadPricingBillingPathsTx(tx)
-		if err != nil {
-			return err
-		}
-		candidates, transactionConflicts, validationErr := platformPricingCandidates(tx, policy)
-		if validationErr != nil {
-			return validationErr
-		}
-		if len(transactionConflicts) > 0 {
-			return &platformPricingConflictError{Conflicts: transactionConflicts}
-		}
 		var state model.AgencyPlatformPriceState
 		findErr := tx.First(&state, 1).Error
 		if errors.Is(findErr, gorm.ErrRecordNotFound) {
@@ -621,6 +608,21 @@ func (a *App) publishPlatformPolicy(c *gin.Context, identity *Identity, expected
 			return findErr
 		} else if state.Revision != expected {
 			return agencycontract.ErrPolicyRevision
+		}
+		previousPolicies, err := loadAgencyPricingPoliciesTx(tx, agencies)
+		if err != nil {
+			return err
+		}
+		previousPlatform, err := model.LoadAgencyPlatformPolicy(tx)
+		if err != nil {
+			return err
+		}
+		if previousPlatform.Revision != expected {
+			return agencycontract.ErrPolicyRevision
+		}
+		candidates, err := platformPricingCandidates(tx, agencies, previousPolicies, policy)
+		if err != nil {
+			return err
 		}
 		policy.Revision = expected + 1
 		encoded, marshalErr := common.Marshal(policy)
@@ -651,14 +653,7 @@ func (a *App) publishPlatformPolicy(c *gin.Context, identity *Identity, expected
 			if !exists {
 				return errors.New("代理商价格策略缺失")
 			}
-			var current model.AgencyPricePolicyVersion
-			if err := tx.First(&current, agency.CurrentPolicyVersionID).Error; err != nil {
-				return err
-			}
-			var stored agencycontract.Policy
-			if err := common.Unmarshal([]byte(current.PolicyJSON), &stored); err != nil {
-				return err
-			}
+			stored := previousPolicies[agency.ID]
 			candidate = preservePendingModelOverrides(candidate, stored, policy)
 			if reflect.DeepEqual(candidate, stored) {
 				continue

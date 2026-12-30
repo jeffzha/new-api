@@ -280,6 +280,28 @@ func runChildCostEditRegression(t *testing.T, app *App) {
 }
 
 func TestNegotiatedChildCostBoundaryAndPropagation(t *testing.T) {
+	t.Run("new confirmation checks the exact root cost against the child fallback", func(t *testing.T) {
+		rootID := int64(1)
+		agencies := []model.Agency{{ID: rootID, DisplayName: "Root"}, {ID: 2, DisplayName: "Branch", ParentAgencyID: &rootID}}
+		zero := 0
+		policies := map[int64]agencycontract.Policy{
+			1: {DefaultSalesBPS: 10000},
+			2: {DefaultSettlementBPS: 7500, DefaultSalesBPS: 10000, MinSpreadBPS: 500, ModelOverrides: []agencycontract.ModelOverride{{OriginModelName: "first", SettlementBPS: &zero}}},
+		}
+		pending := false
+		before := agencycontract.PlatformPolicy{ModelPrices: []agencycontract.PlatformModelPrice{
+			{OriginModelName: "first", AgencyCostBPS: 5000, DefaultSalesBPS: 10000},
+			{OriginModelName: "second", AgencyCostBPS: 6000, DefaultSalesBPS: 10000, PricingConfirmed: &pending},
+		}}
+		after := agencycontract.PlatformPolicy{ModelPrices: []agencycontract.PlatformModelPrice{before.ModelPrices[0], {OriginModelName: "second", AgencyCostBPS: 6000, DefaultSalesBPS: 10000}}, RootAgencyCosts: []agencycontract.RootAgencyCost{{AgencyID: rootID, OriginModelName: "second", SettlementBPS: 7100}}}
+		// The unchanged exception on the first model must not hide a new conflict on the second.
+		err := validateChangedPricingBillingPaths(agencies, policies, after, policies, before)
+		require.ErrorContains(t, err, "second")
+		require.ErrorContains(t, err, "0.7600")
+		after.RootAgencyCosts[0].SettlementBPS = 7000
+		require.NoError(t, validateChangedPricingBillingPaths(agencies, policies, after, policies, before))
+		require.ErrorContains(t, validatePricingBillingPaths(agencies, policies, after), "first")
+	})
 	t.Run("deep minimum spread validates earlier negotiated edges", func(t *testing.T) {
 		parentID, childID := int64(1), int64(2)
 		agencies := []model.Agency{{ID: parentID, DisplayName: "A"}, {ID: childID, DisplayName: "B", ParentAgencyID: &parentID}, {ID: 3, DisplayName: "C", ParentAgencyID: &childID}}

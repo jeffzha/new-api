@@ -66,18 +66,16 @@ func validateChildBoundary(parent, child agencycontract.Policy) error {
 	if child.MinSpreadBPS < parent.MinSpreadBPS {
 		return errors.New("child minimum spread cannot be below parent minimum spread")
 	}
-	check := func(name string, cost int) error {
-		minimum, parentCost, err := minimumDirectChildCost(parent, child, name)
-		if err != nil {
-			return err
-		}
+	spread := max(parent.MinSpreadBPS, child.MinSpreadBPS)
+	check := func(name string, cost, parentCost int) error {
+		minimum := parentCost + spread
 		if cost >= minimum {
 			return nil
 		}
-		return &childCostBoundaryError{ModelName: name, Cost: cost, Minimum: minimum, ParentCost: parentCost, Spread: minimum - parentCost}
+		return &childCostBoundaryError{ModelName: name, Cost: cost, Minimum: minimum, ParentCost: parentCost, Spread: spread}
 	}
 	if _, configured := directChildCost(parent, ""); configured {
-		if err := check("", child.DefaultSettlementBPS); err != nil {
+		if err := check("", child.DefaultSettlementBPS, parent.DefaultSettlementBPS); err != nil {
 			return err
 		}
 	}
@@ -87,17 +85,23 @@ func validateChildBoundary(parent, child agencycontract.Policy) error {
 			names[override.OriginModelName] = struct{}{}
 		}
 	}
+	if len(names) == 0 {
+		return nil
+	}
+	if err := agencycontract.ValidatePolicy(child); err != nil {
+		return err
+	}
+	if err := agencycontract.ValidatePolicy(parent); err != nil {
+		return err
+	}
+	childCosts, parentCosts := indexSettlementCosts(child), indexSettlementCosts(parent)
 	orderedNames := make([]string, 0, len(names))
 	for name := range names {
 		orderedNames = append(orderedNames, name)
 	}
 	slices.Sort(orderedNames)
 	for _, name := range orderedNames {
-		resolved, err := agencycontract.Resolve(child, name)
-		if err != nil {
-			return err
-		}
-		if err := check(name, resolved.SettlementBPS); err != nil {
+		if err := check(name, childCosts.cost(name), parentCosts.cost(name)); err != nil {
 			return err
 		}
 	}
@@ -329,48 +333,72 @@ func validatePricingBillingPaths(agencies []model.Agency, policies map[int64]age
 	return validateChangedPricingBillingPaths(agencies, policies, platform, nil, agencycontract.PlatformPolicy{})
 }
 
-// A root policy and its model prices recur in every descendant's path.
-// Reuse them only within this validation, separately for each version.
+// A publication resolves every model on many overlapping billing paths. Build
+// one index per validated policy, scoped to this transaction and revision.
+type settlementIndex struct {
+	defaultCost int
+	byModel     map[string]int
+}
+
+func indexSettlementCosts(policy agencycontract.Policy) settlementIndex {
+	costs := settlementIndex{defaultCost: policy.DefaultSettlementBPS, byModel: make(map[string]int, len(policy.ModelOverrides))}
+	for _, override := range policy.ModelOverrides {
+		if override.SettlementBPS != nil {
+			costs.byModel[override.OriginModelName] = *override.SettlementBPS
+		}
+	}
+	return costs
+}
+
+func (s settlementIndex) cost(name string) int {
+	if cost, ok := s.byModel[name]; ok {
+		return cost
+	}
+	return s.defaultCost
+}
+
 type billingPathPrices struct {
 	policies map[int64]agencycontract.Policy
 	platform agencycontract.PlatformPolicy
-	roots    map[int64]agencycontract.Policy
-	prices   map[int64]map[string]int
+	prices   map[int64]settlementIndex
 }
 
 func newBillingPathPrices(policies map[int64]agencycontract.Policy, platform agencycontract.PlatformPolicy) *billingPathPrices {
-	return &billingPathPrices{policies: policies, platform: platform, roots: make(map[int64]agencycontract.Policy), prices: make(map[int64]map[string]int)}
+	return &billingPathPrices{policies: policies, platform: platform, prices: make(map[int64]settlementIndex, len(policies))}
 }
 
 func (b *billingPathPrices) cost(agency model.Agency, name string) (int, error) {
-	if price, ok := b.prices[agency.ID][name]; ok {
-		return price, nil
+	if costs, ok := b.prices[agency.ID]; ok {
+		return costs.cost(name), nil
 	}
 	policy := b.policies[agency.ID]
+	var err error
 	if agency.ParentAgencyID == nil {
-		root, ok := b.roots[agency.ID]
-		if !ok {
-			var err error
-			root, err = agencycontract.ApplyPlatformPolicyForAgency(policy, b.platform, agency.ID)
-			if err != nil {
-				return 0, err
-			}
-			b.roots[agency.ID] = root
-		}
-		policy = root
+		// Applying platform overrides also validates the effective root policy.
+		policy, err = agencycontract.ApplyPlatformPolicyForAgency(policy, b.platform, agency.ID)
+	} else {
+		err = agencycontract.ValidatePolicy(policy)
 	}
-	resolved, err := agencycontract.Resolve(policy, name)
 	if err != nil {
 		return 0, err
 	}
-	if b.prices[agency.ID] == nil {
-		b.prices[agency.ID] = make(map[string]int)
-	}
-	b.prices[agency.ID][name] = resolved.SettlementBPS
-	return resolved.SettlementBPS, nil
+	costs := indexSettlementCosts(policy)
+	b.prices[agency.ID] = costs
+	return costs.cost(name), nil
 }
 
 func validateChangedPricingBillingPaths(agencies []model.Agency, policies map[int64]agencycontract.Policy, platform agencycontract.PlatformPolicy, previous map[int64]agencycontract.Policy, previousPlatform agencycontract.PlatformPolicy) error {
+	confirmedBefore := make(map[string]bool, len(previousPlatform.ModelPrices))
+	for _, price := range previousPlatform.ModelPrices {
+		confirmedBefore[price.OriginModelName] = price.IsPricingConfirmed()
+	}
+	for _, price := range platform.ModelPrices {
+		if price.IsPricingConfirmed() {
+			if _, err := agencycontract.ModelKey(price.OriginModelName); err != nil {
+				return err
+			}
+		}
+	}
 	after := newBillingPathPrices(policies, platform)
 	before := newBillingPathPrices(previous, previousPlatform)
 	byID := make(map[int64]model.Agency, len(agencies))
@@ -409,7 +437,7 @@ func validateChangedPricingBillingPaths(agencies []model.Agency, policies map[in
 				continue
 			}
 			// Existing unrelated conflicts must not block a negotiated price edit.
-			if previous != nil && unchangedBillingPath(chain, price.OriginModelName, before, after) {
+			if previous != nil && confirmedBefore[price.OriginModelName] && unchangedBillingPath(chain, price.OriginModelName, before, after) {
 				continue
 			}
 			previous := 0
@@ -429,9 +457,6 @@ func validateChangedPricingBillingPaths(agencies []model.Agency, policies map[in
 }
 
 func unchangedBillingPath(chain []model.Agency, name string, before, after *billingPathPrices) bool {
-	if !agencycontract.ModelPricingConfirmed(before.platform, name) {
-		return false
-	}
 	for _, agency := range chain {
 		oldPolicy, ok := before.policies[agency.ID]
 		if !ok || oldPolicy.MinSpreadBPS != after.policies[agency.ID].MinSpreadBPS {
@@ -451,34 +476,42 @@ func loadPricingBillingPathsTx(tx *gorm.DB) ([]model.Agency, map[int64]agencycon
 	if err := tx.Order("id ASC").Find(&agencies).Error; err != nil {
 		return nil, nil, agencycontract.PlatformPolicy{}, err
 	}
+	policies, err := loadAgencyPricingPoliciesTx(tx, agencies)
+	if err != nil {
+		return nil, nil, agencycontract.PlatformPolicy{}, err
+	}
+	platform, err := model.LoadAgencyPlatformPolicy(tx)
+	return agencies, policies, platform, err
+}
+
+func loadAgencyPricingPoliciesTx(tx *gorm.DB, agencies []model.Agency) (map[int64]agencycontract.Policy, error) {
 	policies := make(map[int64]agencycontract.Policy, len(agencies))
 	ids := make([]int64, 0, len(agencies))
 	for _, agency := range agencies {
 		ids = append(ids, agency.CurrentPolicyVersionID)
 	}
-	var versions []model.AgencyPricePolicyVersion
-	if len(ids) > 0 {
-		if err := tx.Where("id IN ?", ids).Find(&versions).Error; err != nil {
-			return nil, nil, agencycontract.PlatformPolicy{}, err
+	byID := make(map[int64]model.AgencyPricePolicyVersion, len(ids))
+	for batch := range slices.Chunk(ids, 500) {
+		var rows []model.AgencyPricePolicyVersion
+		if err := tx.Select("id, agency_id, policy_json").Where("id IN ?", batch).Find(&rows).Error; err != nil {
+			return nil, err
 		}
-	}
-	byID := make(map[int64]model.AgencyPricePolicyVersion, len(versions))
-	for _, version := range versions {
-		byID[version.ID] = version
+		for _, version := range rows {
+			byID[version.ID] = version
+		}
 	}
 	for _, agency := range agencies {
 		version, ok := byID[agency.CurrentPolicyVersionID]
 		if !ok || version.AgencyID != agency.ID {
-			return nil, nil, agencycontract.PlatformPolicy{}, errors.New("agency pricing path is incomplete")
+			return nil, errors.New("agency pricing path is incomplete")
 		}
 		var policy agencycontract.Policy
 		if err := common.UnmarshalJsonStr(version.PolicyJSON, &policy); err != nil {
-			return nil, nil, agencycontract.PlatformPolicy{}, err
+			return nil, err
 		}
 		policies[agency.ID] = policy
 	}
-	platform, err := model.LoadAgencyPlatformPolicy(tx)
-	return agencies, policies, platform, err
+	return policies, nil
 }
 
 func validatePricingBillingPathsTx(tx *gorm.DB, previous map[int64]agencycontract.Policy, previousPlatform agencycontract.PlatformPolicy) error {

@@ -132,11 +132,15 @@ func validateCustomerSalesPolicyTx(tx *gorm.DB, agencyID int64, policy agencycon
 }
 
 func validateCustomerSalesForPlatformTx(tx *gorm.DB, agencyID int64, policy agencycontract.Policy, platform agencycontract.PlatformPolicy) error {
-	policy = agencycontract.ConfirmedModelPolicy(policy, platform)
 	var overrides []model.AgencyCustomerSalesOverride
 	if err := tx.Where("agency_id = ?", agencyID).Find(&overrides).Error; err != nil {
 		return err
 	}
+	return validatePublishedCustomerSales(policy, platform, overrides)
+}
+
+func validatePublishedCustomerSales(policy agencycontract.Policy, platform agencycontract.PlatformPolicy, overrides []model.AgencyCustomerSalesOverride) error {
+	policy = agencycontract.ConfirmedModelPolicy(policy, platform)
 	for _, override := range overrides {
 		if override.OriginModelName != "" && !agencycontract.ModelPricingConfirmed(platform, override.OriginModelName) {
 			continue

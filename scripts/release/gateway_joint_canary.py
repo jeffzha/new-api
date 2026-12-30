@@ -28,6 +28,11 @@ BASELINE = ('a0abe2b906538917eeeb7c15ed317dd5a7c4bd14ee1d3b2b5a52498cf7915298',
 CORE = '6b8ec2e25f38fb9a7b2c63a7007d5accaee07635f5f5a9ef7c4dca3e095e3ea8'
 
 
+RETAIL_BINARY = 'c3d0d743feb8c30e30dc4fb43c41960bff12dc192f66cdf024e48ce5de1e0919'
+RETAIL_ASSETS = 'd486d4f7ec9cae412a0bf55e18f4c455903e0b2594822f1edd6ef76007a1d872'
+RETAIL_INDEX = '3ede09dbc8bf64b206da07605e329a1925919fa48e2f92f671e2f0c8fe293070'
+
+
 def _check(ok, why):
     if not ok:
         raise ValueError('Domestic DNS canary: ' + why)
@@ -54,11 +59,13 @@ def _locks(handles):
 def _enrolled(path, digest, index):
     marker = fleet.read_record(path, digest)
     record = dns.refund_record(path, marker)
-    revision = fleet.OUTBOX_PAIR[index]
+    _check(type(index) is int and index in (0, 1, 2), 'unknown candidate group')
+    revision = fleet.RETAIL if index == 2 else fleet.OUTBOX_PAIR[index]
+    binary = RETAIL_BINARY if index == 2 else BINARIES[index]
     _check(record is not None and marker['mode'] == 'private-dns'
            and not marker.get('commissionAdmissionEnabled') and not marker.get('agencyCommissionAdmissionEnabled')
            and 'reserveRoute' in record
-           and record['approvedRefundFleet'] == ','.join([revision + ':' + BINARIES[index]] * 3),
+           and record['approvedRefundFleet'] == ','.join([revision + ':' + binary] * 3),
            'wrong fleet or financial admission')
     resolver = dns.inspect(marker['dns'])
     edge = dns.inspect(marker['caddy'])
@@ -74,7 +81,11 @@ def _enrolled(path, digest, index):
     else:
         _check(not edge['HostConfig']['PortBindings'] and not edge['HostConfig']['PublishAllPorts']
                and edge['HostConfig']['NetworkMode'] != 'host', 'candidate edge must be private')
+    if index == 2:
+        fleet.outbox_entry_proposal(json.loads(active), reverse=True, revision=revision)
     for role in fleet.SLOTS:
+        if index == 2:
+            _retail_receipts(record['slots'][role], dns.preparation(marker, role))
         node = dns.inspect(marker[role])
         prep = dns.preparation(marker, role)
         _check(dns.prepared(marker, node, prep) == fleet.target(record, role, node, prep), 'slot drift')
@@ -83,6 +94,14 @@ def _enrolled(path, digest, index):
     _check(fleet.read_record(path, digest) == marker and dns.refund_record(path, marker) == record,
            'enrollment changed')
     return record
+
+
+def _retail_receipts(pin, prep):
+    assets = fleet.read_record(Path(prep['assetsReceipt']), pin['assetsSha256'])
+    indexes = fleet.read_record(Path(prep['indexesReceipt']), pin['indexesSha256'])
+    _check(pin['manifest'] == assets['manifest'] == RETAIL_ASSETS
+           and assets['files'] == 261 and assets['entries'] == 6
+           and indexes['toolSha256'] == RETAIL_INDEX, 'retail set mismatch')
 
 
 def _distinct(old, new):
@@ -207,7 +226,13 @@ def exercise(path, digest, *, handles, guard, resolve, observe):
 
     def check_forward():
         verify_old()
-        new = _enrolled(candidate, grant['candidateMarker'], 1)
+        # Legacy grants are strictly for the original outbox candidate. Never
+        # infer which peer was intended from the state of a running container.
+        group = 1
+        if 'candidateRevision' in grant:
+            _check(grant['candidateRevision'] == fleet.RETAIL, 'unapproved candidate revision')
+            group = 2
+        new = _enrolled(candidate, grant['candidateMarker'], group)
         _distinct(old, new)
         _check(new['slots']['blue']['address'] == grant['candidateAddress']
                and fleet.read_record(path, digest) == grant and guard(old, new) is True

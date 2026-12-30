@@ -83,6 +83,10 @@ OUTBOX_BASE = '458ac68de30900b3d24d560c08a4f2a1a5b5acafe107528d9d446a9140374f97'
 OUTBOX_PAIR = ('7266dc24c6d73db3c627d0f7f6aa0d762ce51834', 'da1308232561cbf266d6e1653ffae2cf77de08e5')
 
 
+RETAIL = '9a7d999d1a792ead371c2dc8a14746d39d32ff67'
+RETAIL_ENTRY = '4895c5616be235e406e5eb93db880bd936b3f44d2b86560164559bdb60108b23'
+
+
 def _reserve_name(pin):
     name = 'cn-gateway-' + pin['revision'][:9] + '-reserve'
     require(re.fullmatch('[0-9a-f]{40}', pin['revision']) and pin['container'] == name,
@@ -121,7 +125,7 @@ def reserve_proposal(source, pin):
     return _reserve_config(source, LEGACY_RESERVE, _reserve_name(pin))
 
 
-def outbox_entry_proposal(source, *, reverse=False):
+def outbox_entry_proposal(source, *, reverse=False, revision=None):
     """Propose destinations for a separate entry, never reload the serving edge.
 
     The domestic price pool and its generation-five finance routes are part of
@@ -130,7 +134,9 @@ def outbox_entry_proposal(source, *, reverse=False):
     Neither direction checks D1/refund data compatibility or grants traffic.
     """
     require(type(reverse) is bool, 'missing transition direction')
-    old, new = OUTBOX_PAIR[::-1] if reverse else OUTBOX_PAIR
+    require(revision in (None, RETAIL), 'unknown paired entry version')
+    pair = OUTBOX_PAIR if revision is None else (OUTBOX_PAIR[0], RETAIL)
+    old, new = pair[::-1] if reverse else pair
 
     def canonical(doc):
         return json.dumps(doc, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
@@ -166,6 +172,9 @@ def outbox_entry_proposal(source, *, reverse=False):
     visit(result['apps']['http']['servers'])
     require(changed == 4 and (not reverse or hashlib.sha256(canonical(result)).hexdigest() == OUTBOX_BASE),
             'outbox entry does not round-trip to approved baseline')
+    if revision is not None:
+        require(hashlib.sha256(raw if reverse else canonical(result)).hexdigest() == RETAIL_ENTRY,
+                'unreviewed retail entry')
     return result
 
 

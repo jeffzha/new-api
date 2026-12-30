@@ -147,6 +147,17 @@ class ProtectedRouting(unittest.TestCase):
             self.assertEqual(pools[0]['upstreams'][0]['dial'], 'cn-gateway-da1308232-reserve:3000')
             self.assertEqual(pools[2]['upstreams'][1]['dial'], 'cn-agency-da1308232-state-green:3201')
             self.assertEqual(fleet.outbox_entry_proposal(plan, reverse=True), prior)
+            latest = json.loads(json.dumps(plan).replace('da1308232', '9a7d999d1'))
+            signature = hashlib.sha256(json.dumps(latest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            with patch.object(fleet, 'RETAIL_ENTRY', signature):
+                propose = fleet.outbox_entry_proposal
+                self.assertEqual(propose(doc, revision=fleet.RETAIL), latest)
+                self.assertEqual(propose(latest, reverse=True, revision=fleet.RETAIL), prior)
+                for obj, kwargs in ((plan, dict(reverse=True, revision=fleet.RETAIL)),
+                                    (latest, dict(reverse=True)), (doc, dict(revision='0'*40)),
+                                    (dict(latest, extra=True), dict(reverse=True, revision=fleet.RETAIL))):
+                    with self.assertRaises(ValueError):
+                        propose(obj, **kwargs)
             with self.assertRaises(ValueError):
                 fleet.outbox_entry_proposal(plan)
             for obj, patch_data in [(plan['finance'], {'generation': 6}), (pools[0], reserve),
@@ -240,6 +251,23 @@ class JointCanary(unittest.TestCase):
     def cycle(self, *, forward=lambda: None, resolve=lambda phase: True, observe=lambda: True):
         self.joint._cycle(self.root, self.identity, self.states, forward, lambda: None, resolve, observe)
 
+    def test_new_price_requires_matching_assets_and_index_tool(self):
+        mod = self.joint
+        a, i = self.root / 'assets', self.root / 'indexes'
+        prep = dict(assetsReceipt=str(a), indexesReceipt=str(i))
+        assets = dict(manifest=mod.RETAIL_ASSETS, files=261, entries=6)
+        index = dict(toolSha256=mod.RETAIL_INDEX)
+        pin = dict(manifest=mod.RETAIL_ASSETS, assetsSha256=write(a, assets), indexesSha256=write(i, index))
+        mod._retail_receipts(pin, prep)
+        for drift in [dict(files=255), dict(entries=5), dict(manifest='b'*64)]:
+            receipt = write(a, dict(assets, **drift))
+            with self.assertRaises(ValueError):
+                mod._retail_receipts(dict(pin, assetsSha256=receipt), prep)
+        write(a, assets)
+        wrong = write(i, dict(toolSha256='0'*64))
+        with self.assertRaises(ValueError):
+            mod._retail_receipts(dict(pin, indexesSha256=wrong), prep)
+
     def test_loss_of_candidate_does_not_prevent_rollback(self):
         def observe():
             self.assertIn(b'10.2.0.4 new-api\n', self.snapshot()[1])
@@ -319,6 +347,19 @@ class JointCanary(unittest.TestCase):
         joint.exercise(path, digest, **args)
         with self.assertRaises(FileExistsError):
             joint.exercise(path, digest, **args)
+        for rev, expected in ((fleet.RETAIL, 2), ('0'*40, None)):
+            parent = self.root / rev
+            parent.mkdir()
+            request = parent / path.name
+            pin = write(request, dict(grant, candidateRevision=rev))
+            if expected is None:
+                with self.assertRaisesRegex(ValueError, 'unapproved candidate'):
+                    joint.exercise(request, pin, **args)
+            else:
+                with patch.object(joint, '_enrolled', side_effect=lambda p, d, i: old if not i else new) as lookup:
+                    joint.exercise(request, pin, **args)
+                    self.assertEqual([c.args[-1] for c in lookup.call_args_list if c.args[-1]], [2, 2])
+            self.assertEqual(self.snapshot(), before)
         other = self.root / 'other'
         other.mkdir()
         other_path = other / path.name

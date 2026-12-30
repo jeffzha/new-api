@@ -251,6 +251,37 @@ class JointCanary(unittest.TestCase):
     def cycle(self, *, forward=lambda: None, resolve=lambda phase: True, observe=lambda: True):
         self.joint._cycle(self.root, self.identity, self.states, forward, lambda: None, resolve, observe)
 
+    def test_private_retail_retains_original_routes_and_only_reads_certificates(self):
+        from copy import deepcopy
+        j = self.joint
+        original = {'public': True}
+        route = {'apps': {'http': {'servers': {'srv0': {'routes': [1]}, 'srv1': {}}},
+                          'tls': {'automation': {}}}}
+        files = [dict(certificate=f'/certs/{k}.crt', key=f'/certs/{k}.key') for k in range(7)]
+        target = deepcopy(route)
+        for srv in target['apps']['http']['servers'].values():
+            srv['automatic_https'] = {'disable_certificates': True}
+        target['apps']['tls'] = dict(certificates=dict(load_files=files),
+                                     automation=dict(policies=[dict(disable_ocsp_stapling=True)]))
+        edge = dict(Mounts=[dict(Destination=p, Type='bind', RW=False)
+                            for f in files for p in f.values()], HostConfig=dict(ReadonlyRootfs=True))
+        def proposal(src, *, revision, reverse=False):
+            self.assertEqual(revision, fleet.RETAIL)
+            self.assertEqual(src, route if reverse else original)
+            return deepcopy(original if reverse else route)
+        pin = j._sha(json.dumps(target, sort_keys=True, separators=(',', ':')).encode())
+        with patch.object(fleet, 'outbox_entry_proposal', side_effect=proposal), patch.object(j, 'RETAIL_PASSIVE', pin):
+            j._retail_passive(original, target, edge)
+            for change in [route, dict(target, extra=True)]:
+                with self.assertRaises(ValueError):
+                    j._retail_passive(original, change, edge)
+            edge['Mounts'][0]['RW'] = True
+            with self.assertRaises(ValueError):
+                j._retail_passive(original, target, edge)
+            edge['Mounts'].pop(0)
+            with self.assertRaises(ValueError):
+                j._retail_passive(original, target, edge)
+
     def test_new_price_requires_matching_assets_and_index_tool(self):
         mod = self.joint
         a, i = self.root / 'assets', self.root / 'indexes'

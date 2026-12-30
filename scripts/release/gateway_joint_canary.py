@@ -30,6 +30,7 @@ CORE = '6b8ec2e25f38fb9a7b2c63a7007d5accaee07635f5f5a9ef7c4dca3e095e3ea8'
 
 RETAIL_BINARY = 'c3d0d743feb8c30e30dc4fb43c41960bff12dc192f66cdf024e48ce5de1e0919'
 RETAIL_ASSETS = 'd486d4f7ec9cae412a0bf55e18f4c455903e0b2594822f1edd6ef76007a1d872'
+RETAIL_PASSIVE = '4c9f7c2ebe908c02dcd1a48b3f9e6c68b83d25147a8842994d2b2bb92a36c1d2'
 RETAIL_INDEX = '3ede09dbc8bf64b206da07605e329a1925919fa48e2f92f671e2f0c8fe293070'
 
 
@@ -82,7 +83,16 @@ def _enrolled(path, digest, index):
         _check(not edge['HostConfig']['PortBindings'] and not edge['HostConfig']['PublishAllPorts']
                and edge['HostConfig']['NetworkMode'] != 'host', 'candidate edge must be private')
     if index == 2:
-        fleet.outbox_entry_proposal(json.loads(active), reverse=True, revision=revision)
+        # A private peer must not acquire certificates. Re-derive the exact
+        # production routes from the separately pinned, still-serving listener.
+        live = fleet.read_record(MARKER, BASELINE[0])
+        current = dns.inspect(live['caddy'])
+        _check(current['Id'] == live['caddyId'] != edge['Id'] and current['State']['Running'],
+               'original entry lost')
+        original = dns.docker('exec', current['Id'], 'curl', '-fsS', '--max-time', '5',
+                              'http://127.0.0.1:2019/config/').strip()
+        _check(_sha(original) == live['caddyConfigSha256'], 'original entry changed')
+        _retail_passive(json.loads(original), json.loads(active), edge)
     for role in fleet.SLOTS:
         if index == 2:
             _retail_receipts(record['slots'][role], dns.preparation(marker, role))
@@ -94,6 +104,28 @@ def _enrolled(path, digest, index):
     _check(fleet.read_record(path, digest) == marker and dns.refund_record(path, marker) == record,
            'enrollment changed')
     return record
+
+
+def _retail_passive(original, active, edge):
+    expected = fleet.outbox_entry_proposal(original, revision=fleet.RETAIL)
+    _check(fleet.outbox_entry_proposal(expected, reverse=True, revision=fleet.RETAIL) == original,
+           'non-reversible retail routes')
+    servers = expected['apps']['http']['servers']
+    _check(set(servers) == {'srv0', 'srv1'} and set(expected['apps']['tls']) == {'automation'}
+           and all('automatic_https' not in srv for srv in servers.values()), 'unexpected original TLS')
+    for srv in servers.values():
+        srv['automatic_https'] = {'disable_certificates': True}
+    files = [dict(certificate=f'/certs/{n}.crt', key=f'/certs/{n}.key') for n in range(7)]
+    expected['apps']['tls'] = dict(certificates=dict(load_files=files),
+                                    automation=dict(policies=[dict(disable_ocsp_stapling=True)]))
+    canonical = json.dumps(active, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+                           allow_nan=False).encode()
+    _check(_sha(canonical) == RETAIL_PASSIVE and active == expected, 'unreviewed passive entry')
+    mounts = [m for m in edge['Mounts'] if m['Destination'].startswith('/certs')]
+    _check(len(mounts) == 14 and {m['Destination'] for m in mounts} == {p for f in files for p in f.values()}
+           and all(m['Type'] == 'bind' and m['RW'] is False for m in mounts)
+           and all(m['Type'] != 'volume' for m in edge['Mounts'])
+           and edge['HostConfig']['ReadonlyRootfs'] is True, 'non-private certificate mounts')
 
 
 def _retail_receipts(pin, prep):

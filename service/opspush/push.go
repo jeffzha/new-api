@@ -140,6 +140,7 @@ func StartConfigured(ctx context.Context) error {
 	if tr := opsclient.StationTransport(base); tr != nil {
 		pusher.Client.Transport = tr
 	}
+	opsclient.UseDomesticReportPool(pusher.Client, config.KeyID, base)
 	if err := pusher.Migrate(); err != nil {
 		return err
 	}

@@ -96,6 +96,7 @@ func StartConfigured(ctx context.Context) error {
 	if tr := opsclient.StationTransport(config.URL); tr != nil {
 		reader.Client.Transport = tr
 	}
+	opsclient.UseDomesticReportPool(reader.Client, config.KeyID, config.URL)
 	if err := reader.Migrate(); err != nil {
 		return err
 	}

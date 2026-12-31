@@ -13,6 +13,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/opsclient"
 )
 
 func runDispatcher(cfg Config) {
@@ -118,6 +119,9 @@ func postEvents(cfg Config, batchID string, body []byte) (int, string, error) {
 	}
 
 	client := &http.Client{Timeout: timeout}
+	if cfg.WebhookURL == "https://ops.nexus-reach.com"+tokenOperationProviderEventBulkPath {
+		opsclient.UseDomesticReportPool(client, cfg.GatewayID, "https://ops.nexus-reach.com")
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, "", err

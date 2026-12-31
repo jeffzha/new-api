@@ -1,0 +1,72 @@
+import unittest
+from copy import deepcopy
+
+import gateway_retail_registry as registry
+import gateway_private_dns as dns
+import gateway_refund_fleet as fleet
+
+
+class TestRegistry(unittest.TestCase):
+    def setUp(self):
+        prior = fleet.OUTBOX_PAIR[0]
+        self.old = dict(mode='private-dns', revision=prior, caddy='original', dns='resolver',
+                        caddyId='a'*64, caddyConfigSha256=registry.SOURCE_WIRE,
+                        commissionAdmissionEnabled=False, agencyCommissionAdmissionEnabled=False,
+                        agencyWorker='stale', ordinaryScannerOwner='stale', workerRevision='unchanged')
+        self.trial = dict(mode='private-dns', prepared={}, caddy='disposable', dns='temporary')
+        self.groups = []
+        for i, (m, rev, binary) in enumerate([(self.old, prior, registry.canary.BINARIES[0]),
+                                              (self.trial, fleet.RETAIL, registry.canary.RETAIL_BINARY)]):
+            record = dict(slots={}, site='gateway-production', network='new-api-seedance_edge',
+                          caddyId='ab'[i]*64, dnsConfig=m['dns'], dnsId='cd'[i]*64,
+                          refundFix=fleet.FIX, corefileSha256=registry.canary.CORE,
+                          approvedRefundFleet=','.join([rev+':'+binary]*3))
+            for n, role in enumerate(fleet.SLOTS):
+                m[role] = 'cn-gateway-' + rev[:9] + '-' + ('reserve' if n == 2 else role)
+                pin = dict(container=m[role], imageId='sha256:'+str(i)*64, containerId=str(3*i+n)*64,
+                           address=f'172.26.{i}.{n+2}', binarySha256=binary, revision=rev, readyForTraffic=True)
+                record['slots'][role] = pin
+                info = dict(container=pin['container'], containerId=pin['containerId'], imageId=pin['imageId'])
+                m.setdefault('prepared', {})[role] = info
+                if i == 0:
+                    m['prepared'+role.title()] = info
+            record['reserveRoute'] = m['fallback']
+            self.groups.append(record)
+        self.hubs = [dict(container='cn-agency-9a7d999d1-state-'+color, imageId=registry.HUB_IMAGE,
+                          containerId=str(n+7)*64) for n, color in enumerate(['blue', 'green'])]
+
+    def build(self):
+        return registry._rebind(self.old, self.groups[0], self.trial, self.groups[1], prepared=self.hubs)
+
+    def test_retains_original_edge_and_all_prior_evidence(self):
+        baseline = deepcopy([self.old, self.trial, self.groups])
+        record, fleet_doc = self.build()
+        self.assertEqual([self.old, self.trial, self.groups], baseline)
+        self.assertEqual((record['caddy'], record['dns']), ('original', 'resolver'))
+        self.assertEqual(record['caddyId'], fleet_doc['caddyId'])
+        self.assertEqual(fleet_doc['dnsId'], self.groups[0]['dnsId'])
+        self.assertEqual(record['workerRevision'], 'unchanged')
+        self.assertEqual(record['agencyWorker'], 'cn-agency-7266dc24c-worker')
+        self.assertEqual(record['ordinaryScannerOwner'], 'cn-scan-9a7d999d1-blue')
+        self.assertFalse(record['commissionAdmissionEnabled'])
+        self.assertFalse(record['agencyCommissionAdmissionEnabled'])
+        for role in fleet.SLOTS:
+            self.assertEqual(dns.preparation(record, role)['containerId'], fleet_doc['slots'][role]['containerId'])
+            self.assertEqual(record['prepared'][role], record['prepared'+role.title()])
+
+    def test_crossed_sources_are_refused(self):
+        for kind in ['trial', 'overlap', 'worker', 'reader', 'prepared', 'finance', 'asset', 'standby']:
+            self.setUp()
+            if kind == 'trial': self.groups[1]['dnsId'] = self.groups[0]['dnsId']
+            if kind == 'overlap': self.groups[1]['slots']['blue']['address'] = '172.26.0.2'
+            if kind == 'worker': self.hubs[0]['containerId'] = registry.HUB_WORKER
+            if kind == 'reader': self.hubs.reverse()
+            if kind == 'prepared': self.trial['preparedBlue'] = self.old['preparedBlue']
+            if kind == 'finance': self.old['agencyCommissionAdmissionEnabled'] = True
+            if kind == 'asset': self.groups[1]['slots']['green']['binarySha256'] = 'f'*64
+            if kind == 'standby': self.groups[1]['reserveRoute'] = self.old['fallback']
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.build()
+
+    def test_runtime_hash_is_not_cold_hash(self):
+        self.assertEqual(registry._wire({'b': '<&>', 'a': 1}), b'{"a":1,"b":"\\u003c\\u0026\\u003e"}')

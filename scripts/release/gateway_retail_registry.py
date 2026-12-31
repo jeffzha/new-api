@@ -1,0 +1,158 @@
+"""Domestic Gateway/Agency retail handoff: prepare records in memory only.
+
+The rehearsal group used a private resolver and a disposable, certificate-free
+Caddy. Never copy either into production. The supervisor separately proves
+quiescence, boot identity, restart policy, five locks, health and rollback.
+Nothing here installs files, grants rights or reloads an entry.
+"""
+import hashlib
+import json
+import re
+from copy import deepcopy
+from pathlib import Path
+
+import gateway_joint_canary as canary
+import gateway_private_dns as dns
+import gateway_refund_fleet as fleet
+from gateway_refund_fleet import require
+
+
+SOURCE_WIRE = 'ec69ec76e365d666eb293c9253f33f9fcce32dced7d6ca7e562ffc23a092bad0'
+TARGET_WIRE = 'de503eeb412c72edc9884e4da39d4cf2f33ff72f6827b7d98e9a45176a8de12f'
+CANDIDATE = 'e42e7e7c7f4ebef959a6f99a8885d78ac39d8bc34b66c143571e9ac11ebebba1'
+PROOF = '7296dfe7f9fe6bd5c2db1fdd659a285e5f2299b168742e92d18a04aa22f24244'
+RECREATION = '4f57eefd3641c3eeab78117518f25b28e975a72e24449de190c35e93c2239dcc'
+HUB_IMAGE = 'sha256:95fc35c6cb75485a864c8413112b6927dd408bb04f24da6e78588102f04421f2'
+HUB_WORKER = 'ff2f2575bb4c7e06864e4fbe1f0ef6fd4ef1f7d2d9001c7422a2818f1f2bc728'
+PRIMARY = Path('/opt/new-api/releases/cn-joint-9a7d999d1a79-v1/qualification-1798633778872486454')
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
+
+
+def _wire(document):
+    # The Caddy admin endpoint uses Go's HTML-escaped JSON, unlike the cold file.
+    return encode(document).replace(b'&', b'\\u0026').replace(b'<', b'\\u003c').replace(b'>', b'\\u003e')
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _slots(marker, record, *, inspect, guard):
+    for role in fleet.SLOTS:
+        guard()
+        node = inspect(marker[role])
+        prep = dns.preparation(marker, role)
+        require(node['HostConfig']['RestartPolicy']['Name'] == 'unless-stopped' and node['RestartCount'] == 0,
+                'slot not durable')
+        require(dns.prepared(marker, node, prep) == fleet.target(record, role, node, prep), 'unverified slot')
+        if record['slots'][role]['revision'] == fleet.RETAIL:
+            canary._retail_receipts(record['slots'][role], prep)
+
+
+def _rebind(old, old_group, trial, group, *, prepared):
+    canary._distinct(old_group, group)
+    require(old['caddyConfigSha256'] == SOURCE_WIRE and old_group['corefileSha256'] == canary.CORE
+            and old_group['approvedRefundFleet'] == ','.join([fleet.OUTBOX_PAIR[0] + ':' + canary.BINARIES[0]] * 3)
+            and group['approvedRefundFleet'] == ','.join([fleet.RETAIL + ':' + canary.RETAIL_BINARY] * 3),
+            'wrong generation')
+    require(old['revision'] == fleet.OUTBOX_PAIR[0] and old['agencyCommissionAdmissionEnabled'] is False
+            and old['commissionAdmissionEnabled'] is False and old['mode'] == trial['mode'] == 'private-dns',
+            'wrong routing mode or authority')
+    require(group['reserveRoute'] == trial['fallback'] == 'cn-gateway-9a7d999d1-reserve', 'reserve drift')
+    out, adopted = deepcopy(old), deepcopy(group)
+    for key in ('dnsConfig', 'dnsId', 'corefileSha256', 'caddyId'):
+        adopted[key] = old_group[key]
+    out['caddyConfigSha256'] = adopted['caddyConfigSha256'] = TARGET_WIRE
+    out['refundFleetSha256'] = _sha(encode(adopted))
+    out['revision'] = fleet.RETAIL
+    out['prepared'] = {}
+    for role in fleet.SLOTS:
+        p = group['slots'][role]
+        require(p['revision'] == fleet.RETAIL and p['binarySha256'] == canary.RETAIL_BINARY
+                and p['readyForTraffic'] is True and p['container'] == trial[role]
+                and trial[role] == 'cn-gateway-9a7d999d1-' + ('reserve' if role == 'fallback' else role), 'wrong slot')
+        candidate = dns.preparation(trial, role)
+        require(all(candidate[k] == p[k] for k in ('containerId', 'imageId')), 'wrong preparation')
+        row = dict(candidate, revision=fleet.RETAIL, container=trial[role])
+        out[role] = trial[role]
+        out['prepared'][role] = out['prepared' + role.title()] = row
+    require(len({p['imageId'] for p in group['slots'].values()}) == 1, 'mixed images')
+    out['imageId'] = out['image'] = group['slots']['blue']['imageId']
+    out['binarySha256'] = canary.RETAIL_BINARY
+    out['previousPool'] = {key: old[key] for key in ('blue', 'green', 'revision')}
+    out['releaseRoot'] = str(PRIMARY.parent)
+    out['recreation'] = str(PRIMARY / 'recreation.private.json')
+    out['ordinaryScannerOwner'] = 'cn-scan-9a7d999d1-blue'
+    out['previousMarkerSha256'] = canary.BASELINE[0]
+    out['agencyWorker'] = 'cn-agency-7266dc24c-worker'
+    out['agencyWorkerRevision'] = fleet.OUTBOX_PAIR[0]
+    out['agencyRevision'] = fleet.RETAIL
+    require(len(prepared) == 2 and len({row['containerId'] for row in prepared} | {HUB_WORKER}) == 3,
+            'duplicate Hub')
+    for name, row in zip(('blue', 'green'), prepared):
+        require(set(row) == {'container', 'containerId', 'imageId'} and row['imageId'] == HUB_IMAGE
+                and row['container'] == 'cn-agency-9a7d999d1-state-' + name
+                and re.fullmatch('[0-9a-f]{64}', row['containerId']), 'wrong Hub binding')
+        out['agency' + name.title()] = row['container']
+    out['agencyPrepared'] = deepcopy(prepared)
+    return out, adopted
+
+def preview(*, original, proposal, prepared, inspect, guard, handles):
+    """Return an incomplete, non-installable preview for the release supervisor.
+
+    No write or reload. Discard stale lifecycle pointers: they must be replaced
+    with live evidence by the supervisor, never inferred from the old marker.
+    """
+    def check():
+        canary._locks(handles)
+        guard()
+
+    check()
+    require(_sha(_wire(original)) == SOURCE_WIRE and _sha(encode(original)) == fleet.OUTBOX_BASE
+            and _sha(encode(proposal)) == fleet.RETAIL_ENTRY and _sha(_wire(proposal)) == TARGET_WIRE
+            and fleet.outbox_entry_proposal(proposal, revision=fleet.RETAIL, reverse=True) == original,
+            'unreviewed public entry')
+    marker, candidate = canary.MARKER, PRIMARY / canary.MARKER.name
+    old = fleet.read_record(marker, canary.BASELINE[0])
+    trial = fleet.read_record(candidate, CANDIDATE)
+    old_group, group = fleet.load(marker, old), fleet.load(candidate, trial)
+    fleet.resolver(old_group, inspect(old['dns']), Path(old['dnsConfig']))
+    lease = PRIMARY / 'domestic-primary-stages.json'
+    proof = fleet.read_record(lease.with_suffix('.primary-proof.json'), PROOF)
+    require(proof['proof']['revision'] == fleet.RETAIL and proof['proof']['writer'] == 5
+            and not lease.with_suffix('.returned').exists() and not lease.with_suffix('.returned').is_symlink(),
+            'original primary proof unavailable')
+    for suffix in ('.started', '.accepted'):
+        require(lease.with_suffix(suffix).read_bytes() == proof['grant'].encode(), 'primary never accepted')
+    fleet.read_record(lease, proof['grant'])
+    recreation = fleet.read_record(PRIMARY / 'recreation.private.json', RECREATION)
+    require(set(recreation) == {trial[role] for role in fleet.SLOTS}, 'recreation target drift')
+    _slots(old, old_group, inspect=inspect, guard=check)
+    _slots(trial, group, inspect=inspect, guard=check)
+    out, adopted = _rebind(old, old_group, trial, group, prepared=prepared)
+    for node in [*prepared, dict(container=out['agencyWorker'], containerId=HUB_WORKER)]:
+        actual = inspect(node['containerId'])
+        require(actual['Id'] == node['containerId'] and actual['Name'] == '/' + node['container']
+                and actual['State']['Health']['Status'] == 'healthy' and not actual['RestartCount']
+                and actual['HostConfig']['RestartPolicy']['Name'] == 'unless-stopped'
+                and actual['Config']['Labels']['org.opencontainers.image.revision'] == (
+                    fleet.OUTBOX_PAIR[0] if node['containerId'] == HUB_WORKER else fleet.RETAIL), 'Hub not durable')
+        if node['containerId'] != HUB_WORKER:
+            require(actual['Image'] == HUB_IMAGE and actual['Config']['Image'] == HUB_IMAGE, 'Hub image drift')
+            env = actual['Config']['Env']
+            for key, value in [('AGENCY_HUB_BACKGROUND_DISABLED', 'true'), ('OPS_DISTRIBUTOR_OUTBOX_D1', 'false'),
+                               ('AGENCY_DOMESTIC_COMMISSION_PLAN_ENABLED', 'false'), ('OPS_GATEWAY_ID', 'gateway-production')]:
+                require([v for v in env if v.startswith(key + '=')] == [key + '=' + value], 'unexpected Hub duties')
+    for key in ('caddyStartupRecoveryReceipt', 'agencyStateReceipt', 'agencyWorkerReceipt', 'lifecycleReceipt',
+                'backup', 'primaryHandoff', 'reserveTransition', 'at', 'controller'):
+        out.pop(key, None)
+    check()
+    require(proof['snapshot'] == [_sha((Path(out['dnsConfig']) / k).read_bytes()) for k in ('weights', 'hosts')]
+            and fleet.read_record(marker, canary.BASELINE[0]) == old and fleet.load(marker, old) == old_group
+            and fleet.load(candidate, trial) == group, 'registration changed')
+    # The skeleton intentionally cannot pass the live controller before finalization.
+    out.pop('refundFleetSha256')
+    return out, adopted

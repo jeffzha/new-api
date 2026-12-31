@@ -1,3 +1,7 @@
+import fcntl
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 import unittest
 from copy import deepcopy
 
@@ -70,3 +74,66 @@ class TestRegistry(unittest.TestCase):
 
     def test_runtime_hash_is_not_cold_hash(self):
         self.assertEqual(registry._wire({'b': '<&>', 'a': 1}), b'{"a":1,"b":"\\u003c\\u0026\\u003e"}')
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir='/dev/shm')
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.marker, self.fleet = root/'gateway-routing-mode.json', root/fleet.RECORD
+        prior = TestRegistry()
+        prior.setUp()
+        group = prior.groups[0]
+        group['caddyConfigSha256'] = registry.SOURCE_WIRE
+        fields = ('assetsSha256', 'indexesSha256', 'argsSha256', 'manifest')
+        for item in group['slots'].values():
+            item.update(dict.fromkeys(fields, 'b'*64))
+        prior.old.update(snapshotSite=group['site'], network=group['network'], dnsConfig=group['dnsConfig'],
+                         refundFleetSha256=registry._sha(registry.encode(group)))
+        self.source = (registry.encode(prior.old), registry.encode(group))
+        self.marker.write_bytes(registry.encode({'reviewed': 'next-marker'}))
+        self.fleet.write_bytes(registry.encode({'reviewed': 'next-fleet'}))
+        self.marker.chmod(0o644)
+        self.fleet.chmod(0o600)
+        self.next = tuple(registry._sha(p.read_bytes()) for p in (self.marker, self.fleet))
+        self.handles = []
+        for i in range(5):
+            handle = (root/str(i)).open('xb')
+            self.addCleanup(handle.close)
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.handles.append(handle)
+        self.enterContext(patch.multiple(registry.canary, MARKER=self.marker,
+                          LOCKS=tuple(Path(v.name) for v in self.handles), BASELINE=(registry._sha(self.source[0]),)))
+        self.enterContext(patch.object(registry, 'SOURCE_FLEET', registry._sha(self.source[1])))
+
+    def restore(self, verify=lambda:True):
+        return registry.recover_registration(self.source, reviewed=self.next, handles=self.handles,
+                                             guard=lambda:None, verify_original=verify)
+
+    def test_recover_after_first_rename_and_lost_receipt(self):
+        with patch.object(registry.stages, '_sync', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                self.restore()
+        self.assertEqual(self.marker.read_bytes(), self.source[0])
+        self.assertEqual(registry._sha(self.fleet.read_bytes()), self.next[1])
+        self.assertEqual(self.restore(), self.restore())
+        self.assertEqual((self.marker.read_bytes(), self.fleet.read_bytes()), self.source)
+        self.assertEqual([p.stat().st_mode & 0o777 for p in (self.marker, self.fleet)], [0o644, 0o600])
+
+    def test_drift_wrong_direction_or_live_writer_blocks_restore(self):
+        with self.assertRaises(ValueError):
+            self.restore(lambda:False)
+        for raw in (b'unknown', self.source[1]):
+            self.fleet.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                self.restore()
+            self.assertEqual(self.next[0], registry._sha(self.marker.read_bytes()))
+            self.assertEqual(self.fleet.read_bytes(), raw)
+
+    def test_lost_lock_before_replace(self):
+        def release():
+            fcntl.flock(self.handles[0], fcntl.LOCK_UN)
+            return True
+        with self.assertRaises(ValueError):
+            self.restore(release)
+        self.assertEqual(tuple(registry._sha(p.read_bytes()) for p in (self.marker, self.fleet)), self.next)

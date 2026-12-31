@@ -7,12 +7,16 @@ Nothing here installs files, grants rights or reloads an entry.
 """
 import hashlib
 import json
+import os
+import stat
+import tempfile
 import re
 from copy import deepcopy
 from pathlib import Path
 
 import gateway_joint_canary as canary
 import gateway_private_dns as dns
+import gateway_primary_stages as stages
 import gateway_refund_fleet as fleet
 from gateway_refund_fleet import require
 
@@ -156,3 +160,62 @@ def preview(*, original, proposal, prepared, inspect, guard, handles):
     # The skeleton intentionally cannot pass the live controller before finalization.
     out.pop('refundFleetSha256')
     return out, adopted
+
+
+SOURCE_FLEET = '32a6182f5094e955667df1cd912fb824292be979f450804d86c8c68f070e159b'
+
+
+def recover_registration(original, *, reviewed, handles, guard, verify_original):
+    """Recover only the CN registry pair, after the supervisor restored ingress.
+
+    A failed forward install can leave the new fleet beside the old marker.
+    Restore the marker first so a repeated recovery encounters the same valid
+    intermediate state. Do not derive the approved digests from the live files.
+    This cannot roll back the DNS pool, move a grant, or reload any listener.
+    """
+    marker = canary.MARKER
+    paths = (marker, marker.with_name(fleet.RECORD))
+    modes = (0o644, 0o600)
+    prior = (canary.BASELINE[0], SOURCE_FLEET)
+    require(type(original) is tuple and len(original) == 2 and all(type(b) is bytes for b in original)
+            and tuple(map(_sha, original)) == prior and json.loads(original[0])['refundFleetSha256'] == prior[1],
+            'missing exact pre-release records')
+    require(type(reviewed) is tuple and len(reviewed) == 2 and all(type(v) is str and
+            re.fullmatch('[a-f0-9]{64}', v) for v in reviewed) and len(set(prior + reviewed)) == 4,
+            'missing reviewed installation pair')
+    states = (prior, (prior[0], reviewed[1]), reviewed)
+    directory = fleet._directory(marker.parent)
+
+    def current():
+        guard()
+        canary._locks(handles)
+        require(verify_original() is True, 'original listener, recovery, or generation five not verified')
+        require(fleet._directory(marker.parent) == directory, 'registration directory changed')
+        found = []
+        for path, mode in zip(paths, modes):
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) == mode and 0 < info.st_size <= 1 << 20, 'record changed')
+            found.append(_sha(path.read_bytes()))
+        require(tuple(found) in states, 'unrecognized registration state; preserve both fleets')
+        canary._locks(handles)
+        return states.index(tuple(found))
+
+    state = current()
+    for index in range(2 - state, 2):
+        with tempfile.NamedTemporaryFile(dir=marker.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            try:
+                stream.write(original[index])
+                stream.flush()
+                os.fchmod(stream.fileno(), modes[index])
+                os.fsync(stream.fileno())
+                require(_sha(temp.read_bytes()) == prior[index] and current() == state, 'registration drift')
+                os.replace(temp, paths[index])
+                stages._sync(marker.parent)
+            finally:
+                temp.unlink(missing_ok=True)
+        state -= 1
+        require(current() == state, 'registration restore not confirmed')
+    require(current() == 0, 'registration not restored')
+    return fleet.load(marker, fleet.read_record(marker, prior[0]))

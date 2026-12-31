@@ -88,6 +88,8 @@ RETAIL_ENTRY = '4895c5616be235e406e5eb93db880bd936b3f44d2b86560164559bdb60108b23
 
 
 SENDER = '74e411d7dd9829412d572d08bd45ee7ed4b31b6c'
+REPORT = '5c14316c2b26d3474b8971d7f27c61e3eccb473d'
+REPORT_ENTRY = '1e8211cc79940cb498af425cd9380992cd6d004c2f82adfb26111bca1b4a8256'
 SENDER_ENTRY = '80c779ac05fd1bb7e8398f41e688001cefbab3614f359f9394ce6dcbf9864b6d'
 
 
@@ -138,7 +140,7 @@ def outbox_entry_proposal(source, *, reverse=False, revision=None):
     Neither direction checks D1/refund data compatibility or grants traffic.
     """
     require(type(reverse) is bool, 'missing transition direction')
-    require(revision in (None, RETAIL, SENDER), 'unknown paired entry version')
+    require(revision in (None, RETAIL, SENDER, REPORT), 'unknown paired entry version')
     pair = OUTBOX_PAIR if revision is None else (OUTBOX_PAIR[0], revision)
     old, new = pair[::-1] if reverse else pair
 
@@ -177,7 +179,7 @@ def outbox_entry_proposal(source, *, reverse=False, revision=None):
     require(changed == 4 and (not reverse or hashlib.sha256(canonical(result)).hexdigest() == OUTBOX_BASE),
             'outbox entry does not round-trip to approved baseline')
     if revision is not None:
-        require(hashlib.sha256(raw if reverse else canonical(result)).hexdigest() == (SENDER_ENTRY if revision == SENDER else RETAIL_ENTRY),
+        require(hashlib.sha256(raw if reverse else canonical(result)).hexdigest() == {SENDER: SENDER_ENTRY, RETAIL: RETAIL_ENTRY, REPORT: REPORT_ENTRY}[revision],
                 'unreviewed retail entry')
     return result
 

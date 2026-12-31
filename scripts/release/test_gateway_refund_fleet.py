@@ -166,6 +166,16 @@ class ProtectedRouting(unittest.TestCase):
                     registry.sender_preview(doc, sender, revision=fleet.SENDER)
                 with self.assertRaises(ValueError):
                     fleet.outbox_entry_proposal(sender, reverse=True, revision=fleet.RETAIL)
+            report = json.loads(json.dumps(plan).replace('da1308232', '5c14316c2'))
+            with (patch.object(fleet, 'REPORT_ENTRY', registry._sha(registry.encode(report))),
+                  patch.object(registry, 'SOURCE_WIRE', registry._sha(registry._wire(doc))),
+                  patch.object(registry, 'REPORT_WIRE', registry._sha(registry._wire(report)))):
+                self.assertFalse(registry.sender_preview(doc, report, revision=fleet.REPORT)['activated'])
+                self.assertEqual(fleet.outbox_entry_proposal(report, reverse=True, revision=fleet.REPORT), prior)
+                for bad, rev in ((report, fleet.SENDER), (sender, fleet.REPORT),
+                                 (dict(report, finance=dict(generation=6)), fleet.REPORT)):
+                    with self.assertRaises(ValueError):
+                        registry.sender_preview(doc, bad, revision=rev)
             with patch.object(fleet, 'RETAIL_ENTRY', signature):
                 propose = fleet.outbox_entry_proposal
                 self.assertEqual(propose(doc, revision=fleet.RETAIL), latest)

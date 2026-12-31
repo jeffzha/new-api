@@ -50,15 +50,17 @@ def sender_preview(original, proposal, *, revision):
     A sender fleet needs its own live slot, worker and index proofs. Never
     feed the retail fleet's existing enrollment into this proposal.
     """
-    require(revision == fleet.SENDER and _sha(_wire(original)) == SOURCE_WIRE,
+    destination = {fleet.SENDER: SENDER_WIRE, fleet.REPORT: REPORT_WIRE}.get(revision)
+    require(destination and _sha(_wire(original)) == SOURCE_WIRE,
             'incorrect sender origin')
     target = fleet.outbox_entry_proposal(original, revision=revision)
-    require(proposal == target and _sha(_wire(proposal)) == SENDER_WIRE
+    require(proposal == target and _sha(_wire(proposal)) == destination
             and fleet.outbox_entry_proposal(proposal, reverse=True, revision=revision) == original,
             'incorrect sender destination or rollback')
-    return dict(revision=revision, source=SOURCE_WIRE, target=SENDER_WIRE, activated=False)
+    return dict(revision=revision, source=SOURCE_WIRE, target=destination, activated=False)
 
 
+REPORT_WIRE = 'a2fba416452e21b75e40cddcf6b289c5284387dac1afcb1951cd07b7459a20b5'
 SENDER_WIRE = '59b67414057217db690700aab46bb5356eb84262ba70d041deb68ffbc0e459e9'
 
 

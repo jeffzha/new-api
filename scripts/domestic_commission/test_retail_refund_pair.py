@@ -53,6 +53,40 @@ class RetailProof(unittest.TestCase):
                 for key in args:
                     with self.subTest(key=key), self.assertRaises(ValueError):
                         retail.refund_fleet_ldflag(repo, slots, **{**args, key: source})
+                # A separate sender build must prove its own ancestry and its own
+                # review. Neither check is allowed to fall back to the other.
+                source.write_bytes(b'sender')
+                git('commit', '-qam', 'rotate idle sender connections')
+                sender = git('rev-parse', 'HEAD')
+                sender_doc = dict(report, commit=sender, tree=git('rev-parse', 'HEAD^{tree}'), referenceHead=new,
+                                  referenceReview=retail.REVIEW, sources={source.name: git('rev-parse', 'HEAD:producer.go')},
+                                  rollback={'previousCommit': new, 'liveRehearsal': False})
+                sender_review = repo / 'sender.json'
+                sender_review.write_bytes(json.dumps(sender_doc).encode())
+                params = dict(args, review=sender_review)
+                group = dict.fromkeys(slots, (sender, *ok[1:]))
+                with patch.multiple(retail, SENDER_REVISION=sender,
+                                    SENDER_REVIEW=hashlib.sha256(sender_review.read_bytes()).hexdigest()):
+                    make = retail.sender_refund_fleet_ldflag
+                    self.assertEqual(make(repo, group, **params),
+                                     '-X main.approvedRefundFleet=' + ','.join([sender + ':' + ok[2]] * 3))
+                    with self.assertRaises(ValueError):
+                        retail.refund_fleet_ldflag(repo, group, **params)
+                    with self.assertRaises(ValueError):
+                        make(repo, group, **args)
+                    for role in group:
+                        with self.subTest(mixed=role), self.assertRaises(ValueError):
+                            make(repo, {**group, role: ok}, **params)
+                    for key in params:
+                        with self.subTest(sender=key), self.assertRaises(ValueError):
+                            make(repo, group, **{**params, key: source})
+                    for bad in (dict(referenceHead=old), dict(referenceReview='0' * 64),
+                                dict(rollback={'previousCommit': new, 'liveRehearsal': True})):
+                        sender_review.write_bytes(json.dumps(dict(sender_doc, **bad)).encode())
+                        with patch.object(retail, 'SENDER_REVIEW', hashlib.sha256(sender_review.read_bytes()).hexdigest()):
+                            with self.assertRaisesRegex(ValueError, 'sender predecessor'):
+                                make(repo, group, **params)
+                    self.assertEqual(retail.refund_fleet_ldflag(repo, slots, **args), flags)
                 review.write_bytes(review.read_bytes() + b' ')
                 with self.assertRaises(ValueError):
                     retail.refund_fleet_ldflag(repo, slots, **args)

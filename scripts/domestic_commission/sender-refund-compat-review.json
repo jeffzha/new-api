@@ -1,0 +1,85 @@
+{
+  "artifacts": {
+    "agency-hub": "53ad1e5cc7db220e2946be628fa6b0f6fd38d69cdf110fb20f1a3f55ddc90eb1",
+    "agency-price-bridge": "f640866619746c5156e178bfe427b0b0d72a0a2b6d72b644746ffa1f49707b8b",
+    "agency-queue-indexes": "87896d4100c6ccab6b8a76b71595f241f96468c90d7e940bd949030737e4f77a",
+    "new-api": "4a90432bfdf7ecb8b20b302868336eb787591eb105e2f204e2300b24d37475c6"
+  },
+  "base": "7266dc24c6d73db3c627d0f7f6aa0d762ce51834",
+  "commit": "74e411d7dd9829412d572d08bd45ee7ed4b31b6c",
+  "fixAncestor": "10ea488541f2e268270984638ea3ad911f72dbca",
+  "manifestSha256": "2548915e16b2445b8bbd1a33bba547f7dc51a22929ff6993d35a518210e3c6ec",
+  "matrix": {
+    "complete": true,
+    "errors": [],
+    "matrixLogSHA256": "f7a9c134c29a7dbac0564707d4021f04e2cb4871c569872b3bfb85e6b8ce488a",
+    "missing": [],
+    "passedTopLevel": 384,
+    "requiredThreeEngineCases": 16,
+    "requiredTopLevel": 384,
+    "scope": "isolated only, no production enrollment",
+    "skips": []
+  },
+  "matrixLog": "f7a9c134c29a7dbac0564707d4021f04e2cb4871c569872b3bfb85e6b8ce488a",
+  "matrixReport": "dc445f9e1b843e87025afb6ed2703ea321b872ad9680374b637eaf98c7929575",
+  "previousSources": {
+    "model/agency_billing_journal.go": "b6aea46e56fa5eb6856054fc7d17c2eaa765f9b9",
+    "model/agency_component_refund.go": "d2374048c9d4599a805edf25664f0ce013765188",
+    "pkg/agencycontract": "76fdaeaa604efea83c5337726d558dd9ee927ad5",
+    "pkg/agencyhub": "af176fcdd2f065b9f7918e50e7a0a11e6e73f1a6",
+    "service/agency_billing_session.go": "da857e6dee6ebf1c0efbbb60d70c4cb3747ffa00",
+    "service/agency_gateway.go": "a2dc0d5644aa9a8ee54d1d45ed015c3aa931bbb9"
+  },
+  "proofs": {
+    "build": "349edcf76e6efe0ad7e5a89cbc791efb816f95a7522da7d39dfc027f48227227",
+    "finance": "b7b6750d6a3a745a09b3514f8f47c9955a7238b67b647002824a1bd800461096",
+    "inputs": "d74b6fdbec1f5d3acea5d39237404af97d0323974eddd5a4661842d5b7b558a4",
+    "mixed": "6e92aed6d5684bd1d8fbd78133551bd19ca22e494a120c138ecc22a5ecbf6f92",
+    "mixedFixture": "2a76c336fd6b495fa07911db188907dc8c1c4b2d354fb0f99a0c199c283aae4d",
+    "paid": "52866002238448bfe748136e492b4324114354e92ffd74a9a9e386c36d94f40d",
+    "paidFixture": "1138be05582dc9090166418d38a072fb6228c41f224218776312e6675609bffd",
+    "sender": "e002d12d9b147e000c0a3f17b45ba4065d7fff7bea19c6058b74dbff4cd39e39",
+    "versions": "a35b509ff96cf7fa92b6b9669f8dc59ed232ab70861ee48241e5002f142567e1"
+  },
+  "referenceHead": "9a7d999d1a792ead371c2dc8a14746d39d32ff67",
+  "referenceReview": "e3e3923aea0d65ced32ddfb402dd501769014b58eb0921ab34dac0a353313417",
+  "rollback": {
+    "conditions": [
+      "No D1 or v2 records, pending work or unknown writer; old readers cannot handle post-trial v2.",
+      "No new direct retail policy where nonzero retail differs from default sales; verify actual policy in DB and station pairing again.",
+      "Use separately approved full trios, preserve original ledger receipts, no replay or mixed recovery; no real recovery while both trios run.",
+      "Verify exact fee and queue indexes, all assets, ingress readiness and sustained traffic observations. Move leases and financial responsibility separately.",
+      "No replay on split or unregistered generations. Keep 7266dc24c reserved roles and original five-lock markers until separately verified. No financial grant."
+    ],
+    "liveRehearsal": false,
+    "previousCommit": "9a7d999d1a792ead371c2dc8a14746d39d32ff67",
+    "previousGatewaySha256": "c3d0d743feb8c30e30dc4fb43c41960bff12dc192f66cdf024e48ce5de1e0919",
+    "previousHubSha256": "cc2d962c6afc601282f25b060451879da749c7bf5b9360dafcdebc1c0a1a3fd6",
+    "roles": [
+      "blue",
+      "green",
+      "standby"
+    ]
+  },
+  "schema": "domestic-retail-refund-compat-v1",
+  "scope": "CN product offline producer compatibility only; no live deployment, money or replay authorization",
+  "site": {
+    "currency": "CNY",
+    "gateway": "gateway-production",
+    "levels": 1,
+    "tenant": "tenant_37d7eee224105e97",
+    "url": "https://gateway.nexus-reach.com",
+    "zone": "CN product only"
+  },
+  "sourceSHA256": "2c04253de2eca0146a1284544c1c9a44d494ccc4b72afcf0799fd2f11e2a8a86",
+  "sources": {
+    "model/agency_billing_journal.go": "b6aea46e56fa5eb6856054fc7d17c2eaa765f9b9",
+    "model/agency_component_refund.go": "d2374048c9d4599a805edf25664f0ce013765188",
+    "pkg/agencycontract": "141fe266cab44372afaaf19d261dd5e787163ecf",
+    "pkg/agencyhub": "6179a0babe239577476da44dc97d9cba5ab906d2",
+    "service/agency_billing_session.go": "d8c54c3fcfe25296368aac82e95e876f96ab92f5",
+    "service/agency_gateway.go": "a2dc0d5644aa9a8ee54d1d45ed015c3aa931bbb9"
+  },
+  "staticPackSha256": "d754b5840efa60576d1be245e8eb413fbf919bba9088e36fe5cca7d25f58e215",
+  "tree": "a96c56bb52b5c8d50f27f79203242fd5210abb9e"
+}

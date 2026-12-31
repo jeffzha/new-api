@@ -44,6 +44,24 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def sender_preview(original, proposal, *, revision):
+    """Check the two independent Caddy representations, without issuing a marker.
+
+    A sender fleet needs its own live slot, worker and index proofs. Never
+    feed the retail fleet's existing enrollment into this proposal.
+    """
+    require(revision == fleet.SENDER and _sha(_wire(original)) == SOURCE_WIRE,
+            'incorrect sender origin')
+    target = fleet.outbox_entry_proposal(original, revision=revision)
+    require(proposal == target and _sha(_wire(proposal)) == SENDER_WIRE
+            and fleet.outbox_entry_proposal(proposal, reverse=True, revision=revision) == original,
+            'incorrect sender destination or rollback')
+    return dict(revision=revision, source=SOURCE_WIRE, target=SENDER_WIRE, activated=False)
+
+
+SENDER_WIRE = '59b67414057217db690700aab46bb5356eb84262ba70d041deb68ffbc0e459e9'
+
+
 def _slots(marker, record, *, inspect, guard):
     for role in fleet.SLOTS:
         guard()

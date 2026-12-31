@@ -149,6 +149,23 @@ class ProtectedRouting(unittest.TestCase):
             self.assertEqual(fleet.outbox_entry_proposal(plan, reverse=True), prior)
             latest = json.loads(json.dumps(plan).replace('da1308232', '9a7d999d1'))
             signature = hashlib.sha256(json.dumps(latest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            import gateway_retail_registry as registry
+            sender = json.loads(json.dumps(plan).replace('da1308232', '74e411d7d'))
+            wire = registry._sha(registry._wire(sender))
+            with patch.object(fleet, 'SENDER_ENTRY', registry._sha(registry.encode(sender))), \
+                    patch.object(registry, 'SOURCE_WIRE', registry._sha(registry._wire(doc))), \
+                    patch.object(registry, 'SENDER_WIRE', wire):
+                preview = registry.sender_preview(doc, sender, revision=fleet.SENDER)
+                self.assertIs(preview['activated'], False)
+                self.assertEqual(preview['target'], wire)
+                for bad, rev in ((latest, fleet.SENDER), (plan, fleet.SENDER), (sender, fleet.RETAIL),
+                                 (dict(sender, finance=dict(generation=6)), fleet.SENDER)):
+                    with self.assertRaises(ValueError):
+                        registry.sender_preview(doc, bad, revision=rev)
+                with patch.object(registry, 'SENDER_WIRE', '0'*64), self.assertRaises(ValueError):
+                    registry.sender_preview(doc, sender, revision=fleet.SENDER)
+                with self.assertRaises(ValueError):
+                    fleet.outbox_entry_proposal(sender, reverse=True, revision=fleet.RETAIL)
             with patch.object(fleet, 'RETAIL_ENTRY', signature):
                 propose = fleet.outbox_entry_proposal
                 self.assertEqual(propose(doc, revision=fleet.RETAIL), latest)

@@ -87,6 +87,10 @@ RETAIL = '9a7d999d1a792ead371c2dc8a14746d39d32ff67'
 RETAIL_ENTRY = '4895c5616be235e406e5eb93db880bd936b3f44d2b86560164559bdb60108b23'
 
 
+SENDER = '74e411d7dd9829412d572d08bd45ee7ed4b31b6c'
+SENDER_ENTRY = '80c779ac05fd1bb7e8398f41e688001cefbab3614f359f9394ce6dcbf9864b6d'
+
+
 def _reserve_name(pin):
     name = 'cn-gateway-' + pin['revision'][:9] + '-reserve'
     require(re.fullmatch('[0-9a-f]{40}', pin['revision']) and pin['container'] == name,
@@ -134,8 +138,8 @@ def outbox_entry_proposal(source, *, reverse=False, revision=None):
     Neither direction checks D1/refund data compatibility or grants traffic.
     """
     require(type(reverse) is bool, 'missing transition direction')
-    require(revision in (None, RETAIL), 'unknown paired entry version')
-    pair = OUTBOX_PAIR if revision is None else (OUTBOX_PAIR[0], RETAIL)
+    require(revision in (None, RETAIL, SENDER), 'unknown paired entry version')
+    pair = OUTBOX_PAIR if revision is None else (OUTBOX_PAIR[0], revision)
     old, new = pair[::-1] if reverse else pair
 
     def canonical(doc):
@@ -173,7 +177,7 @@ def outbox_entry_proposal(source, *, reverse=False, revision=None):
     require(changed == 4 and (not reverse or hashlib.sha256(canonical(result)).hexdigest() == OUTBOX_BASE),
             'outbox entry does not round-trip to approved baseline')
     if revision is not None:
-        require(hashlib.sha256(raw if reverse else canonical(result)).hexdigest() == RETAIL_ENTRY,
+        require(hashlib.sha256(raw if reverse else canonical(result)).hexdigest() == (SENDER_ENTRY if revision == SENDER else RETAIL_ENTRY),
                 'unreviewed retail entry')
     return result
 

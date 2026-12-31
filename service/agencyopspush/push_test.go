@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1244,4 +1245,78 @@ func TestHubDrainCompletesDurableAck(t *testing.T) {
 	require.Equal(t, "delivered", stored.Status)
 	require.Zero(t, stored.LeaseUntil)
 	require.Equal(t, 1, stored.Attempts)
+}
+
+func TestDomesticDeliveryPool(t *testing.T) {
+	const target = "https://ops.nexus-reach.com"
+	for _, other := range [][2]string{{"another-gateway", target}, {"gateway-production", target + ".invalid"}} {
+		_, pool := newDeliveryClient(other[0], other[1])
+		require.Nil(t, pool)
+	}
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "sender.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	defer sqlDB.Close()
+	require.NoError(t, db.AutoMigrate(&model.AgencyOpsEvent{}, &model.AgencyOpsSenderLease{}))
+	s, err := New(db, target+"/", "gateway-production", "local-fixture")
+	require.NoError(t, err)
+	require.NotNil(t, s.pool)
+	start := time.Now()
+	var clock atomic.Int64
+	s.Now = func() time.Time { return start.Add(time.Duration(clock.Load()) * time.Second) }
+	type delivery struct{ addr, id string }
+	var mu sync.Mutex
+	var received []delivery
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var wire struct {
+			Events []struct {
+				EventID string `json:"eventId"`
+			} `json:"events"`
+		}
+		raw, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) || !assert.NoError(t, common.Unmarshal(raw, &wire)) || !assert.Len(t, wire.Events, 1) {
+			return
+		}
+		id := wire.Events[0].EventID
+		mu.Lock()
+		received = append(received, delivery{r.RemoteAddr, id})
+		mu.Unlock()
+		if id == "b" {
+			// Cross the limit in the middle of a durable receipt, not between requests.
+			_, _ = io.WriteString(w, `{"data":`)
+			w.(http.Flusher).Flush()
+			clock.Store(31)
+			_, _ = io.WriteString(w, `{"durable":true,"accepted":["b"]}}`)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"data":{"durable":true,"accepted":[%q]}}`, id)
+	}))
+	defer server.Close()
+	s.URL = server.URL
+	for i, second := range []int64{0, 29, 31, 32, 62} {
+		clock.Store(second)
+		id := string(rune('a' + i))
+		event := model.AgencyOpsEvent{EventID: id, Status: "queued", Payload: model.AgencyOpsPayload(fmt.Sprintf(`{"eventId":%q}`, id))}
+		require.NoError(t, db.Create(&event).Error)
+		ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
+		_, err = s.step(ctx, true)
+		cancel()
+		require.NoError(t, err)
+		var stored model.AgencyOpsEvent
+		require.NoError(t, db.First(&stored, event.ID).Error)
+		require.Equal(t, "delivered", stored.Status)
+		require.Equal(t, 1, stored.Attempts)
+		require.Zero(t, stored.LeaseUntil)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, received, 5)
+	for i, d := range received {
+		require.Equal(t, string(rune('a'+i)), d.id)
+	}
+	require.Equal(t, received[0].addr, received[1].addr)
+	require.NotEqual(t, received[1].addr, received[2].addr)
+	require.Equal(t, received[2].addr, received[3].addr)
+	require.NotEqual(t, received[3].addr, received[4].addr)
 }

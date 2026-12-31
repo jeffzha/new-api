@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,6 +35,7 @@ type Sender struct {
 	FlushStates       bool
 	priceGzip         bool
 	peerGzip          atomic.Bool
+	pool              *deliveryPool
 }
 
 func New(db *gorm.DB, base, gateway, key string) (*Sender, error) {
@@ -57,12 +57,11 @@ func New(db *gorm.DB, base, gateway, key string) (*Sender, error) {
 			return nil, err
 		}
 	}
-	return &Sender{DB: db, URL: strings.TrimRight(base, "/"), Gateway: gateway, Key: key, Now: time.Now, Owner: common.NewRequestId(), FlushStats: flushStats, FlushStates: flushStates,
+	base = strings.TrimRight(base, "/")
+	client, pool := newDeliveryClient(gateway, base)
+	return &Sender{DB: db, URL: base, Gateway: gateway, Key: key, Now: time.Now, Owner: common.NewRequestId(), FlushStats: flushStats, FlushStates: flushStates,
 		priceGzip: os.Getenv("OPS_DISTRIBUTOR_PRICE_GZIP_GATEWAY") == gateway,
-		Client: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			MaxConnsPerHost: 1, MaxIdleConnsPerHost: 1, IdleConnTimeout: 30 * time.Second, TLSHandshakeTimeout: time.Second,
-		}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+		Client:    client, pool: pool}, nil
 }
 
 func StartConfigured(ctx context.Context, db *gorm.DB) error {
@@ -425,6 +424,12 @@ func (s *Sender) step(ctx context.Context, drain bool) (time.Duration, error) {
 	var response *http.Response
 	sendErr := restoreErr
 	if sendErr == nil {
+		// A busy sender can keep reusing the same socket indefinitely. Check
+		// both boundaries, including a response that spans the rotation time.
+		if s.pool != nil {
+			s.pool.rotate(s.Now())
+			defer func() { s.pool.rotate(s.Now()) }()
+		}
 		response, sendErr = s.Client.Do(request)
 	}
 	s.peerGzip.Store(false)

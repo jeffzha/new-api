@@ -1,9 +1,9 @@
-"""Domestic Gateway/Agency retail handoff: prepare records in memory only.
+"""Domestic Gateway/Agency retail handoff: prepare, record or recover a locked transition.
 
 The rehearsal group used a private resolver and a disposable, certificate-free
 Caddy. Never copy either into production. The supervisor separately proves
 quiescence, boot identity, restart policy, five locks, health and rollback.
-Nothing here installs files, grants rights or reloads an entry.
+Only the registry pair can change here; never grant rights or reload an entry.
 """
 import hashlib
 import json
@@ -165,6 +165,84 @@ def preview(*, original, proposal, prepared, inspect, guard, handles):
 SOURCE_FLEET = '32a6182f5094e955667df1cd912fb824292be979f450804d86c8c68f070e159b'
 
 
+def _replace_verified(path, data, mode, before_replace):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+            require(temp.read_bytes() == data, 'staging write mismatch')
+            before_replace()
+            os.replace(temp, path)
+            stages._sync(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def _pair(paths, directory):
+    require(fleet._directory(paths[0].parent) == directory, 'registration directory changed')
+    found = []
+    for path, mode in zip(paths, (0o644, 0o600)):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == mode and 0 < info.st_size <= 1 << 20, 'record changed')
+        found.append(_sha(path.read_bytes()))
+    return tuple(found)
+
+
+def register_verified(*, original, proposal, prepared, inspect, guard, handles, lifecycle,
+                      reviewed, verify_target):
+    """Publish only after the independently verified listener transition, still at F5.
+
+    The supervisor seals both target hashes and persists the original bytes BEFORE
+    switching. Its verifier must check the live, cold and autosaved configs, DNS,
+    lifecycle proofs, durable readers and owner on each call. On uncertain results
+    restore ingress first and use recover_registration; never re-run a partial write.
+    """
+    marker = canary.MARKER
+    paths = (marker, marker.with_name(fleet.RECORD))
+    directory = fleet._directory(marker.parent)
+    draft, group = preview(original=original, proposal=proposal, prepared=prepared,
+                           inspect=inspect, guard=guard, handles=handles)
+    required = {'at', 'controller', 'caddyStartupRecoveryReceipt', 'agencyStateReceipt',
+                'agencyWorkerReceipt', 'lifecycleReceipt', 'backup', 'primaryHandoff', 'reserveTransition'}
+    require(type(lifecycle) is dict and set(lifecycle) == required and not required.intersection(draft)
+            and all(lifecycle.values()), 'incomplete handoff evidence')
+    prior = fleet.read_record(marker, canary.BASELINE[0])
+    require(lifecycle['controller'] == prior['controller'] and lifecycle['agencyWorkerReceipt'] ==
+            prior['agencyWorkerReceipt'] and all(lifecycle[k] != prior[k] for k in required -
+            {'controller', 'agencyWorkerReceipt'}), 'incorrect carried or stale receipts')
+    backup = lifecycle['backup']
+    require(backup.get('revision') == fleet.RETAIL and backup.get('receipt')
+            and all(backup[k] == group['slots']['fallback'][k] for k in ('container', 'containerId', 'imageId')),
+            'incorrect fallback receipt')
+    new = dict(draft, **lifecycle, refundFleetSha256=_sha(encode(group)))
+    data = (encode(new), encode(group))
+    expected = tuple(map(_sha, data))
+    source = (canary.BASELINE[0], SOURCE_FLEET)
+    require(reviewed == expected and len(set(source + expected)) == 4
+            and all(0 < len(raw) <= 1 << 20 for raw in data), 'unreviewed registry')
+    states = (source, (source[0], expected[1]), expected)
+
+    def check(step):
+        guard()
+        canary._locks(handles)
+        require(_pair(paths, directory) == states[step], 'unexpected registry state')
+        require(verify_target(*data) is True, 'target or handoff evidence no longer verified')
+        guard()
+        require(_pair(paths, directory) == states[step], 'registration changed during verification')
+        canary._locks(handles)
+
+    check(0)
+    _replace_verified(paths[1], data[1], 0o600, lambda: check(0))
+    _replace_verified(paths[0], data[0], 0o644, lambda: check(1))
+    check(2)
+    require(fleet.load(marker, fleet.read_record(marker, expected[0])) == group, 'registration not confirmed')
+    return expected
+
+
 def recover_registration(original, *, reviewed, handles, guard, verify_original):
     """Recover only the CN registry pair, after the supervisor restored ingress.
 
@@ -190,31 +268,15 @@ def recover_registration(original, *, reviewed, handles, guard, verify_original)
         guard()
         canary._locks(handles)
         require(verify_original() is True, 'original listener, recovery, or generation five not verified')
-        require(fleet._directory(marker.parent) == directory, 'registration directory changed')
-        found = []
-        for path, mode in zip(paths, modes):
-            info = path.lstat()
-            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
-                    and stat.S_IMODE(info.st_mode) == mode and 0 < info.st_size <= 1 << 20, 'record changed')
-            found.append(_sha(path.read_bytes()))
-        require(tuple(found) in states, 'unrecognized registration state; preserve both fleets')
+        found = _pair(paths, directory)
+        require(found in states, 'unrecognized registration state; preserve both fleets')
         canary._locks(handles)
-        return states.index(tuple(found))
+        return states.index(found)
 
     state = current()
     for index in range(2 - state, 2):
-        with tempfile.NamedTemporaryFile(dir=marker.parent, delete=False) as stream:
-            temp = Path(stream.name)
-            try:
-                stream.write(original[index])
-                stream.flush()
-                os.fchmod(stream.fileno(), modes[index])
-                os.fsync(stream.fileno())
-                require(_sha(temp.read_bytes()) == prior[index] and current() == state, 'registration drift')
-                os.replace(temp, paths[index])
-                stages._sync(marker.parent)
-            finally:
-                temp.unlink(missing_ok=True)
+        _replace_verified(paths[index], original[index], modes[index],
+                          lambda: require(current() == state, 'registration drift'))
         state -= 1
         require(current() == state, 'registration restore not confirmed')
     require(current() == 0, 'registration not restored')

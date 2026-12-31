@@ -137,3 +137,78 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.restore(release)
         self.assertEqual(tuple(registry._sha(p.read_bytes()) for p in (self.marker, self.fleet)), self.next)
+
+    def forward_fixture(self):
+        self.restore()
+        fixture = TestRegistry()
+        fixture.setUp()
+        source = registry.fleet.read_record(self.marker, registry.canary.BASELINE[0])
+        self.evidence = dict(at='then', controller='fixed', caddyStartupRecoveryReceipt='startup',
+                             agencyStateReceipt='reader', agencyWorkerReceipt='original',
+                             lifecycleReceipt='phase', backup={'active': True},
+                             primaryHandoff={'active': True}, reserveTransition={'active': True})
+        source.update(self.evidence)
+        self.source = (registry.encode(source), self.source[1])
+        self.marker.write_bytes(self.source[0])
+        self.enterContext(patch.object(registry.canary, 'BASELINE', (registry._sha(self.source[0]),)))
+        draft, group = fixture.build()
+        draft.pop('refundFleetSha256')
+        for item in group['slots'].values():
+            item.update(dict.fromkeys(('assetsSha256', 'indexesSha256', 'argsSha256', 'manifest'), 'c'*64))
+        draft.update(snapshotSite=group['site'], network=group['network'], dnsConfig=group['dnsConfig'])
+        backup = {k: group['slots']['fallback'][k] for k in ('revision', 'container', 'containerId', 'imageId')}
+        self.evidence.update(at='now', caddyStartupRecoveryReceipt='startup2', agencyStateReceipt='reader2',
+                             lifecycleReceipt='phase2', backup=dict(backup, receipt='accepted'),
+                             primaryHandoff={'proof': 'next'}, reserveTransition={'proof': 'next'})
+        new = dict(draft, **self.evidence, refundFleetSha256=registry._sha(registry.encode(group)))
+        self.new = registry.encode(new), registry.encode(group)
+        self.next = tuple(map(registry._sha, self.new))
+        self.enterContext(patch.object(registry, 'preview', return_value=(draft, group)))
+
+    def install(self, verify=None):
+        return registry.register_verified(original={}, proposal={}, prepared=[], inspect=None,
+            guard=lambda:None, handles=self.handles, lifecycle=self.evidence, reviewed=self.next,
+            verify_target=verify or (lambda *raw: raw == self.new))
+
+    def test_forward_and_reverse_persist_in_order(self):
+        self.forward_fixture()
+        self.assertEqual(self.install(), self.next)
+        self.assertEqual((self.marker.read_bytes(), self.fleet.read_bytes()), self.new)
+        self.assertEqual([p.stat().st_mode & 0o777 for p in (self.marker, self.fleet)], [0o644, 0o600])
+        self.restore()
+        self.assertEqual((self.marker.read_bytes(), self.fleet.read_bytes()), self.source)
+
+    def test_forward_interruption_and_loss_of_target_do_not_publish_marker(self):
+        self.forward_fixture()
+        with patch.object(registry.stages, '_sync', side_effect=OSError('crash')):
+            with self.assertRaises(OSError):
+                self.install()
+        self.assertEqual((self.marker.read_bytes(), self.fleet.read_bytes()), (self.source[0], self.new[1]))
+        with self.assertRaises(ValueError):
+            self.install()
+        self.restore()
+        with self.assertRaises(ValueError):
+            self.install(lambda *_: self.fleet.read_bytes() == self.source[1])
+        self.assertEqual(self.marker.read_bytes(), self.source[0])
+        self.restore()
+        self.assertEqual(self.fleet.read_bytes(), self.source[1])
+
+    def test_no_install_with_stale_receipts_or_changed_writer(self):
+        self.forward_fixture()
+        for field, invalid in [('agencyStateReceipt', 'reader'), ('agencyWorkerReceipt', 'new'),
+                               ('backup', dict(self.evidence['backup'], revision=fleet.OUTBOX_PAIR[0])),
+                               ('finance', True), ('controller', 'other')]:
+            with patch.dict(self.evidence, {field: invalid}), self.assertRaises(ValueError):
+                self.install(lambda *_: True)
+        with self.assertRaises(ValueError):
+            self.install(lambda *_: False)
+        self.assertEqual((self.marker.read_bytes(), self.fleet.read_bytes()), self.source)
+
+    def test_lost_lock_cannot_publish_after_verified_callback(self):
+        self.forward_fixture()
+        def lost(*_):
+            fcntl.flock(self.handles[-1], fcntl.LOCK_UN)
+            return True
+        with self.assertRaises(ValueError):
+            self.install(lost)
+        self.assertEqual((self.marker.read_bytes(), self.fleet.read_bytes()), self.source)

@@ -45,6 +45,8 @@ type Worker struct {
 	Owner          string
 	Now            func() time.Time
 	nextRequest    time.Time
+	feedIdle       feeIdleRotation
+	recoveryIdle   feeIdleRotation
 }
 
 // Optional bindings attach in-process receipt readers without coupling the fee
@@ -96,7 +98,10 @@ func New(db, logDB *gorm.DB, c Config) *Worker {
 	if _, e := rand.Read(owner); e != nil {
 		panic(e)
 	}
-	return &Worker{Config: c, DB: db, LogDB: logDB, Owner: hex.EncodeToString(owner), Now: time.Now, Client: opsclient.New(c.BaseURL, c.KeyID, c.Secret, c.Timeout), recoveryClient: opsclient.New(c.BaseURL, c.KeyID, c.Secret, c.Timeout)}
+	w := &Worker{Config: c, DB: db, LogDB: logDB, Owner: hex.EncodeToString(owner), Now: time.Now, Client: opsclient.New(c.BaseURL, c.KeyID, c.Secret, c.Timeout), recoveryClient: opsclient.New(c.BaseURL, c.KeyID, c.Secret, c.Timeout)}
+	w.feedIdle = domesticFeePool(w.Client)
+	w.recoveryIdle = domesticFeePool(w.recoveryClient)
+	return w
 }
 
 func (w *Worker) Run(ctx context.Context) {
@@ -189,6 +194,7 @@ func (w *Worker) Step(ctx context.Context) (time.Duration, error) {
 		}
 		state.NextRequestAt = w.Now().Add(w.Config.MinRequestGap).UnixMilli()
 		requestCtx, stop := context.WithTimeout(roundCtx, w.Config.Timeout)
+		w.feedIdle.beforeRead(w.Client, time.Now())
 		raw, readErr := w.Client.Get(requestCtx, target, w.Now())
 		stop()
 		w.nextRequest = w.Now().Add(w.Config.MinRequestGap)

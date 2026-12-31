@@ -284,6 +284,7 @@ func (w *Worker) recentCredit(db, logs *gorm.DB, credits []model.Log) (*model.Lo
 }
 
 func (w *Worker) recoverOne(ctx context.Context, log *model.Log, old model.OpsFee, exists bool, at time.Time) error {
+	w.recoveryIdle.beforeRead(w.recoveryClient, time.Now())
 	row, err := readReceipt(ctx, w.recoveryClient, w.Config.Connection, log.RequestId, strconv.Itoa(log.UserId), log.ModelName, at, true)
 	var response *opsclient.ReadError
 	if errors.As(err, &response) && response.Status == http.StatusNotFound {
